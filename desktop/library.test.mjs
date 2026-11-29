@@ -315,10 +315,10 @@ test('two clients pull each other and a repeated sync uploads nothing', async t 
 
   // A transcript-only sync creates only the folders it uses and never probes
   // the retired ecoute-transcripts-v1 layout.
-  assert.equal(server.collections.has('/dav/ecoute/'), true);
-  assert.equal(server.collections.has('/dav/ecoute/transcripts/'), true);
-  assert.equal(server.collections.has('/dav/ecoute/checkins/'), false);
-  assert.equal(server.collections.has('/dav/ecoute/subscriptions/'), false);
+  assert.equal(server.collections.has('/dav/french-listening/'), true);
+  assert.equal(server.collections.has('/dav/french-listening/transcripts/'), true);
+  assert.equal(server.collections.has('/dav/french-listening/checkins/'), false);
+  assert.equal(server.collections.has('/dav/french-listening/subscriptions/'), false);
   assert.equal(server.requests.some(line => line.includes('ecoute-transcripts-v1')), false);
 });
 
@@ -360,8 +360,8 @@ test('equal timestamps use the digest as a deterministic tie-break', async t => 
   const one = record({ id: 'tie', text: 'one', savedAt });
   const two = record({ id: 'tie', text: 'two', savedAt });
   const expected = one.digest > two.digest ? one : two;
-  server.files.set(`/dav/ecoute/transcripts/${one.digest}.json`, Buffer.from(JSON.stringify(one)));
-  server.files.set(`/dav/ecoute/transcripts/${two.digest}.json`, Buffer.from(JSON.stringify(two)));
+  server.files.set(`/dav/french-listening/transcripts/${one.digest}.json`, Buffer.from(JSON.stringify(one)));
+  server.files.set(`/dav/french-listening/transcripts/${two.digest}.json`, Buffer.from(JSON.stringify(two)));
 
   for (const label of ['a', 'b']) {
     const dataDir = await temporaryDirectory(t);
@@ -418,7 +418,7 @@ test('a missing remote folder is created and MKCOL failure retries', async t => 
   server.faults.MKCOL = 1;
   await assert.rejects(client.syncTranscripts(), /MKCOL failed/);
   assert.deepEqual(await client.syncTranscripts(), { uploaded: 1, downloaded: 0, conflicts: 0 });
-  assert.equal(server.collections.has('/dav/ecoute/transcripts/'), true);
+  assert.equal(server.collections.has('/dav/french-listening/transcripts/'), true);
 });
 
 test('malicious remote records are ignored or stored behind hashed local names', async t => {
@@ -427,7 +427,7 @@ test('malicious remote records are ignored or stored behind hashed local names',
   const dataDir = await temporaryDirectory(t);
   const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
   await settings(client, server);
-  const folder = '/dav/ecoute/transcripts/';
+  const folder = '/dav/french-listening/transcripts/';
 
   server.files.set(`${folder}not-a-digest.json`, Buffer.from('{}'));
   const digestMismatch = record({ id: 'bad', text: 'bad', savedAt: '2026-01-01T00:00:00.000Z' });
@@ -506,7 +506,7 @@ function feedValue(name) {
 }
 
 function batchFiles(server, category) {
-  const prefix = `/dav/ecoute/${category}/`;
+  const prefix = `/dav/french-listening/${category}/`;
   return [...server.files.keys()].filter(file => file.startsWith(prefix));
 }
 
@@ -534,7 +534,7 @@ test('check-ins and subscriptions merge by key, keep tombstones and never resurr
   });
   // The existing local transcript uploads to the new folder, not the old one.
   assert.equal(
-    [...server.files.keys()].some(file => file.startsWith('/dav/ecoute/transcripts/')),
+    [...server.files.keys()].some(file => file.startsWith('/dav/french-listening/transcripts/')),
     true,
   );
   assert.equal(server.requests.some(line => line.includes('ecoute-transcripts-v1')), false);
@@ -542,12 +542,13 @@ test('check-ins and subscriptions merge by key, keep tombstones and never resurr
   // The application collection is created first, then each applicable
   // subcollection, in order.
   assert.deepEqual(server.mkcols, [
-    '/dav/ecoute/',
-    '/dav/ecoute/transcripts/',
-    '/dav/ecoute/checkins/',
-    '/dav/ecoute/subscriptions/',
+    '/dav/french-listening/',
+    '/dav/french-listening/transcripts/',
+    '/dav/french-listening/checkins/',
+    '/dav/french-listening/subscriptions/',
   ]);
-  assert.equal(server.collections.has('/dav/ecoute/'), true);
+  assert.equal(server.collections.has('/dav/french-listening/'), true);
+  assert.equal(server.requests.some(line => line.includes('/dav/ecoute/')), false);
 
   // A second device brings its own distinct check-in and pulls the first.
   const second = await clientB.syncTranscripts({
@@ -659,7 +660,7 @@ test('the parsed batch cache is scoped to the configured account', async t => {
   await settings(client, server);
 
   const checkinGets = () => server.requests
-    .filter(line => line.startsWith('GET /dav/ecoute/checkins/')).length;
+    .filter(line => line.startsWith('GET /dav/french-listening/checkins/')).length;
 
   await client.syncTranscripts({
     checkins: [{ key: '2026-01-01', updatedAt: 1, value: true }],

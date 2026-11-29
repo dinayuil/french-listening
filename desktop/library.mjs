@@ -11,14 +11,14 @@
  *   webdav.json                            settings + encrypted password only
  *
  * WebDAV layout under the configured collection:
- *   ecoute/transcripts/<digest>.json
- *   ecoute/checkins/<batch-digest>.json
- *   ecoute/subscriptions/<batch-digest>.json
+ *   french-listening/transcripts/<digest>.json
+ *   french-listening/checkins/<batch-digest>.json
+ *   french-listening/subscriptions/<batch-digest>.json
  *
- * The `ecoute/` application collection and each applicable subcollection are
+ * The `french-listening/` application collection and each applicable subcollection are
  * created on demand, application first. The legacy `ecoute-transcripts-v1/`
  * folder is never probed, read, migrated or deleted; existing local
- * transcripts simply upload to the new `ecoute/transcripts/` folder.
+ * transcripts simply upload to `french-listening/transcripts/`.
  *
  * A transcript record is immutable and content-addressed: `digest` is the
  * SHA-256 of the canonical record payload. Every save is a new revision, so
@@ -54,7 +54,7 @@ import { XMLParser } from 'fast-xml-parser';
 const SETTINGS_VERSION = 1;
 const RECORD_VERSION = 1;
 const ACTIVITY_VERSION = 1;
-const APP_FOLDER = 'ecoute/';
+const APP_FOLDER = 'french-listening/';
 const TRANSCRIPTS_FOLDER = 'transcripts/';
 const CHECKINS_FOLDER = 'checkins/';
 const SUBSCRIPTIONS_FOLDER = 'subscriptions/';
