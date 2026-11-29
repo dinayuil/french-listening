@@ -24,6 +24,8 @@
 
 ## 其他候选
 
+- **Hy-MT3** 于 2026 年 11 月 24 日开源。11 月 29 日的本机选型只试译了 Hy-MT2，遗漏了 Hy-MT3。同为 `Q4_K_M`，MT3 的 7B 为 5.15 GB，1.8B 为 1.35 GB，MT2 对应为 4.62 GB 和 1.13 GB。官方报告的多语种真实场景评测中，MT3 7B 整体得分高于 MT2 7B。法语播客译为简体中文的效果需用相同播客段落实测。 [发布记录](https://github.com/Tencent-Hunyuan/Hy-MT3#news) · [MT3 7B 文件](https://huggingface.co/tencent/Hy-MT3-7B-GGUF/tree/main) · [MT3 1.8B 文件](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/tree/main) · [官方评测表](https://arxiv.org/html/2611.27673v2#S3.T3)
+- MT3 的 7B 和 1.8B GGUF 都使用 `hunyuan-dense`，项目内置的 llama.cpp b12846 已识别该架构。验收需在 Windows 便携版确认官方权重能加载、聊天模板和输出正确，并用同一集播客比较专名、数字、漏译、跨段重复、耗时和显存。 [llama.cpp 架构定义](https://github.com/ggml-org/llama.cpp/blob/b12846/src/llama-arch.cpp) · [官方推理说明](https://github.com/Tencent-Hunyuan/Hy-MT3#inference-and-deployment)
 - **M2M100-418M** 支持直接法译中，MIT 许可。CTranslate2 支持在 CPU 上做 INT8 推理，可作为低配对照。 [模型卡](https://huggingface.co/facebook/m2m100_418M) · [CTranslate2 支持列表](https://opennmt.net/CTranslate2/guides/transformers.html) · [量化说明](https://opennmt.net/CTranslate2/quantization.html)
 - **MADLAD-400-3B** 采用 Apache 2.0，Google 发布的 `model-q4k.gguf` 文件约 1.65 GB，模型卡给出了 Candle 的 T5 运行示例。可用作不同架构的对照。 [模型卡与文件列表](https://huggingface.co/google/madlad400-3b-mt)
 - **TranslateGemma 4B** 的官方报告将法语和中文分别列在以英语为中心的训练语言中。第 12 页表 7 列出的直连训练方向没有法译中。Google 官方权重需要接受 Gemma 条款，分发权重时需要附条款、使用限制和指定声明。 [官方模型卡](https://huggingface.co/google/translategemma-4b-it) · [训练语言表](https://arxiv.org/pdf/2601.09012#page=12) · [Gemma 条款](https://ai.google.dev/gemma/terms)
