@@ -2,13 +2,18 @@ package app.ecoute.frenchlistening;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -60,6 +65,8 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_PICK_FILE = 4001;
     private static final long READY_TIMEOUT_MS = 90_000L;
     private static final long READY_POLL_MS = 150L;
+    private static final String ONLINE_EVENT_SCRIPT = "window.dispatchEvent(new Event('online'));";
+    private static final long ONLINE_DISPATCH_DEBOUNCE_MS = 1500L;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
 
@@ -82,6 +89,10 @@ public final class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private View fullscreenView;
     private int appearanceAttempts;
+    private ConnectivityManager connectivityManager;
+    private boolean networkCallbackRegistered;
+    private volatile boolean networkAvailable;
+    private long lastOnlineDispatchMs;
     private volatile boolean pageLoaded;
     private volatile boolean destroyed;
 
@@ -347,6 +358,104 @@ public final class MainActivity extends Activity {
                 if (!destroyed) launchOverlay.setVisibility(View.GONE);
             });
         });
+    }
+
+    // ---------------------------------------------------------------- 网络状态
+
+    /**
+     * WebView 在切换 Wi‑Fi/蜂窝网络时不一定派发 JS online 事件，
+     * 这里用 ConnectivityManager 补一条：只在离线→在线时向已加载的本机页面派发，
+     * 其余 WebDAV 逻辑仍由共享页面代码处理。
+     */
+    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network network) {
+            markNetworkAvailable();
+        }
+
+        @Override
+        public void onLost(Network network) {
+            networkAvailable = false;
+        }
+
+        @Override
+        public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            if (capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                markNetworkAvailable();
+            } else {
+                networkAvailable = false;
+            }
+        }
+    };
+
+    private ConnectivityManager connectivity() {
+        if (connectivityManager == null) {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        }
+        return connectivityManager;
+    }
+
+    private boolean hasUsableNetwork() {
+        ConnectivityManager manager = connectivity();
+        if (manager == null) return false;
+        Network network = manager.getActiveNetwork();
+        if (network == null) return false;
+        NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+        return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    private void startNetworkMonitoring() {
+        if (networkCallbackRegistered || destroyed) return;
+        boolean wasAvailable = networkAvailable;
+        boolean nowAvailable = hasUsableNetwork();
+        networkAvailable = nowAvailable;
+        if (nowAvailable && !wasAvailable) notifyPageOnline();
+
+        ConnectivityManager manager = connectivity();
+        if (manager == null) return;
+        try {
+            manager.registerDefaultNetworkCallback(networkCallback);
+            networkCallbackRegistered = true;
+        } catch (RuntimeException error) {
+            // 缺少 ACCESS_NETWORK_STATE 或系统限制时静默降级，页面本身仍可用。
+            Log.w(TAG, "网络状态回调注册失败：" + error.getClass().getSimpleName());
+        }
+    }
+
+    private void stopNetworkMonitoring() {
+        if (!networkCallbackRegistered) return;
+        networkCallbackRegistered = false;
+        ConnectivityManager manager = connectivity();
+        if (manager == null) return;
+        try {
+            manager.unregisterNetworkCallback(networkCallback);
+        } catch (IllegalArgumentException ignored) {
+            // 已注销或进程正在退出。
+        }
+    }
+
+    private void markNetworkAvailable() {
+        if (networkAvailable) return;
+        networkAvailable = true;
+        notifyPageOnline();
+    }
+
+    /** 只对已加载的本机页面派发合成 online 事件。 */
+    private void notifyPageOnline() {
+        if (destroyed || !pageLoaded || !claimOnlineDispatch()) return;
+        runOnUiThread(() -> {
+            if (destroyed || webView == null || !pageLoaded) return;
+            String current = webView.getUrl();
+            if (current == null || !isLocal(Uri.parse(current))) return;
+            webView.evaluateJavascript(ONLINE_EVENT_SCRIPT, null);
+        });
+    }
+
+    private synchronized boolean claimOnlineDispatch() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastOnlineDispatchMs < ONLINE_DISPATCH_DEBOUNCE_MS) return false;
+        lastOnlineDispatchMs = now;
+        return true;
     }
 
     // ---------------------------------------------------------------- 系统栏与返回
@@ -640,10 +749,15 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (webView != null) webView.onResume();
+        startNetworkMonitoring();
+        // 后台期间回调未注册，可能已断网重连；回前台只要网络可用就补一条。
+        // 冷启动时 pageLoaded 仍为 false，不会造成初始重复同步。
+        if (networkAvailable) notifyPageOnline();
     }
 
     @Override
     protected void onPause() {
+        stopNetworkMonitoring();
         if (webView != null) webView.onPause();
         super.onPause();
     }
@@ -651,6 +765,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        stopNetworkMonitoring();
         if (bootstrapExecutor != null) bootstrapExecutor.shutdownNow();
         if (webView != null && root != null) {
             root.removeView(webView);

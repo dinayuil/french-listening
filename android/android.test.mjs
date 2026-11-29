@@ -142,12 +142,11 @@ test('release 签名来自 .signing 或四个环境变量，且不打印密钥',
   assert.match(gitignore, /android\/\.signing\//);
 });
 
-test('Manifest 只申请 INTERNET 且禁止外部文件访问', async () => {
+test('Manifest 只申请网络相关权限且禁止外部文件访问', async () => {
   const manifest = await read(appDir, 'src', 'main', 'AndroidManifest.xml');
   const permissions = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(permissions, ['android.permission.INTERNET']);
+  assert.deepEqual(permissions, ['android.permission.INTERNET', 'android.permission.ACCESS_NETWORK_STATE']);
   assert.match(manifest, /android:allowBackup="false"/);
-  assert.match(manifest, /android:extractNativeLibs="false"/);
   assert.match(manifest, /android:enableOnBackInvokedCallback="false"/);
   assert.match(manifest, /android:networkSecurityConfig="@xml\/network_security_config"/);
   assert.match(manifest, /android:exported="true"/);
@@ -264,6 +263,35 @@ test('随包分发 Node/nodejs-mobile 许可且哈希固定', async (t) => {
     assert.ok(await exists(file), `APK assets 缺少许可 ${name}`);
     assert.ok((await stat(file)).size > 1000, `许可 ${name} 内容异常`);
   }
+});
+
+test('离线→在线时向本机页面补发 JS online 事件', async () => {
+  const source = await read(javaDir, 'MainActivity.java');
+  const manifest = await read(appDir, 'src', 'main', 'AndroidManifest.xml');
+
+  assert.match(manifest, /android\.permission\.ACCESS_NETWORK_STATE/);
+  assert.match(source, /registerDefaultNetworkCallback\(networkCallback\)/);
+  assert.match(source, /unregisterNetworkCallback\(networkCallback\)/);
+  assert.match(source, /NET_CAPABILITY_INTERNET/);
+  assert.match(source, /onAvailable\(Network network\)/);
+  assert.match(source, /onLost\(Network network\)/);
+  assert.match(source, /ONLINE_EVENT_SCRIPT = "window\.dispatchEvent\(new Event\('online'\)\);"/);
+  // 只在离线→在线的跳变时补发，并做去抖。
+  assert.match(source, /ONLINE_DISPATCH_DEBOUNCE_MS/);
+  assert.match(source, /if \(networkAvailable\) return;\s*\n\s*networkAvailable = true;\s*\n\s*notifyPageOnline\(\);/);
+  // 只对已加载的本机页面派发，且不引入 JavaScriptInterface。
+  assert.match(source, /!pageLoaded \|\| !claimOnlineDispatch\(\)/);
+  assert.match(source, /!isLocal\(Uri\.parse\(current\)\)/);
+  assert.doesNotMatch(source, /addJavascriptInterface/);
+  // 生命周期成对注册/注销。
+  assert.match(source, /protected void onResume\(\) \{[\s\S]*startNetworkMonitoring\(\);[\s\S]*\}/);
+  // 后台重连（回调已注销）后回到前台仍要补发：onResume 在网络可用时无条件尝试一次通知。
+  assert.match(source, /startNetworkMonitoring\(\);[\s\S]*?if \(networkAvailable\) notifyPageOnline\(\);/);
+  assert.match(source, /protected void onPause\(\) \{[\s\S]*stopNetworkMonitoring\(\);[\s\S]*\}/);
+  assert.match(source, /protected void onDestroy\(\) \{[\s\S]*stopNetworkMonitoring\(\);[\s\S]*\}/);
+  // 不因此放宽其它权限（麦克风/摄像头/存储）。
+  assert.doesNotMatch(manifest, /RECORD_AUDIO|CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE/);
+  assert.doesNotMatch(source, /PermissionRequest request\) \{\s*request\.grant\(\)/);
 });
 
 test('APK 内原生库未压缩且 16 KB 对齐（构建后检查）', async (t) => {
