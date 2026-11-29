@@ -155,7 +155,7 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
     return runDirectory;
   }
   function newToken() { let token; do token = hex(16); while (entries.has(token)); return token; }
-  async function capture(audioUrl, { signal } = {}) {
+  async function capture(audioUrl, { signal, onProgress } = {}) {
     if (closed) throw new Error('The audio cache is closed.');
     if (typeof audioUrl !== 'string' || audioUrl.length > 8192) throw new Error('Audio URL is not valid.');
     let url;
@@ -167,7 +167,7 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
     const base = hex(16), part = join(directory, `${base}.part`);
     let finalPath = null;
     try {
-      const result = await downloadAudio(url.href, part, { signal });
+      const result = await downloadAudio(url.href, part, { signal, onProgress });
       signal?.throwIfAborted();
       if (closed) throw new Error('The audio cache is closed.');
       const info = await fileInfo(part);

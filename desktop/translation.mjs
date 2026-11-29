@@ -755,10 +755,18 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
     }
   }
 
-  async function translate({ modelId, cues, paragraphs, signal } = {}) {
+  async function translate({ modelId, cues, paragraphs, signal, onProgress } = {}) {
     ensureOpen();
     const model = MODEL_BY_ID.get(modelId);
     if (!model) throw new TranslationError('unknown_model', `未知的翻译模型：${String(modelId)}`);
+
+    // Progress is best-effort: a renderer callback must never break a long run.
+    const report = progress => {
+      if (typeof onProgress !== 'function') return;
+      try {
+        onProgress(progress);
+      } catch {}
+    };
 
     let sources;
     try {
@@ -777,6 +785,7 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
     const combined = signal ? AbortSignal.any([run.signal, signal]) : run.signal;
 
     try {
+      report({ phase: 'starting' });
       const modelPath = await installed(model);
       ensureOpen();
       if (combined.aborted) throw abortError(combined);
@@ -786,11 +795,13 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
 
       const current = await ensureServer(model, modelPath, combined);
       const blocks = [];
+      report({ phase: 'translate', completed: 0, total: sources.length });
       for (let index = 0; index < sources.length; index += 1) {
         if (combined.aborted) throw abortError(combined);
         const source = sources[index];
         const text = await ask(current, source, index > 0 ? sources[index - 1] : null, combined);
         blocks.push({ start: source.start, end: source.end, text });
+        report({ phase: 'translate', completed: index + 1, total: sources.length });
       }
       return { blocks, needsReview: false };
     } finally {

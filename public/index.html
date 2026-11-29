@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#f2ecdf">
   <meta name="description" content="écoute. 是一个法语听力练习网页：收听法语播客与视频，配合字幕逐句精听，每天打卡。">
-  <title>今日练习 · écoute.</title>
+  <title>正在练习 · écoute.</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%231d1a16'/%3E%3Ctext x='32' y='45' font-family='Georgia,serif' font-style='italic' font-size='38' fill='%23f2ecdf' text-anchor='middle'%3E%C3%A9%3C/text%3E%3Ccircle cx='51' cy='18' r='4' fill='%23a8422c'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -52,14 +52,18 @@
 
   <div class="app-shell">
     <aside class="sidebar">
-      <a class="brand" href="#/today" aria-label="écoute. 今日练习">
+      <a class="brand" href="#/today" aria-label="écoute. 正在练习">
         <span class="brand__word">écoute<span class="brand__dot">.</span></span>
         <span class="brand__sub">法语听力日课</span>
       </a>
 
       <nav class="side-nav" aria-label="主导航">
         <a class="side-nav__link" href="#/today" data-nav="today">
-          <span class="side-nav__label">今日练习</span>
+          <span class="side-nav__label">正在练习</span>
+          <span class="side-nav__line" aria-hidden="true"></span>
+        </a>
+        <a class="side-nav__link" href="#/history" data-nav="history">
+          <span class="side-nav__label">收听历史</span>
           <span class="side-nav__line" aria-hidden="true"></span>
         </a>
         <a class="side-nav__link" href="#/subscriptions" data-nav="subscriptions">
@@ -102,7 +106,7 @@
 
     <div class="app-column">
       <header class="mobile-header">
-        <a class="brand brand--mobile" href="#/today" aria-label="écoute. 今日练习">
+        <a class="brand brand--mobile" href="#/today" aria-label="écoute. 正在练习">
           <span class="brand__word">écoute<span class="brand__dot">.</span></span>
           <span class="brand__sub">法语听力日课</span>
         </a>
@@ -135,7 +139,11 @@
   <nav class="mobile-nav" aria-label="移动导航">
     <a href="#/today" data-nav="today">
       <svg class="icon" aria-hidden="true"><use href="#i-headphones"></use></svg>
-      <span>今日</span>
+      <span>正在练习</span>
+    </a>
+    <a href="#/history" data-nav="history">
+      <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
+      <span>收听历史</span>
     </a>
     <a href="#/subscriptions" data-nav="subscriptions">
       <svg class="icon" aria-hidden="true"><use href="#i-rss"></use></svg>
@@ -160,7 +168,7 @@
     <button class="mini-player__toggle" id="mini-toggle" type="button" aria-label="播放">
       <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>
     </button>
-    <a class="mini-player__return" href="#/today" aria-label="回到今日练习">
+    <a class="mini-player__return" href="#/today" aria-label="回到正在练习">
       <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
     </a>
   </div>

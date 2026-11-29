@@ -95,7 +95,7 @@ function registerDesktopHandlers(library) {
         || event.senderFrame !== window.webContents.mainFrame || !belongsToApp(event.senderFrame.url)) {
         throw new Error('此窗口无法访问桌面功能。');
       }
-      return action(payload);
+      return action(payload, event);
     });
   }
 }
@@ -106,22 +106,38 @@ async function withMatchedAudio(record) {
   return audioUrl ? { ...record, audioUrl } : record;
 }
 
-async function translateTranscript(input) {
+function taskProgress(event, task, requestId, signal) {
+  if (typeof requestId !== 'string' || !/^[\w.:-]{1,80}$/.test(requestId)) return undefined;
+  const { sender, senderFrame } = event;
+  return (progress) => {
+    if (signal.aborted || sender.isDestroyed() || senderFrame.isDestroyed()
+        || sender.mainFrame !== senderFrame || !belongsToApp(senderFrame.url)) return;
+    try {
+      senderFrame.send('ecoute:taskProgress', { ...progress, task, requestId });
+    } catch {
+      // A closing renderer must not interrupt the audio pipeline.
+    }
+  };
+}
+
+async function translateTranscript(input, event) {
   if (translationJob) throw new Error('本机有一个字幕正在翻译。');
   if (transcription) throw new Error('请等字幕转录完成后再翻译。');
   const controller = new AbortController();
   const finished = Promise.withResolvers();
   translationJob = { controller, done: finished.promise };
+  const { signal } = controller;
+  const onProgress = taskProgress(event, 'translation', input?.requestId, signal);
   try {
     await engine.releaseModel();
-    return await translator.translate({ ...input, signal: controller.signal });
+    return await translator.translate({ ...input, signal, onProgress });
   } finally {
     translationJob = undefined;
     finished.resolve();
   }
 }
 
-async function transcribeEpisode(input) {
+async function transcribeEpisode(input, event) {
   if (!input || typeof input.modelId !== 'string') throw new Error('请选择转录模型。');
   if (transcription) throw new Error('本机有一个字幕正在生成。');
   if (translationJob) throw new Error('请等字幕翻译完成后再转录。');
@@ -130,6 +146,8 @@ async function transcribeEpisode(input) {
   const finished = Promise.withResolvers();
   transcription = { controller, done: finished.promise };
   const { signal } = controller;
+  const onProgress = taskProgress(event, 'transcription', input.requestId, signal);
+  const transcribe = (filePath) => engine.transcribe({ modelId, filePath, signal, onProgress });
   try {
     if (input.chooseFile === true) {
       const selected = await dialog.showOpenDialog(window, {
@@ -138,21 +156,25 @@ async function transcribeEpisode(input) {
         filters: [{ name: '音频和视频', extensions: localMediaTypes }],
       });
       if (selected.canceled || signal.aborted || !selected.filePaths[0]) return null;
-      return await engine.transcribe({ modelId, filePath: selected.filePaths[0], signal });
+      return await transcribe(selected.filePaths[0]);
     }
 
     if (input.demo === true) {
       const filePath = app.isPackaged ? join(process.resourcesPath, 'demo-fr.mp3') : demoPath;
-      return await engine.transcribe({ modelId, filePath, signal });
+      return await transcribe(filePath);
     }
 
     if (typeof input.audioUrl !== 'string') throw new Error('没有可转录的播客音频。');
     if (typeof input.transcriptId !== 'string' || !input.transcriptId.trim() || Buffer.byteLength(input.transcriptId) > 512) {
       throw new Error('无法为这一集匹配字幕与音频。');
     }
-    const snapshot = await episodeAudio.capture(input.audioUrl, { signal });
+    onProgress?.({ phase: 'download' });
+    const snapshot = await episodeAudio.capture(input.audioUrl, {
+      signal,
+      onProgress: onProgress && ((completed, total) => onProgress({ phase: 'download', completed, total })),
+    });
     try {
-      const result = await engine.transcribe({ modelId, filePath: snapshot.filePath, signal });
+      const result = await transcribe(snapshot.filePath);
       signal.throwIfAborted();
       await episodeAudio.bind(snapshot.audioUrl, { id: input.transcriptId, text: result.text });
       return { ...result, audioUrl: snapshot.audioUrl };

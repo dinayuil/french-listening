@@ -104,6 +104,93 @@ function stderrSuffix(value) {
   return tail ? ` ${tail.slice(0, 600)}` : '';
 }
 
+// Vibe 0.6.17's streamed transcription reports whisper's real inference
+// progress (0-100) and one event per segment. Rebuilding WebVTT from those
+// segments matches the non-streaming endpoint's formatter
+// (server/crates/vibe-server/src/server/format.rs), keeping the returned text
+// unchanged while progress is available.
+function vttTimestamp(seconds) {
+  const milliseconds = Math.max(0, Math.round(seconds * 100)) * 10;
+  const ms = milliseconds % 1000;
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const s = totalSeconds % 60;
+  const m = Math.floor(totalSeconds / 60) % 60;
+  const h = Math.floor(totalSeconds / 3600);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+    + `:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+function formatVtt(segments) {
+  let output = 'WEBVTT\n\n';
+  segments.forEach((segment, index) => {
+    if (index > 0) output += '\n';
+    output += `${vttTimestamp(segment.start)} --> ${vttTimestamp(segment.end)}\n`
+      + `${segment.text.trim()}\n`;
+  });
+  return output;
+}
+
+async function readTranscriptionStream(body, onPercent) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const segments = [];
+  let buffer = '';
+  let sawResult = false;
+
+  function handleLine(line) {
+    if (!line) return;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      throw new EngineError('invalid_response', '转录服务返回了无法解析的流式数据。');
+    }
+    switch (event?.type) {
+      case 'progress': {
+        const percent = Math.round(Number(event.progress));
+        if (Number.isFinite(percent) && percent >= 0 && percent <= 100) onPercent(percent);
+        return;
+      }
+      case 'segment':
+        if (typeof event.start === 'number' && Number.isFinite(event.start)
+          && typeof event.end === 'number' && Number.isFinite(event.end)
+          && typeof event.text === 'string') {
+          segments.push({ start: event.start, end: event.end, text: event.text });
+        }
+        return;
+      case 'result':
+        sawResult = true;
+        return;
+      case 'error': {
+        const message = typeof event.message === 'string' && event.message.trim()
+          ? event.message.trim().slice(0, 600)
+          : '转录服务返回错误。';
+        throw new EngineError(event.code === 'busy' ? 'busy' : 'transcription_failed', message);
+      }
+      default:
+    }
+  }
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline;
+      while ((newline = buffer.indexOf('\n')) !== -1) {
+        handleLine(buffer.slice(0, newline).trim());
+        buffer = buffer.slice(newline + 1);
+      }
+    }
+    buffer += decoder.decode();
+    handleLine(buffer.trim());
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+
+  return { segments, sawResult };
+}
+
 function audioExtensionFromUrl(value) {
   try {
     const extension = extname(new URL(value).pathname).toLowerCase();
@@ -489,7 +576,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     });
   }
 
-  async function transcribe({ modelId, audioUrl, filePath, signal } = {}) {
+  async function transcribe({ modelId, audioUrl, filePath, signal, onProgress } = {}) {
     ensureOpen();
     if (busy) throw new EngineError('busy', '已经有一个转录任务在运行。');
 
@@ -535,8 +622,18 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     let downloadedPath = null;
     let decodedPath = null;
     let usingSession = false;
+    let reportedPercent = 0;
+
+    // Progress is best-effort: a renderer callback must never break a long run.
+    const report = progress => {
+      if (typeof onProgress !== 'function') return;
+      try {
+        onProgress(progress);
+      } catch {}
+    };
 
     try {
+      report({ phase: 'prepare' });
       await ready;
       ensureOpen();
       if (combined.aborted) throw abortError(combined);
@@ -583,6 +680,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
         run.abort(new EngineError('timeout', '音频解码超时。'));
       }, DECODE_TIMEOUT_MS);
       decodedPath = join(tempDir, `decoded-${randomUUID()}.wav`);
+      report({ phase: 'decode' });
       try {
         await decodeAudio(inputPath, decodedPath, combined);
       } finally {
@@ -598,6 +696,9 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
         throw new EngineError('input_too_large', '解码后的音频超过 1 GB 的上限。');
       }
 
+      if (!session || session.exited || session.modelPath !== modelPath) {
+        report({ phase: 'starting' });
+      }
       const current = await ensureSession(model, modelPath, combined);
       usingSession = true;
       if (combined.aborted) {
@@ -620,14 +721,15 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
         form.set('file', await openAsBlob(decodedPath, { type: 'audio/wav' }), basename(decodedPath));
         form.set('language', 'fr');
         form.set('response_format', 'vtt');
+        form.set('stream', 'true');
 
         const response = await fetch(
           `http://127.0.0.1:${current.port}/v1/audio/transcriptions`,
           { method: 'POST', body: form, signal: requestSignal },
         );
-        const body = await response.text();
 
         if (!response.ok) {
+          const body = await response.text();
           let message = body.trim().slice(0, 600);
           let code = 'transcription_failed';
           try {
@@ -640,17 +742,28 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
             message || `转录服务返回 HTTP ${response.status}。`,
           );
         }
-
-        if (!/^\uFEFF?\s*WEBVTT(?:\s|$)/.test(body)) {
-          throw new EngineError('invalid_response', '转录服务没有返回 WebVTT 字幕。');
+        if (!response.body) {
+          throw new EngineError('invalid_response', '转录服务没有返回流式响应。');
         }
+
+        report({ phase: 'transcribe', completed: 0, total: 100 });
+        const { segments, sawResult } = await readTranscriptionStream(response.body, percent => {
+          if (percent <= reportedPercent) return;
+          reportedPercent = percent;
+          report({ phase: 'transcribe', completed: percent, total: 100 });
+        });
+
         if (requestSignal.aborted) {
           const reason = abortError(requestSignal);
           if (usingSession) await discardSession(reason);
           throw reason;
         }
+        if (!sawResult) {
+          throw new EngineError('invalid_response', '转录服务没有返回完整的转录结果。');
+        }
+        report({ phase: 'format' });
         usingSession = false;
-        return { text: body, type: 'vtt' };
+        return { text: formatVtt(segments), type: 'vtt' };
       } catch (error) {
         if (requestSignal.aborted) {
           const reason = abortError(requestSignal);

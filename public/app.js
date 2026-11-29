@@ -11,6 +11,7 @@
     captions: "ecoute.captions.v1",
     checkins: "ecoute.checkins.v1",
     preferences: "ecoute.preferences.v1",
+    listeningHistory: "ecoute.listeningHistory.v1",
     desktopModel: "ecoute.desktop.model.v1",
     desktopTranslationModel: "ecoute.desktop.translation-model.v1",
     webdavActivity: "ecoute.webdav.activity.v1",
@@ -41,7 +42,11 @@
   const EPISODE_BATCH = 20;
   const RATES = [0.75, 1, 1.25, 1.5];
   const MAX_CAPTION_BYTES = 4 * 1024 * 1024;
-  const ROUTES = ["today", "subscriptions", "checkin"];
+  const LISTENING_HISTORY_LIMIT = 2000;
+  const LISTENING_HISTORY_MIN_SECONDS = 1;
+  const LISTENING_HISTORY_WRITE_MS = 5000;
+  const LISTENING_HISTORY_MAX_STEP_SECONDS = 2.5;
+  const ROUTES = ["today", "history", "subscriptions", "checkin"];
 
   const demo = Object.freeze({
     kind: "audio",
@@ -81,6 +86,7 @@
     calendarCursor: startOfMonth(new Date()),
     editingSubscriptionId: null,
     captionTarget: null,
+    listeningHistory: [],
     storageOk: true,
     storageWarningShown: false,
     pendingPracticeFocus: false,
@@ -97,6 +103,7 @@
     },
     desktop: {
       available: false,
+      taskProgressOff: null,
       models: [],
       modelsStatus: "idle",
       modelsError: "",
@@ -115,6 +122,8 @@
         status: "idle",
         practiceKey: "",
         desktopId: "",
+        requestId: "",
+        progress: null,
         error: "",
         startedAt: 0,
         chooseFile: false,
@@ -132,6 +141,8 @@
         downloadingModelId: "",
         downloadError: "",
         jobToken: 0,
+        requestId: "",
+        progress: null,
         status: "idle",
         error: "",
       },
@@ -168,6 +179,20 @@
     slowTimer: null,
     loadingSlow: false,
   };
+
+  const listeningSession = {
+    practice: null,
+    key: "",
+    playing: false,
+    evidence: 0,
+    lastSaveEvidence: 0,
+    lastTime: 0,
+    duration: null,
+    recordedAt: 0,
+    pendingSeek: false,
+  };
+
+  let pendingListeningResume = null;
 
   /* ------------------------------------------------------------------
      Small utilities
@@ -770,6 +795,8 @@
       }
     }
 
+    loadListeningHistory();
+
     for (const subscription of state.subscriptions) {
       state.feeds.set(subscription.id, {
         status: "loading",
@@ -804,6 +831,217 @@
 
   function savePreferences() {
     return writeJson(STORAGE.preferences, state.preferences);
+  }
+
+  /* ------------------------------------------------------------------
+     Listening history: RSS podcast playback snapshots
+     ------------------------------------------------------------------ */
+
+  function listeningHistoryKey(feedUrl, episodeId) {
+    const canonical = canonicalActivityFeedUrl(feedUrl);
+    const id = typeof episodeId === "string" ? episodeId.trim() : "";
+    if (!canonical || !id) return "";
+    return JSON.stringify(["rss", canonical, id]);
+  }
+
+  function isPodcastPractice(practice) {
+    return Boolean(
+      practice &&
+        practice.kind === "audio" &&
+        !practice.isDemo &&
+        typeof practice.episodeId === "string" &&
+        practice.episodeId.trim() &&
+        listeningHistoryKey(practice.feedUrl, practice.episodeId) &&
+        asHttpUrl(practice.audioUrl),
+    );
+  }
+
+  function historyEntryFromPractice(practice, position, duration) {
+    if (!isPodcastPractice(practice)) return null;
+    const feedUrl = canonicalActivityFeedUrl(practice.feedUrl);
+    const episodeId = practice.episodeId.trim();
+    const key = listeningHistoryKey(feedUrl, episodeId);
+    if (!key) return null;
+    const transcripts = Array.isArray(practice.transcripts)
+      ? practice.transcripts.map(normalizeTranscriptCandidate).filter(Boolean).slice(0, 12)
+      : [];
+    const published = parseDate(practice.publishedAt);
+    const total = Number(duration || practice.durationSeconds);
+    const lastPosition = Number.isFinite(Number(position)) ? Math.max(0, Number(position)) : 0;
+    return {
+      key,
+      practiceKey: practice.key,
+      feedId: typeof practice.feedId === "string" ? practice.feedId : "",
+      feedUrl,
+      episodeId,
+      title: ninthOr(practice.title, "未命名节目").slice(0, 300),
+      source: ninthOr(practice.source, hostOf(feedUrl) || "播客").slice(0, 160),
+      description: cleanText(practice.description).slice(0, 600),
+      cover: asHttpUrl(practice.cover, { image: true }),
+      audioUrl: asHttpUrl(practice.audioUrl),
+      link: asHttpUrl(practice.link),
+      durationSeconds: Number.isFinite(total) && total > 0 ? total : null,
+      publishedAt: published ? published.toISOString() : null,
+      transcripts,
+      lastPlayedAt: new Date().toISOString(),
+      lastPosition:
+        Number.isFinite(total) && total > 0
+          ? Math.min(lastPosition, total)
+          : lastPosition,
+    };
+  }
+
+  function sanitizeListeningHistoryEntry(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const feedUrl = canonicalActivityFeedUrl(raw.feedUrl);
+    const episodeId =
+      typeof raw.episodeId === "string" ? raw.episodeId.trim().slice(0, 300) : "";
+    const key = listeningHistoryKey(feedUrl, episodeId);
+    const audioUrl = asHttpUrl(raw.audioUrl);
+    const lastPlayed = parseDate(raw.lastPlayedAt);
+    if (!key || !audioUrl || !lastPlayed) return null;
+    const duration = Number(raw.durationSeconds);
+    const position = Number(raw.lastPosition);
+    const published = parseDate(raw.publishedAt);
+    const feedId = typeof raw.feedId === "string" ? raw.feedId.trim().slice(0, 120) : "";
+    const practiceKey =
+      typeof raw.practiceKey === "string" && raw.practiceKey.trim()
+        ? raw.practiceKey.trim().slice(0, 500)
+        : episodePracticeKey(feedId || "history", episodeId);
+    return {
+      key,
+      practiceKey,
+      feedId,
+      feedUrl,
+      episodeId,
+      title: ninthOr(raw.title, "未命名节目").slice(0, 300),
+      source: ninthOr(raw.source, hostOf(feedUrl) || "播客").slice(0, 160),
+      description: cleanText(raw.description).slice(0, 600),
+      cover: asHttpUrl(raw.cover, { image: true }),
+      audioUrl,
+      link: asHttpUrl(raw.link),
+      durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
+      publishedAt: published ? published.toISOString() : null,
+      transcripts: Array.isArray(raw.transcripts)
+        ? raw.transcripts.map(normalizeTranscriptCandidate).filter(Boolean).slice(0, 12)
+        : [],
+      lastPlayedAt: lastPlayed.toISOString(),
+      lastPosition:
+        Number.isFinite(position) && position > 0
+          ? duration > 0
+            ? Math.min(position, duration)
+            : position
+          : 0,
+    };
+  }
+
+  function sortListeningHistory() {
+    state.listeningHistory.sort((a, b) => {
+      const aTime = Date.parse(a.lastPlayedAt) || 0;
+      const bTime = Date.parse(b.lastPlayedAt) || 0;
+      if (aTime !== bTime) return bTime - aTime;
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+    });
+    if (state.listeningHistory.length > LISTENING_HISTORY_LIMIT) {
+      state.listeningHistory.length = LISTENING_HISTORY_LIMIT;
+    }
+  }
+
+  function loadListeningHistory() {
+    const stored = readJson(STORAGE.listeningHistory, []);
+    state.listeningHistory = [];
+    if (!Array.isArray(stored)) return;
+    const seen = new Map();
+    for (const raw of stored) {
+      const entry = sanitizeListeningHistoryEntry(raw);
+      if (!entry) continue;
+      const current = seen.get(entry.key);
+      if (!current || Date.parse(entry.lastPlayedAt) > Date.parse(current.lastPlayedAt)) {
+        seen.set(entry.key, entry);
+      }
+    }
+    state.listeningHistory = Array.from(seen.values());
+    sortListeningHistory();
+  }
+
+  function saveListeningHistory() {
+    sortListeningHistory();
+    return writeJson(STORAGE.listeningHistory, state.listeningHistory);
+  }
+
+  function recordListeningHistory(practice, position, duration) {
+    const entry = historyEntryFromPractice(practice, position, duration);
+    if (!entry) return false;
+    const previous = state.listeningHistory.find((item) => item.key === entry.key);
+    const merged = previous ? { ...previous, ...entry } : entry;
+    state.listeningHistory = [
+      merged,
+      ...state.listeningHistory.filter((item) => item.key !== entry.key),
+    ];
+    return saveListeningHistory();
+  }
+
+  function resetListeningSession(practice) {
+    const podcast = isPodcastPractice(practice);
+    listeningSession.practice = podcast ? practice : null;
+    listeningSession.key = podcast ? practice.key : "";
+    listeningSession.playing = false;
+    listeningSession.evidence = 0;
+    listeningSession.lastSaveEvidence = 0;
+    listeningSession.lastTime = 0;
+    listeningSession.duration = podcast ? practice.durationSeconds || null : null;
+    listeningSession.recordedAt = 0;
+    listeningSession.pendingSeek = false;
+  }
+
+  function listeningSessionFor(practice) {
+    if (!isPodcastPractice(practice)) return null;
+    if (listeningSession.key !== practice.key) resetListeningSession(practice);
+    return listeningSession;
+  }
+
+  function flushListeningHistory() {
+    const session = listeningSession;
+    if (!session.practice || !isPodcastPractice(session.practice)) return;
+    if (session.evidence <= session.lastSaveEvidence + 0.05) return;
+    if (!session.recordedAt && session.evidence < LISTENING_HISTORY_MIN_SECONDS) return;
+    const position = Number.isFinite(session.lastTime) ? Math.max(0, session.lastTime) : 0;
+    if (recordListeningHistory(session.practice, position, session.duration)) {
+      session.recordedAt = Date.now();
+      session.lastSaveEvidence = session.evidence;
+    }
+  }
+
+  function noteListeningProgress() {
+    if (!audio) return;
+    const practice = state.active;
+    if (!audioMatchesActive() || !isPodcastPractice(practice)) return;
+    const session = listeningSessionFor(practice);
+    if (!session) return;
+    const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    session.duration = getPracticeDuration(practice);
+    if (!session.playing) {
+      session.lastTime = current;
+      session.pendingSeek = false;
+      return;
+    }
+    const delta = current - session.lastTime;
+    const seeked =
+      session.pendingSeek || (typeof audio.seeking === "boolean" && audio.seeking);
+    session.pendingSeek = false;
+    session.lastTime = current;
+    if (!Number.isFinite(delta) || delta <= 0 || delta > LISTENING_HISTORY_MAX_STEP_SECONDS || seeked) {
+      return;
+    }
+    session.evidence += delta;
+    if (session.evidence < LISTENING_HISTORY_MIN_SECONDS) return;
+    const now = Date.now();
+    if (!session.recordedAt || now - session.recordedAt >= LISTENING_HISTORY_WRITE_MS) {
+      if (recordListeningHistory(practice, current, session.duration)) {
+        session.recordedAt = now;
+        session.lastSaveEvidence = session.evidence;
+      }
+    }
   }
 
   /* ------------------------------------------------------------------
@@ -1092,6 +1330,30 @@
       durationSeconds: episode.durationSeconds,
       publishedAt: episode.publishedAt,
       transcripts: episode.transcripts,
+    };
+  }
+
+  function practiceFromHistoryEntry(entry) {
+    if (!entry) return null;
+    return {
+      kind: "audio",
+      key: entry.practiceKey || episodePracticeKey(entry.feedId || "history", entry.episodeId),
+      id: entry.episodeId,
+      episodeId: entry.episodeId,
+      feedId: entry.feedId || "",
+      feedUrl: entry.feedUrl,
+      isDemo: false,
+      title: entry.title,
+      source: entry.source,
+      description: entry.description,
+      cover: entry.cover,
+      audioUrl: entry.audioUrl,
+      link: entry.link,
+      durationSeconds: entry.durationSeconds,
+      publishedAt: entry.publishedAt,
+      transcripts: Array.isArray(entry.transcripts)
+        ? entry.transcripts.map((item) => ({ ...item }))
+        : [],
     };
   }
 
@@ -2281,6 +2543,199 @@
     return "占用内存较少，配置较低的电脑运行更轻松。";
   }
 
+  /* ------------------------------------------------------------------
+     Desktop task progress
+     ------------------------------------------------------------------ */
+
+  const TASK_PROGRESS_STAGES = {
+    transcription: {
+      starting: "准备转录",
+      download: "下载模型",
+      prepare: "准备音频",
+      decode: "解码音频",
+      transcribe: "识别语音",
+      format: "整理字幕",
+    },
+    translation: {
+      starting: "准备翻译",
+      download: "准备模型",
+      prepare: "准备文本",
+      decode: "读取字幕",
+      transcribe: "翻译中文",
+      translate: "翻译中文",
+    },
+  };
+
+  const TASK_PROGRESS_PHASES = new Set([
+    "download",
+    "prepare",
+    "decode",
+    "transcribe",
+    "format",
+    "starting",
+    "translate",
+  ]);
+
+  function normalizeTaskProgress(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const task = raw.task === "translation" ? "translation" : raw.task === "transcription" ? "transcription" : "";
+    const requestId = typeof raw.requestId === "string" ? raw.requestId.trim().slice(0, 200) : "";
+    if (!task || !requestId) return null;
+    const phase =
+      typeof raw.phase === "string" && TASK_PROGRESS_PHASES.has(raw.phase)
+        ? raw.phase
+        : "";
+    const completed = Number(raw.completed);
+    const total = Number(raw.total);
+    return {
+      task,
+      requestId,
+      phase,
+      completed: Number.isFinite(completed) && completed >= 0 ? completed : null,
+      total: Number.isFinite(total) && total > 0 ? total : null,
+    };
+  }
+
+  function taskProgressInfo(task, progress) {
+    const phases = TASK_PROGRESS_STAGES[task] || {};
+    const phase = progress && progress.phase ? progress.phase : "starting";
+    const stage = phases[phase] || (task === "translation" ? "翻译中文" : "转录中");
+    const completed = progress ? progress.completed : null;
+    const total = progress ? progress.total : null;
+    const determinate =
+      Number.isFinite(completed) &&
+      Number.isFinite(total) &&
+      total > 0 &&
+      completed >= 0 &&
+      completed <= total;
+    const percent = determinate ? clamp(Math.round((completed / total) * 100), 0, 100) : 0;
+    let detail = "进行中…";
+    if (determinate) {
+      if (task === "transcription" && phase === "download") {
+        detail = `${formatBytes(completed) || "0 B"} / ${formatBytes(total) || "…"}`;
+      } else if (task === "translation") {
+        detail = `${Math.round(completed)} / ${Math.round(total)} 段`;
+      } else {
+        detail = `${percent}%`;
+      }
+    } else if (task === "transcription" && phase === "download" && Number.isFinite(completed)) {
+      detail = formatBytes(completed) || "进行中…";
+    }
+    return { stage, detail, determinate, percent };
+  }
+
+  function buildTaskProgress(task, progress, label) {
+    const info = taskProgressInfo(task, progress);
+    return h(
+      "div",
+      {
+        class: `task-progress${info.determinate ? "" : " is-indeterminate"}`,
+        "data-task-progress": task,
+        role: "group",
+        "aria-label": label,
+      },
+      h(
+        "div",
+        { class: "task-progress__head" },
+        h("span", {
+          class: "task-progress__stage",
+          "data-task-stage": true,
+          role: "status",
+          "aria-live": "polite",
+          "aria-atomic": "true",
+          text: info.stage,
+        }),
+        h("span", {
+          class: "task-progress__detail",
+          "data-task-detail": true,
+          text: info.detail,
+        }),
+      ),
+      h(
+        "div",
+        {
+          class: "task-progress__track",
+          role: "progressbar",
+          "aria-label": label,
+          "aria-valuemin": "0",
+          "aria-valuemax": "100",
+          "aria-valuenow": info.determinate ? String(info.percent) : undefined,
+          "aria-valuetext": info.determinate ? info.detail : info.stage,
+        },
+        h("span", {
+          class: "task-progress__fill",
+          "data-task-fill": true,
+          style: `width:${info.percent}%`,
+        }),
+      ),
+    );
+  }
+
+  function updateTaskProgressDom(task, progress) {
+    const info = taskProgressInfo(task, progress);
+    for (const root of $all(`[data-task-progress="${task}"]`)) {
+      root.classList.toggle("is-indeterminate", !info.determinate);
+      const stage = $("[data-task-stage]", root);
+      if (stage && stage.textContent !== info.stage) stage.textContent = info.stage;
+      const detail = $("[data-task-detail]", root);
+      if (detail && detail.textContent !== info.detail) detail.textContent = info.detail;
+      const bar = $(".task-progress__track", root);
+      if (bar) {
+        if (info.determinate) {
+          bar.setAttribute("aria-valuenow", String(info.percent));
+          bar.setAttribute("aria-valuetext", info.detail);
+        } else {
+          bar.removeAttribute("aria-valuenow");
+          bar.setAttribute("aria-valuetext", info.stage);
+        }
+      }
+      const fill = $("[data-task-fill]", root);
+      if (fill) fill.style.width = `${info.percent}%`;
+    }
+  }
+
+  function handleDesktopTaskProgress(raw) {
+    const progress = normalizeTaskProgress(raw);
+    if (!progress) return;
+    if (progress.task === "transcription") {
+      const generation = state.desktop.generation;
+      if (
+        generation.status !== "running" ||
+        !generation.requestId ||
+        progress.requestId !== generation.requestId
+      ) {
+        return;
+      }
+      generation.progress = progress;
+      updateTaskProgressDom("transcription", progress);
+      return;
+    }
+    const translation = state.desktop.translation;
+    const editor = state.desktop.editor;
+    if (
+      !editor ||
+      !editor.translating ||
+      translation.status !== "loading" ||
+      !translation.requestId ||
+      progress.requestId !== translation.requestId
+    ) {
+      return;
+    }
+    translation.progress = progress;
+    updateTaskProgressDom("translation", progress);
+  }
+
+  function setupDesktopTaskProgress(api) {
+    const desktop = state.desktop;
+    if (!api || typeof api.onTaskProgress !== "function" || desktop.taskProgressOff) return;
+    try {
+      const off = api.onTaskProgress((payload) => handleDesktopTaskProgress(payload));
+      if (typeof off === "function") desktop.taskProgressOff = off;
+    } catch (error) {
+      console.warn("écoute: task progress listener failed", error);
+    }
+  }
+
   function sanitizeSavedDesktopTranscript(raw, fallback = {}) {
     if (!raw || typeof raw !== "object") return null;
     const text =
@@ -2493,6 +2948,8 @@
     } else {
       params.chooseFile = true;
     }
+    const requestId = uid("transcription");
+    params.requestId = requestId;
 
     desktop.generation.token += 1;
     const token = desktop.generation.token;
@@ -2501,6 +2958,8 @@
       status: "running",
       practiceKey: practice.key,
       desktopId: id,
+      requestId,
+      progress: { phase: "starting", completed: null, total: null },
       error: "",
       startedAt: Date.now(),
       chooseFile: Boolean(params.chooseFile),
@@ -2523,6 +2982,8 @@
       }
       if (!result) {
         desktop.generation.status = "idle";
+        desktop.generation.requestId = "";
+        desktop.generation.progress = null;
         desktop.generation.error = "";
         refreshDesktopSurfaces();
         showToast("没有选择文件，本次没有生成字幕。");
@@ -2553,6 +3014,8 @@
       desktop.drafts.set(id, draft);
       pendingAudioUrl = null;
       desktop.generation.status = "idle";
+      desktop.generation.requestId = "";
+      desktop.generation.progress = null;
       desktop.generation.error = "";
       refreshDesktopSurfaces();
 
@@ -2576,6 +3039,8 @@
       }
       discardDesktopAudioSnapshot(pendingAudioUrl);
       desktop.generation.status = "error";
+      desktop.generation.requestId = "";
+      desktop.generation.progress = null;
       desktop.generation.error = desktopErrorText(error, "本机转写没有完成，请稍后再试。");
       refreshDesktopSurfaces();
       showToast(desktop.generation.error, { tone: "error", duration: 6500 });
@@ -2588,6 +3053,8 @@
     if (desktop.generation.status !== "running") return;
     desktop.generation.token += 1;
     desktop.generation.status = "idle";
+    desktop.generation.requestId = "";
+    desktop.generation.progress = null;
     desktop.generation.error = "";
     const cancellation = cancelDesktopTranscription();
     desktop.cancelPromise = cancellation;
@@ -3467,7 +3934,7 @@
       section.appendChild(
         h(
           "div",
-          { class: "editor-generation", role: "status", "aria-live": "polite" },
+          { class: "editor-generation" },
           h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
           h("span", { text: "正在生成中文草稿，已保存的译文不会改动。" }),
           h(
@@ -3479,6 +3946,7 @@
             },
             "取消翻译",
           ),
+          buildTaskProgress("translation", state.desktop.translation.progress, "中文翻译进度"),
         ),
       );
     } else if (editor.manualBusy) {
@@ -3941,6 +4409,8 @@
     const wasRunning = editor ? editor.translating : false;
     translation.jobToken += 1;
     translation.status = "idle";
+    translation.requestId = "";
+    translation.progress = null;
     translation.error = "";
     const api = desktopApi();
     if (api && typeof api.cancelTranslation === "function") {
@@ -4006,7 +4476,10 @@
     }));
     const paragraphs = editor.paragraphs.map((paragraph) => String(paragraph || "").trim());
     const token = (translation.jobToken += 1);
+    const requestId = uid("translation");
     translation.status = "loading";
+    translation.requestId = requestId;
+    translation.progress = { phase: "starting", completed: null, total: null };
     translation.error = "";
     editor.translating = true;
     editor.translationError = "";
@@ -4018,6 +4491,7 @@
         modelId: model.id,
         cues,
         paragraphs,
+        requestId,
       });
       if (
         translation.jobToken !== token ||
@@ -4041,6 +4515,8 @@
       editor.translating = false;
       editor.dirty = true;
       translation.status = "idle";
+      translation.requestId = "";
+      translation.progress = null;
       translation.error = "";
       renderEditor();
       window.requestAnimationFrame(() => {
@@ -4053,6 +4529,8 @@
       if (!state.desktop.editor || state.desktop.editor !== editor) return;
       editor.translating = false;
       translation.status = "error";
+      translation.requestId = "";
+      translation.progress = null;
       translation.error = desktopErrorText(error, "中文翻译没有完成，请稍后再试。");
       editor.translationError = translation.error;
       syncEditorFromDom();
@@ -5047,6 +5525,9 @@
           "aria-live": "polite",
           text: status,
         }),
+        running
+          ? buildTaskProgress("transcription", desktop.generation.progress, "本机转录进度")
+          : null,
       ),
       controls,
     );
@@ -5357,6 +5838,7 @@
     const api = desktopApi();
     state.desktop.available = Boolean(api);
     if (!api) return;
+    setupDesktopTaskProgress(api);
     loadDesktopActivity();
     renderDesktopSidebarStatus();
     void loadDesktopModels();
@@ -5624,7 +6106,8 @@
       else link.removeAttribute("aria-current");
     }
     const titles = {
-      today: "今日练习 · écoute.",
+      today: "正在练习 · écoute.",
+      history: "收听历史 · écoute.",
       subscriptions: "订阅节目 · écoute.",
       checkin: "打卡 · écoute.",
     };
@@ -5672,6 +6155,8 @@
     const fragment = document.createDocumentFragment();
     if (state.view === "today") {
       fragment.appendChild(buildTodayView());
+    } else if (state.view === "history") {
+      fragment.appendChild(buildHistoryView());
     } else if (state.view === "subscriptions") {
       fragment.appendChild(buildSubscriptionsView());
     } else {
@@ -5685,6 +6170,7 @@
 
     if (state.view === "today") {
       syncAudioForActivePractice();
+      applyPendingListeningResume();
       syncAudioUI();
       if (state.active.kind === "video") initVideoPlayer();
       updateActiveCueForCurrentTime(currentMediaTime());
@@ -5744,6 +6230,16 @@
   function activatePractice(practice, origin = "library") {
     if (!practice) return;
     const same = state.active && state.active.key === practice.key;
+    if (!same) {
+      flushListeningHistory();
+      resetListeningSession(practice);
+    }
+    if (
+      pendingListeningResume &&
+      (origin !== "history" || pendingListeningResume.key !== practice.key)
+    ) {
+      pendingListeningResume = null;
+    }
     state.active = practice;
     state.activeOrigin = origin;
     lastActiveCueIndex = -1;
@@ -5839,6 +6335,8 @@
     const practice = state.active;
     const practiceChanged = audio.dataset.practiceKey !== practice.key;
     if (practiceChanged) {
+      flushListeningHistory();
+      resetListeningSession(practice);
       pauseAudio();
       clearAudioSlowTimer();
       audio.dataset.practiceKey = practice.key;
@@ -5862,6 +6360,8 @@
       return;
     }
 
+    flushListeningHistory();
+    resetListeningSession(practice);
     pauseAudio();
     clearAudioSlowTimer();
     if (!sourceUrl) {
@@ -6008,6 +6508,7 @@
       updateMiniPlayer();
       return;
     }
+    noteListeningProgress();
     const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
     const duration = getPracticeDuration();
     const deck = $(".player-deck");
@@ -6036,6 +6537,7 @@
   function audioLoadedMetadata() {
     if (!audioMatchesActive()) return;
     clearAudioSlowTimer();
+    applyPendingListeningResume();
     if (audioState.statusKind !== "error" && !audio.paused) {
       setAudioStatus("");
     } else if (audioState.statusKind !== "error") {
@@ -6043,6 +6545,25 @@
     }
     syncAudioUI();
     updateActiveCueForCurrentTime(audio.currentTime);
+  }
+
+  function applyPendingListeningResume() {
+    if (!pendingListeningResume || !audioMatchesActive()) return;
+    if (pendingListeningResume.key !== state.active.key) return;
+    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
+    const target = clamp(
+      Number(pendingListeningResume.position) || 0,
+      0,
+      duration ? Math.max(0, duration - 1) : Number.MAX_SAFE_INTEGER,
+    );
+    pendingListeningResume = null;
+    if (target <= 0) return;
+    try {
+      audio.currentTime = target;
+    } catch {
+      return;
+    }
+    audioTimeUpdate();
   }
 
   function playAudio() {
@@ -6208,6 +6729,7 @@
     if (!audio) return;
     audio.addEventListener("loadstart", () => {
       if (!audioMatchesActive()) return;
+      resetListeningSession(state.active);
       if (audioState.statusKind !== "error") setAudioStatus("正在载入音频…");
     });
     audio.addEventListener("loadedmetadata", audioLoadedMetadata);
@@ -6224,6 +6746,12 @@
     });
     audio.addEventListener("play", () => {
       if (!audioMatchesActive()) return;
+      const session = listeningSessionFor(state.active);
+      if (session) {
+        session.playing = true;
+        session.lastTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        session.duration = getPracticeDuration(state.active);
+      }
       clearAudioSlowTimer();
       setAudioStatus("");
       const deck = $(".player-deck");
@@ -6233,12 +6761,21 @@
     });
     audio.addEventListener("playing", () => {
       if (!audioMatchesActive()) return;
+      const session = listeningSessionFor(state.active);
+      if (session && !session.playing) {
+        session.playing = true;
+        session.lastTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      }
       clearAudioSlowTimer();
       setAudioStatus("");
       updateActiveCueForCurrentTime(audio.currentTime);
     });
     audio.addEventListener("pause", () => {
       if (!audioMatchesActive()) return;
+      if (listeningSession.key === audio.dataset.practiceKey) {
+        listeningSession.playing = false;
+        flushListeningHistory();
+      }
       const deck = $(".player-deck");
       if (deck) deck.classList.remove("is-playing");
       if (!audio.ended && audioState.statusKind !== "error") {
@@ -6265,6 +6802,13 @@
     });
     audio.addEventListener("ended", () => {
       if (!audioMatchesActive()) return;
+      if (listeningSession.key === audio.dataset.practiceKey) {
+        listeningSession.playing = false;
+        listeningSession.lastTime = Number.isFinite(audio.currentTime)
+          ? audio.currentTime
+          : listeningSession.lastTime;
+        flushListeningHistory();
+      }
       setAudioStatus("播放结束。");
       updateActiveCueForCurrentTime(-1);
       updateAudioPlayButtons();
@@ -6278,7 +6822,10 @@
     });
     audio.addEventListener("timeupdate", audioTimeUpdate);
     audio.addEventListener("seeking", () => {
-      if (audioMatchesActive()) {
+      const session = listeningSessionFor(state.active);
+      if (session && audioMatchesActive()) {
+        session.pendingSeek = true;
+        session.lastTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
         updateActiveCueForCurrentTime(audio.currentTime);
         audioTimeUpdate();
       }
@@ -6832,20 +7379,29 @@
     const record = state.transcriptRecords.get(state.active.key);
     const cues = record && record.status === "ready" ? record.cues : [];
     const list = $(".transcript-list");
-    const cueNodes = list ? $all(".cue", list) : [];
-    let index = findCueIndex(cues, Number(time));
-
-    const currentlyMarked = cueNodes.findIndex((node) => node.classList.contains("is-active"));
-    if (index === lastActiveCueIndex && (index < 0 || currentlyMarked === index)) return;
+    const cueNodes = list ? $all(".cue[data-action='seek-cue']", list) : [];
+    const index = findCueIndex(cues, Number(time));
+    const activeNode =
+      index >= 0
+        ? cueNodes.find((node) => Number(node.dataset.index) === index) || null
+        : null;
+    const currentlyMarked = cueNodes.find((node) => node.classList.contains("is-active"));
+    if (
+      index === lastActiveCueIndex &&
+      ((!activeNode && !currentlyMarked) ||
+        (activeNode && currentlyMarked === activeNode))
+    ) {
+      return;
+    }
 
     for (const node of cueNodes) {
       node.classList.remove("is-active");
       node.removeAttribute("aria-current");
     }
-    if (index >= 0 && cueNodes[index]) {
-      cueNodes[index].classList.add("is-active");
-      cueNodes[index].setAttribute("aria-current", "true");
-      scrollCueIntoView(cueNodes[index]);
+    if (activeNode) {
+      activeNode.classList.add("is-active");
+      activeNode.setAttribute("aria-current", "true");
+      scrollCueIntoView(activeNode);
     }
     lastActiveCueIndex = index;
   }
@@ -7428,13 +7984,12 @@
         ...(group.sharedItems || []).map(buildBilingualSharedCue),
         ...(group.cueItems || []).map(buildBilingualCueButton),
       ];
-      const blockNode = h(
-        "article",
-        {
-          class: `bilingual-block${timed ? "" : " is-untimed"}`,
-          "data-translation-index": String(group.blockIndex),
-        },
-        timed
+      const sourceText = String(group.block.text || "").trim();
+      const frenchColumn = frenchNodes.length
+        ? h("div", { class: "bilingual-block__fr" }, frenchNodes)
+        : null;
+      const chineseColumn = sourceText
+        ? timed
           ? h(
               "button",
               {
@@ -7466,11 +8021,45 @@
                 lang: "zh-CN",
                 text: group.block.text,
               }),
-            ),
-        frenchNodes.length
-          ? h("div", { class: "bilingual-block__fr" }, frenchNodes)
-          : null,
-      );
+            )
+        : null;
+
+      let blockNode;
+      if (frenchColumn && chineseColumn) {
+        blockNode = h(
+          "article",
+          {
+            class: `bilingual-block${timed ? "" : " is-untimed"}`,
+            "data-translation-index": String(group.blockIndex),
+          },
+          frenchColumn,
+          chineseColumn,
+        );
+      } else if (frenchColumn) {
+        blockNode = h(
+          "article",
+          {
+            class: `bilingual-block is-french-only${timed ? "" : " is-untimed"}`,
+            "data-translation-index": String(group.blockIndex),
+          },
+          h("p", {
+            class: "bilingual-block__orphan-label",
+            text: "这段还没有中文译文",
+          }),
+          frenchColumn,
+        );
+      } else if (chineseColumn) {
+        blockNode = h(
+          "article",
+          {
+            class: `bilingual-block is-chinese-only${timed ? "" : " is-untimed"}`,
+            "data-translation-index": String(group.blockIndex),
+          },
+          chineseColumn,
+        );
+      } else {
+        continue;
+      }
       list.appendChild(blockNode);
     }
     return list;
@@ -7521,13 +8110,30 @@
     blocks.forEach((block, index) => {
       const french = record.paragraphs[index];
       const text = String(block.text || "").trim();
+      if (!text && !french) return;
       if (!text) {
-        if (!french) return;
         list.appendChild(
           h(
             "article",
             { class: "bilingual-block is-untimed is-french-only" },
+            h("p", { class: "bilingual-block__orphan-label", text: "这段还没有中文译文" }),
             h("p", { class: "bilingual-block__paragraph", lang: "fr", text: french }),
+          ),
+        );
+        return;
+      }
+      const chinese = h(
+        "div",
+        { class: "bilingual-block__zh is-static" },
+        h("span", { class: "bilingual-block__range", text: "无时间轴" }),
+        h("span", { class: "bilingual-block__text", lang: "zh-CN", text }),
+      );
+      if (!french) {
+        list.appendChild(
+          h(
+            "article",
+            { class: "bilingual-block is-untimed is-chinese-only" },
+            chinese,
           ),
         );
         return;
@@ -7536,15 +8142,8 @@
         h(
           "article",
           { class: "bilingual-block is-untimed" },
-          h(
-            "div",
-            { class: "bilingual-block__zh is-static" },
-            h("span", { class: "bilingual-block__range", text: "无时间轴" }),
-            h("span", { class: "bilingual-block__text", lang: "zh-CN", text }),
-          ),
-          french
-            ? h("p", { class: "bilingual-block__paragraph", lang: "fr", text: french })
-            : null,
+          h("p", { class: "bilingual-block__paragraph", lang: "fr", text: french }),
+          chinese,
         ),
       );
     });
@@ -8101,9 +8700,23 @@
     );
   }
 
+  function transcriptIsBilingual(practice) {
+    const record = practice ? state.transcriptRecords.get(practice.key) : null;
+    return Boolean(
+      record &&
+        record.status === "ready" &&
+        record.source === "desktop" &&
+        record.translation &&
+        record.translation.blocks.length &&
+        desktopBilingualMode(record) === "bilingual",
+    );
+  }
+
   function buildStudyArea(practice) {
     const grid = h("div", {
-      class: `study-grid${state.preferences.captionsVisible ? "" : " is-captions-hidden"}`,
+      class: `study-grid${state.preferences.captionsVisible ? "" : " is-captions-hidden"}${
+        transcriptIsBilingual(practice) ? " has-bilingual" : ""
+      }`,
     });
     grid.appendChild(buildTranscriptPanel(practice));
     grid.appendChild(
@@ -8147,6 +8760,8 @@
     const focusView = hadFocus ? activeElement.dataset.view || "" : "";
     const next = buildTranscriptPanel(state.active);
     old.replaceWith(next);
+    const grid = $(".study-grid");
+    if (grid) grid.classList.toggle("has-bilingual", transcriptIsBilingual(state.active));
     lastActiveCueIndex = -1;
     updateActiveCueForCurrentTime(currentMediaTime());
     if (hadFocus) {
@@ -8275,10 +8890,10 @@
   function buildTodayView() {
     ensureTranscript(state.active);
     const head = buildPageHead({
-      eyebrow: `每日法语 · ${formatLongDate()}`,
-      title: "今日练习",
+      eyebrow: `精听 · ${formatLongDate()}`,
+      title: "正在练习",
       subtitle:
-        "先听示范，或从订阅的节目里挑一条精听。字幕可以随时隐藏，也可以逐句回放。",
+        "当前打开的节目、字幕和精听工具都在这里。可以从订阅节目或收听历史继续换一条。",
       side: buildStreakPill(),
     });
     head.classList.add("page-head--today");
@@ -8292,6 +8907,181 @@
     fragment.append(buildStudyArea(state.active));
     return fragment;
   }
+
+  /* ------------------------------------------------------------------
+     Listening history view
+     ------------------------------------------------------------------ */
+
+  function historyPlayedLabel(entry) {
+    const parts = [];
+    if (entry.lastPlayedAt) parts.push(`最近收听 ${formatShortDate(entry.lastPlayedAt)}`);
+    if (entry.lastPosition > 1) parts.push(`上次听到 ${formatTime(entry.lastPosition)}`);
+    return parts.join(" · ");
+  }
+
+  function buildHistoryRow(entry) {
+    const practice = practiceFromHistoryEntry(entry);
+    const active = Boolean(practice && state.active.key === practice.key);
+    const cover = h("div", { class: "history-cover", "aria-hidden": "true" });
+    cover.appendChild(
+      h("span", {
+        class: "history-cover__fallback",
+        text: initialOf(entry.source || entry.title),
+      }),
+    );
+    const coverUrl = practice ? artworkForPractice(practice) : "";
+    if (coverUrl) {
+      const img = h("img", {
+        src: coverUrl,
+        alt: "",
+        loading: "lazy",
+        decoding: "async",
+      });
+      img.addEventListener("error", () => img.remove());
+      cover.appendChild(img);
+    }
+
+    const meta = [];
+    if (entry.source) meta.push(entry.source);
+    const played = historyPlayedLabel(entry);
+    if (played) meta.push(played);
+    if (entry.durationSeconds) meta.push(formatDuration(entry.durationSeconds));
+    if (entry.transcripts && entry.transcripts.length) meta.push("节目提供字幕");
+
+    const actions = h(
+      "div",
+      { class: "history-row__actions" },
+      h(
+        "button",
+        {
+          class: "button button--small button--primary",
+          type: "button",
+          "data-action": "use-history",
+          "data-history-key": entry.key,
+          title: active
+            ? "回到正在练习的节目，不会自动播放"
+            : "重新打开这条节目，不会自动播放",
+        },
+        active ? icon("arrow-right") : icon("play"),
+        active ? "返回练习" : "继续精听",
+      ),
+      entry.link
+        ? h(
+            "a",
+            {
+              class: "text-button",
+              href: entry.link,
+              target: "_blank",
+              rel: "noopener noreferrer",
+            },
+            "原始页面",
+            icon("external"),
+          )
+        : null,
+    );
+
+    return h(
+      "article",
+      {
+        class: `history-row${active ? " is-active" : ""}`,
+        "data-history-key": entry.key,
+        "data-history-search": [entry.title, entry.source, formatShortDate(entry.lastPlayedAt)]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase(),
+      },
+      cover,
+      h(
+        "div",
+        { class: "history-row__body" },
+        h("p", { class: "history-row__meta", text: meta.join(" · ") }),
+        h("h2", { class: "history-row__title", lang: "fr", text: entry.title }),
+        entry.description
+          ? h("p", {
+              class: "history-row__desc",
+              text: truncateText(entry.description, 150),
+            })
+          : null,
+        actions,
+      ),
+    );
+  }
+
+  function buildHistoryView() {
+    const entries = state.listeningHistory;
+    const head = buildPageHead({
+      eyebrow: "本机收听记录",
+      title: "收听历史",
+      subtitle: "按最近收听时间排列。可按节目名或单集标题查找。",
+      side: entries.length
+        ? h("span", { class: "history-count", text: `${entries.length} 条` })
+        : null,
+    });
+    const fragment = document.createDocumentFragment();
+    fragment.append(head);
+
+    if (!entries.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("clock")),
+          h("h3", { text: "还没有收听记录" }),
+          h("p", {
+            text: "真正播放过一段播客后，这里会记住那一条；只打开或拖动进度不会留下记录。",
+          }),
+          h(
+            "div",
+            { class: "empty-state__actions" },
+            h(
+              "a",
+              { class: "button button--small", href: "#/subscriptions" },
+              icon("rss"),
+              "浏览订阅节目",
+            ),
+          ),
+        ),
+      );
+    } else {
+      fragment.append(
+        h(
+          "label",
+          { class: "history-filter" },
+          h("span", { class: "history-filter__label", text: "筛选" }),
+          h("input", {
+            class: "history-filter__input",
+            type: "search",
+            placeholder: "按节目名或单集标题查找",
+            autocomplete: "off",
+            spellcheck: "false",
+            "data-history-filter": true,
+          }),
+        ),
+      );
+      const list = h("div", { class: "history-list", "data-history-list": true });
+      entries.forEach((entry) => {
+        list.appendChild(buildHistoryRow(entry));
+      });
+      fragment.append(list);
+      fragment.append(
+        h("p", {
+          class: "history-filter-empty",
+          "data-history-empty": true,
+          role: "status",
+          hidden: true,
+          text: "没有匹配的收听记录。",
+        }),
+      );
+      fragment.append(
+        h("p", {
+          class: "history-note",
+          text: "只保存在这台设备上，不随 WebDAV 同步；即使节目已从订阅里消失，也能从这里重新打开。",
+        }),
+      );
+    }
+    return fragment;
+  }
+
 
   /* ------------------------------------------------------------------
      Subscriptions view
@@ -9334,7 +10124,7 @@
                   },
                   "撤销今天的打卡",
                 )
-              : h("a", { class: "text-button", href: "#/today" }, "去今日练习"),
+              : h("a", { class: "text-button", href: "#/today" }, "去正在练习"),
           ),
         ),
         h(
@@ -10233,7 +11023,23 @@
   function handleViewInput(event) {
     if (event.target.matches('[data-player-progress]')) {
       seekFromRange(event.target.value);
+      return;
     }
+    if (event.target.matches("[data-history-filter]")) {
+      filterListeningHistory(event.target.value);
+    }
+  }
+
+  function filterListeningHistory(value) {
+    const query = String(value || "").trim().toLowerCase();
+    let visible = 0;
+    for (const row of $all("[data-history-search]")) {
+      const show = !query || row.dataset.historySearch.includes(query);
+      row.hidden = !show;
+      if (show) visible += 1;
+    }
+    const empty = $("[data-history-empty]");
+    if (empty) empty.hidden = visible > 0;
   }
 
   function handleCalendarMove(direction) {
@@ -10329,7 +11135,26 @@
         if (!episode || !record || record.status !== "ready") break;
         const practice = practiceFromEpisode(subscription, record.data, episode);
         activatePractice(practice, "library");
-        showToast("已载入今日练习。");
+        showToast("已载入正在练习的节目。");
+        break;
+      }
+      case "use-history": {
+        const key = trigger.dataset.historyKey || "";
+        const entry = state.listeningHistory.find((item) => item.key === key);
+        if (!entry) break;
+        const practice = practiceFromHistoryEntry(entry);
+        if (!practice) break;
+        const sameActive = state.active && state.active.key === practice.key;
+        pendingListeningResume =
+          !sameActive && entry.lastPosition > 1
+            ? { key: practice.key, position: entry.lastPosition }
+            : null;
+        activatePractice(practice, "history");
+        showToast(
+          sameActive
+            ? "已回到正在练习的节目。"
+            : "已载入收听历史中的节目。",
+        );
         break;
       }
       case "use-video": {
@@ -10503,6 +11328,13 @@
     dom.miniToggle.addEventListener("click", () => {
       if (!audioMatchesActive()) return;
       toggleAudioPlayback();
+    });
+
+    window.addEventListener("pagehide", () => {
+      flushListeningHistory();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushListeningHistory();
     });
 
     bindDialogInfrastructure();

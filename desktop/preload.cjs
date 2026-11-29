@@ -11,7 +11,14 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.location
     'getWebdavSettings', 'setWebdavSettings', 'testWebdav', 'syncWebdav',
     'discardAudioSnapshot',
   ];
-  contextBridge.exposeInMainWorld('ecouteDesktop', Object.fromEntries(
+  const api = Object.fromEntries(
     methods.map(method => [method, payload => ipcRenderer.invoke(`ecoute:${method}`, payload)]),
-  ));
+  );
+  api.onTaskProgress = (callback) => {
+    if (typeof callback !== 'function') throw new TypeError('Expected a progress callback.');
+    const receive = (_event, progress) => callback(progress);
+    ipcRenderer.on('ecoute:taskProgress', receive);
+    return () => ipcRenderer.removeListener('ecoute:taskProgress', receive);
+  };
+  contextBridge.exposeInMainWorld('ecouteDesktop', api);
 }
