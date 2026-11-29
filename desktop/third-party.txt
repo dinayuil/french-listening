@@ -1,0 +1,13 @@
+This Windows package includes the standalone Vibe engine v0.6.17, its FFmpeg distribution, and a multilingual Whisper Base model. The components are shipped and launched as separate executables, or read as model data.
+
+Vibe server v0.6.17 is MIT licensed. See LICENSE-vibe.txt.
+Source and binaries: https://github.com/thewh1teagle/vibe/releases/tag/server-v0.6.17
+
+Whisper Base is MIT licensed. See LICENSE-whisper.txt.
+Model conversion and files: https://huggingface.co/ggerganov/whisper.cpp/tree/f281eb45af861ab5e5297d23694b7d46e090c02c
+Original model and code: https://github.com/openai/whisper
+
+The included FFmpeg executable is the Gyan Windows essentials build from the upstream Vibe bundle. See COPYING-ffmpeg-GPLv3.txt.
+Build and source references: https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2
+FFmpeg 9.0.2 source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+Vibe upstream bundle recipe: https://github.com/thewh1teagle/vibe/blob/server-v0.6.17/server/chorefile

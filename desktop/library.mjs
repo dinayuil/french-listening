@@ -1,0 +1,889 @@
+/**
+ * Confirmed-transcript store and optional private WebDAV sync.
+ *
+ * This module is deliberately independent of Electron's app lifecycle, the
+ * renderer and the local transcription engine. The Electron main process owns
+ * the data directory and passes `safeStorage` for OS-protected passwords.
+ *
+ * Local layout under `dataDir`:
+ *   transcripts/<sha256(id)>.json          current confirmed record
+ *   transcripts/archive/<sha256(id)>/<digest>.json
+ *   webdav.json                            settings + encrypted password only
+ *
+ * WebDAV layout under the configured collection:
+ *   ecoute-transcripts-v1/<digest>.json
+ *
+ * A record is immutable and content-addressed: `digest` is the SHA-256 of the
+ * canonical record payload. Every save is a new revision, so two devices can
+ * never overwrite each other's revision. Sync is two-way and manual; it never
+ * deletes remote records. A deterministic winner (savedAt, then digest) is
+ * made current locally and every losing revision is kept in the local archive.
+ *
+ * Password rules for setWebdavSettings:
+ *   - omitted/undefined password keeps the old password only while URL and
+ *     username stay the same; changing either always drops the old password;
+ *   - null or an explicitly empty/blank string clears the password;
+ *   - a non-blank string replaces it, encrypted with safeStorage.
+ *
+ * Drafts must never reach this module. Only records the user confirmed are
+ * saved and therefore eligible for sync.
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import { readFile, readdir, mkdir, open, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { XMLParser } from 'fast-xml-parser';
+import ipaddr from 'ipaddr.js';
+
+const SETTINGS_VERSION = 1;
+const RECORD_VERSION = 1;
+const REMOTE_FOLDER = 'ecoute-transcripts-v1/';
+const MAX_RECORD_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES = 5 * 1024 * 1024;
+const MAX_TITLE_BYTES = 4096;
+const MAX_SOURCE_BYTES = 16 * 1024;
+const MAX_ID_BYTES = 512;
+const MAX_XML_BYTES = 4 * 1024 * 1024;
+const MAX_REMOTE_ENTRIES = 5000;
+const MAX_TOTAL_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_LOCAL_REVISIONS = 10000;
+const REQUEST_TIMEOUT_MS = 30000;
+const MAX_REDIRECTS = 3;
+const DIGEST_NAME = /^([0-9a-f]{64})\.json$/;
+const LOCAL_HASH = /^([0-9a-f]{64})\.json$/;
+const ARCHIVE_DIR = /^[0-9a-f]{64}$/;
+const PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>' +
+  '<d:propfind xmlns:d="DAV:"><d:prop>' +
+  '<d:resourcetype/><d:getcontentlength/><d:getetag/>' +
+  '</d:prop></d:propfind>';
+
+const xmlParser = new XMLParser({
+  ignoreAttributes: true,
+  removeNSPrefix: true,
+  trimValues: true,
+});
+
+function sha256(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function createMutex() {
+  let tail = Promise.resolve();
+  return function runExclusive(task) {
+    const run = tail.then(task, task);
+    tail = run.then(() => undefined, () => undefined);
+    return run;
+  };
+}
+
+function asArray(value) {
+  if (value === undefined || value === null) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function byteLength(value) {
+  return Buffer.byteLength(value, 'utf8');
+}
+
+function assertString(value, field, maxBytes, { allowEmpty = true, noControls = false } = {}) {
+  if (typeof value !== 'string') throw new TypeError(`${field} must be a string.`);
+  if (byteLength(value) > maxBytes) throw new Error(`${field} is too long.`);
+  if (!allowEmpty && value.length === 0) throw new Error(`${field} must not be empty.`);
+  if (noControls && /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error(`${field} contains control characters.`);
+  }
+  return value;
+}
+
+function validateId(value) {
+  assertString(value, 'Transcript id', MAX_ID_BYTES, { allowEmpty: false, noControls: true });
+  if (!value.trim()) throw new Error('Transcript id must not be blank.');
+  return value;
+}
+
+function validateSavedAt(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
+    throw new Error('savedAt must be an ISO-8601 UTC timestamp.');
+  }
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) || date.toISOString() !== value) {
+    throw new Error('savedAt is not a valid timestamp.');
+  }
+  return value;
+}
+
+function recordPayload(record) {
+  return JSON.stringify({
+    v: RECORD_VERSION,
+    id: record.id,
+    title: record.title,
+    source: record.source,
+    text: record.text,
+    savedAt: record.savedAt,
+  });
+}
+
+function recordDigest(record) {
+  return sha256(recordPayload(record));
+}
+
+function makeRecord(input) {
+  const id = validateId(input.id);
+  const title = assertString(input.title ?? '', 'Transcript title', MAX_TITLE_BYTES);
+  const source = assertString(input.source ?? '', 'Transcript source', MAX_SOURCE_BYTES);
+  const text = assertString(input.text, 'Transcript text', MAX_TEXT_BYTES);
+  const savedAt = validateSavedAt(input.savedAt ?? new Date().toISOString());
+  const payload = { v: RECORD_VERSION, id, title, source, text, savedAt };
+  return { ...payload, digest: recordDigest(payload) };
+}
+
+function serializeRecord(record) {
+  return JSON.stringify({
+    v: RECORD_VERSION,
+    id: record.id,
+    title: record.title,
+    source: record.source,
+    text: record.text,
+    savedAt: record.savedAt,
+    digest: record.digest,
+  });
+}
+
+function parseRecord(raw) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error('The transcript record is not valid JSON.');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('The transcript record is not an object.');
+  }
+  if (data.v !== RECORD_VERSION) throw new Error('Unsupported transcript record version.');
+  if (typeof data.digest !== 'string' || !/^[0-9a-f]{64}$/.test(data.digest)) {
+    throw new Error('The transcript record has an invalid digest.');
+  }
+  for (const field of ['id', 'title', 'source', 'text', 'savedAt']) {
+    if (typeof data[field] !== 'string') {
+      throw new Error(`The transcript record has no valid ${field}.`);
+    }
+  }
+  const record = makeRecord({
+    id: data.id,
+    title: data.title,
+    source: data.source,
+    text: data.text,
+    savedAt: data.savedAt,
+  });
+  if (record.digest !== data.digest) throw new Error('The transcript record digest does not match.');
+  return record;
+}
+
+function publicRecord(record) {
+  return {
+    id: record.id,
+    title: record.title,
+    source: record.source,
+    text: record.text,
+    savedAt: record.savedAt,
+  };
+}
+
+function compareRecords(a, b) {
+  const timeA = Date.parse(a.savedAt);
+  const timeB = Date.parse(b.savedAt);
+  if (timeA !== timeB) return timeA - timeB;
+  return a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0;
+}
+
+function isLoopbackHost(hostname) {
+  const host = hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1)
+    : hostname;
+  if (host.toLowerCase() === 'localhost' || host.toLowerCase().endsWith('.localhost')) return true;
+  try {
+    const address = ipaddr.parse(host);
+    if (address.kind() === 'ipv6' && address.isIPv4MappedAddress()) {
+      return address.toIPv4Address().range() === 'loopback';
+    }
+    return address.range() === 'loopback';
+  } catch {
+    return false;
+  }
+}
+
+function normalizeCollectionUrl(value) {
+  if (typeof value !== 'string') throw new TypeError('WebDAV URL must be a string.');
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error('WebDAV URL is not valid.');
+  }
+  if (url.username || url.password) throw new Error('WebDAV URL must not contain credentials.');
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('WebDAV URL must use http or https.');
+  }
+  if (url.search || url.hash) throw new Error('WebDAV URL must not contain a query or fragment.');
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+    throw new Error('WebDAV requires HTTPS unless the server is on this device.');
+  }
+  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  return url.toString();
+}
+
+async function writeFileAtomic(file, contents, mode = 0o600) {
+  await mkdir(dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  let handle = null;
+  try {
+    handle = await open(temp, 'wx', mode);
+    await handle.writeFile(contents, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    try {
+      await rename(temp, file);
+    } catch (error) {
+      // Windows can refuse to replace a file another process has open.
+      if (error.code !== 'EPERM' && error.code !== 'EEXIST') throw error;
+      await rm(file, { force: true });
+      await rename(temp, file);
+    }
+  } catch (error) {
+    if (handle) await handle.close().catch(() => undefined);
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function readTextIfExists(file) {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function currentPath(dataDir, id) {
+  return join(dataDir, 'transcripts', `${sha256(id)}.json`);
+}
+
+function archivePath(dataDir, record) {
+  return join(dataDir, 'transcripts', 'archive', sha256(record.id), `${record.digest}.json`);
+}
+
+async function archiveRecord(dataDir, record) {
+  const file = archivePath(dataDir, record);
+  await writeFileAtomic(file, serializeRecord(record));
+}
+
+async function readCurrentRecord(dataDir, id) {
+  const raw = await readTextIfExists(currentPath(dataDir, id));
+  return raw === null ? null : parseRecord(raw);
+}
+
+function addRevision(byId, record) {
+  let revisions = byId.get(record.id);
+  if (!revisions) {
+    revisions = new Map();
+    byId.set(record.id, revisions);
+  }
+  revisions.set(record.digest, record);
+}
+
+async function loadLocalRevisions(dataDir) {
+  const byId = new Map();
+  const transcriptsDir = join(dataDir, 'transcripts');
+  let entries;
+  try {
+    entries = await readdir(transcriptsDir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return byId;
+    throw error;
+  }
+
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || !LOCAL_HASH.test(entry.name)) continue;
+    try {
+      const record = parseRecord(await readFile(join(transcriptsDir, entry.name), 'utf8'));
+      if (`${sha256(record.id)}.json` !== entry.name) continue;
+      addRevision(byId, record);
+      count += 1;
+    } catch {
+      // A damaged local file is not synced and does not block other records.
+    }
+  }
+
+  const archiveRoot = join(transcriptsDir, 'archive');
+  let archiveDirs = [];
+  try {
+    archiveDirs = await readdir(archiveRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  for (const directory of archiveDirs) {
+    if (!directory.isDirectory() || !ARCHIVE_DIR.test(directory.name)) continue;
+    const directoryPath = join(archiveRoot, directory.name);
+    let files = [];
+    try {
+      files = await readdir(directoryPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      const match = file.isFile() ? DIGEST_NAME.exec(file.name) : null;
+      if (!match) continue;
+      try {
+        const record = parseRecord(await readFile(join(directoryPath, file.name), 'utf8'));
+        if (record.digest !== match[1]) continue;
+        if (sha256(record.id) !== directory.name) continue;
+        addRevision(byId, record);
+        count += 1;
+      } catch {
+        // Ignore damaged archive entries.
+      }
+    }
+  }
+
+  if (count > MAX_LOCAL_REVISIONS) throw new Error('The local transcript archive is too large to sync.');
+  return byId;
+}
+
+async function readSettings(dataDir) {
+  const file = join(dataDir, 'webdav.json');
+  const raw = await readTextIfExists(file);
+  if (raw === null) {
+    return { version: SETTINGS_VERSION, url: '', username: '', enabled: false, password: null };
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error('The WebDAV settings file is corrupted.');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('The WebDAV settings file is corrupted.');
+  }
+  const url = typeof data.url === 'string' ? normalizeCollectionUrl(data.url) : '';
+  const username = typeof data.username === 'string' ? data.username : '';
+  const enabled = data.enabled === true;
+  const password = typeof data.password === 'string' && data.password.length > 0
+    ? data.password
+    : null;
+  return { version: SETTINGS_VERSION, url, username, enabled, password };
+}
+
+function publicSettings(settings) {
+  return {
+    url: settings.url,
+    username: settings.username,
+    hasPassword: Boolean(settings.password),
+    enabled: settings.enabled,
+  };
+}
+
+function requireSafeStorage(safeStorage) {
+  if (!safeStorage || typeof safeStorage.encryptString !== 'function' ||
+      typeof safeStorage.decryptString !== 'function') {
+    throw new Error('Operating-system credential protection is unavailable.');
+  }
+  if (typeof safeStorage.isEncryptionAvailable === 'function' && !safeStorage.isEncryptionAvailable()) {
+    throw new Error('Operating-system credential protection is unavailable.');
+  }
+}
+
+function encryptPassword(safeStorage, password) {
+  requireSafeStorage(safeStorage);
+  let encrypted;
+  try {
+    encrypted = safeStorage.encryptString(password);
+  } catch {
+    throw new Error('The WebDAV password could not be encrypted.');
+  }
+  if (!Buffer.isBuffer(encrypted) && !(encrypted instanceof Uint8Array)) {
+    throw new Error('Operating-system credential protection returned an invalid result.');
+  }
+  return Buffer.from(encrypted).toString('base64');
+}
+
+function decryptPassword(safeStorage, settings) {
+  if (!settings.password) return '';
+  requireSafeStorage(safeStorage);
+  try {
+    const decrypted = safeStorage.decryptString(Buffer.from(settings.password, 'base64'));
+    if (typeof decrypted !== 'string') throw new Error('invalid');
+    return decrypted;
+  } catch {
+    throw new Error('The stored WebDAV password could not be decrypted.');
+  }
+}
+
+function authHeaderFor(settings, safeStorage) {
+  if (!settings.username && !settings.password) return null;
+  const password = decryptPassword(safeStorage, settings);
+  return `Basic ${Buffer.from(`${settings.username}:${password}`, 'utf8').toString('base64')}`;
+}
+
+function statusError(method, status) {
+  if (status === 401 || status === 403) {
+    return new Error(`WebDAV authentication failed (HTTP ${status}).`);
+  }
+  return new Error(`WebDAV ${method} failed (HTTP ${status}).`);
+}
+
+async function discard(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The response is already unusable; there is nothing to recover.
+  }
+}
+
+async function readLimited(response, limit) {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    await discard(response);
+    const error = new Error('The WebDAV response is too large.');
+    error.code = 'ERR_REMOTE_TOO_LARGE';
+    throw error;
+  }
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        const error = new Error('The WebDAV response is too large.');
+        error.code = 'ERR_REMOTE_TOO_LARGE';
+        throw error;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    if (total > limit) await reader.cancel().catch(() => undefined);
+    reader.releaseLock?.();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function davFetch(origin, inputUrl, { method = 'GET', headers = {}, body, auth }) {
+  let current = new URL(inputUrl);
+  if (current.origin !== origin) throw new Error('Refusing a WebDAV request outside its origin.');
+
+  for (let redirects = 0; ; redirects += 1) {
+    const requestHeaders = { 'User-Agent': 'ecoute-transcripts/1', ...headers };
+    if (auth) requestHeaders.Authorization = auth;
+
+    let response;
+    try {
+      response = await fetch(current, {
+        method,
+        headers: requestHeaders,
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        throw new Error('WebDAV request timed out.');
+      }
+      throw new Error('WebDAV request failed.');
+    }
+
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+
+    const location = response.headers.get('location');
+    await discard(response);
+    if (!location) throw new Error('WebDAV redirect had no destination.');
+    if (!['GET', 'HEAD', 'PROPFIND'].includes(method) || response.status === 303) {
+      throw new Error('WebDAV request redirected unexpectedly.');
+    }
+    if (redirects >= MAX_REDIRECTS) throw new Error('Too many WebDAV redirects.');
+
+    const next = new URL(location, current);
+    if (next.origin !== origin) {
+      // Do not follow: Authorization is intentionally never sent cross-origin.
+      throw new Error('Refusing a cross-origin WebDAV redirect.');
+    }
+    current = next;
+  }
+}
+
+function propfindResponse(xml) {
+  let document;
+  try {
+    document = xmlParser.parse(xml);
+  } catch {
+    throw new Error('WebDAV returned an invalid PROPFIND response.');
+  }
+  const multistatus = document?.multistatus;
+  if (!multistatus || typeof multistatus !== 'object') {
+    throw new Error('WebDAV returned an invalid PROPFIND response.');
+  }
+  return asArray(multistatus.response);
+}
+
+function responseProperties(response) {
+  const propstats = asArray(response?.propstat);
+  for (const propstat of propstats) {
+    const status = typeof propstat?.status === 'string' ? propstat.status : '';
+    if (status && !/\s200\b/.test(status)) continue;
+    if (propstat?.prop && typeof propstat.prop === 'object') return propstat.prop;
+  }
+  if (response?.prop && typeof response.prop === 'object') return response.prop;
+  return null;
+}
+
+function listRemoteRecords(xml, folderUrl, origin) {
+  const files = new Map();
+  const folderPath = folderUrl.pathname;
+  for (const response of propfindResponse(xml)) {
+    const href = response?.href;
+    if (typeof href !== 'string' || !href) continue;
+    let target;
+    try {
+      target = new URL(href, folderUrl);
+    } catch {
+      continue;
+    }
+    if (target.origin !== origin || !target.pathname.startsWith(folderPath)) continue;
+    const relative = target.pathname.slice(folderPath.length);
+    if (!relative || relative.includes('/')) continue;
+    let name;
+    try {
+      name = decodeURIComponent(relative);
+    } catch {
+      continue;
+    }
+    const match = DIGEST_NAME.exec(name);
+    if (!match) continue;
+    const props = responseProperties(response);
+    if (props?.resourcetype && typeof props.resourcetype === 'object' &&
+        Object.prototype.hasOwnProperty.call(props.resourcetype, 'collection')) {
+      continue;
+    }
+    const declared = Number(props?.getcontentlength);
+    const size = Number.isFinite(declared) && declared >= 0 ? declared : 0;
+    const digest = match[1];
+    const previous = files.get(digest);
+    if (!previous || size < previous.size) files.set(digest, { digest, size });
+    if (files.size > MAX_REMOTE_ENTRIES) {
+      throw new Error('The WebDAV transcript folder contains too many records.');
+    }
+  }
+  return files;
+}
+
+async function propfind(folderUrl, depth, origin, auth) {
+  return davFetch(origin, folderUrl, {
+    method: 'PROPFIND',
+    headers: { Depth: String(depth), 'Content-Type': 'application/xml; charset=utf-8' },
+    body: PROPFIND_BODY,
+    auth,
+  });
+}
+
+async function ensureCollection(folderUrl, origin, auth) {
+  const check = await propfind(folderUrl, 0, origin, auth);
+  if (check.status === 207 || check.status === 200) {
+    await discard(check);
+    return;
+  }
+  if (check.status !== 404) {
+    const status = check.status;
+    await discard(check);
+    throw statusError('PROPFIND', status);
+  }
+  await discard(check);
+
+  const made = await davFetch(origin, folderUrl, { method: 'MKCOL', auth });
+  if (made.status === 201 || made.status === 200 || made.status === 204 || made.status === 405) {
+    await discard(made);
+    return;
+  }
+  const status = made.status;
+  await discard(made);
+  throw statusError('MKCOL', status);
+}
+
+async function listCollection(folderUrl, origin, auth) {
+  const response = await propfind(folderUrl, 1, origin, auth);
+  if (response.status !== 207 && response.status !== 200) {
+    const status = response.status;
+    await discard(response);
+    throw statusError('PROPFIND', status);
+  }
+  let xml;
+  try {
+    xml = (await readLimited(response, MAX_XML_BYTES)).toString('utf8');
+  } catch (error) {
+    if (error.code === 'ERR_REMOTE_TOO_LARGE') {
+      throw new Error('The WebDAV folder listing is too large.');
+    }
+    throw error;
+  }
+  return listRemoteRecords(xml, folderUrl, origin);
+}
+
+async function putRecord(folderUrl, origin, auth, record) {
+  const body = serializeRecord(record);
+  if (byteLength(body) > MAX_RECORD_BYTES) throw new Error('The transcript record is too large to sync.');
+  const target = new URL(`${record.digest}.json`, folderUrl);
+  const response = await davFetch(origin, target, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'If-None-Match': '*' },
+    body,
+    auth,
+  });
+  const status = response.status;
+  await discard(response);
+  if (status === 412) return false;
+  if (status === 200 || status === 201 || status === 204) return true;
+  throw statusError('PUT', status);
+}
+
+async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget) {
+  if (size > MAX_RECORD_BYTES) return null;
+  if (budget.remaining <= 0) return null;
+  const target = new URL(`${digest}.json`, folderUrl);
+  const response = await davFetch(origin, target, { method: 'GET', auth });
+  if (response.status === 404) {
+    await discard(response);
+    return null;
+  }
+  if (response.status !== 200) {
+    const status = response.status;
+    await discard(response);
+    throw statusError('GET', status);
+  }
+
+  let buffer;
+  try {
+    buffer = await readLimited(response, Math.min(MAX_RECORD_BYTES, budget.remaining));
+  } catch (error) {
+    if (error.code === 'ERR_REMOTE_TOO_LARGE') return null;
+    throw error;
+  }
+  if (buffer.length > budget.remaining) return null;
+  budget.remaining -= buffer.length;
+
+  try {
+    const record = parseRecord(buffer.toString('utf8'));
+    return record.digest === digest ? record : null;
+  } catch {
+    // A malformed or mismatched remote record is ignored, never executed.
+    return null;
+  }
+}
+
+export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
+  if (typeof dataDir !== 'string' || !dataDir.trim()) {
+    throw new TypeError('dataDir must be a non-empty string.');
+  }
+  const root = dataDir;
+  const runExclusive = createMutex();
+
+  async function getTranscript(id) {
+    validateId(id);
+    const record = await readCurrentRecord(root, id);
+    return record ? publicRecord(record) : null;
+  }
+
+  async function saveTranscript(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError('saveTranscript expects an object.');
+    }
+    return runExclusive(async () => {
+      const record = makeRecord({
+        id: input.id,
+        title: input.title,
+        source: input.source,
+        text: input.text,
+        savedAt: new Date().toISOString(),
+      });
+      const previous = await readCurrentRecord(root, record.id).catch(() => null);
+      if (previous && previous.digest !== record.digest) await archiveRecord(root, previous);
+      await writeFileAtomic(currentPath(root, record.id), serializeRecord(record));
+      return publicRecord(record);
+    });
+  }
+
+  async function getWebdavSettings() {
+    return publicSettings(await readSettings(root));
+  }
+
+  async function setWebdavSettings(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError('setWebdavSettings expects an object.');
+    }
+    return runExclusive(async () => {
+      const current = await readSettings(root);
+      const has = key => Object.prototype.hasOwnProperty.call(input, key);
+
+      const url = has('url') ? normalizeCollectionUrl(input.url) : current.url;
+      const username = has('username')
+        ? assertString(input.username, 'WebDAV username', 1024)
+        : current.username;
+      const enabled = has('enabled') ? input.enabled : current.enabled;
+      if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean.');
+      if (enabled && !url) throw new Error('WebDAV cannot be enabled without a URL.');
+
+      const serverChanged = url !== current.url || username !== current.username;
+      let password = current.password;
+
+      if (has('password') && input.password !== undefined) {
+        if (input.password === null) {
+          password = null;
+        } else if (typeof input.password !== 'string') {
+          throw new TypeError('password must be a string or null.');
+        } else if (input.password.trim() === '') {
+          password = null;
+        } else {
+          password = encryptPassword(safeStorage, input.password);
+        }
+      } else if (serverChanged) {
+        // Never carry a credential to another server or account.
+        password = null;
+      }
+
+      const next = { version: SETTINGS_VERSION, url, username, enabled, password };
+      await writeFileAtomic(
+        join(root, 'webdav.json'),
+        JSON.stringify(next),
+      );
+      return publicSettings(next);
+    });
+  }
+
+  async function testWebdav() {
+    const settings = await readSettings(root);
+    if (!settings.url) throw new Error('WebDAV is not configured.');
+    const auth = authHeaderFor(settings, safeStorage);
+    const origin = new URL(settings.url).origin;
+    const response = await propfind(new URL(settings.url), 0, origin, auth);
+    if (response.status === 207 || response.status === 200) {
+      await discard(response);
+      return { connected: true };
+    }
+    const status = response.status;
+    await discard(response);
+    throw statusError('PROPFIND', status);
+  }
+
+  async function syncTranscripts() {
+    return runExclusive(async () => {
+      const settings = await readSettings(root);
+      if (!settings.url) throw new Error('WebDAV is not configured.');
+      // `enabled` is a UI/parent preference. An explicit sync call is still
+      // honoured; the parent decides when to offer or trigger it.
+
+      const auth = authHeaderFor(settings, safeStorage);
+      const rootUrl = new URL(settings.url);
+      const origin = rootUrl.origin;
+      const folderUrl = new URL(REMOTE_FOLDER, rootUrl);
+      if (folderUrl.origin !== origin) throw new Error('Invalid WebDAV collection URL.');
+
+      await ensureCollection(folderUrl, origin, auth);
+      const local = await loadLocalRevisions(root);
+      const listing = await listCollection(folderUrl, origin, auth);
+
+      const localByDigest = new Map();
+      const initialLocalDigests = new Map();
+      for (const [id, revisions] of local) {
+        initialLocalDigests.set(id, new Set(revisions.keys()));
+        for (const [digest, record] of revisions) localByDigest.set(digest, record);
+      }
+
+      const remoteInitialDigests = new Set(listing.keys());
+      let uploaded = 0;
+      for (const revisions of local.values()) {
+        for (const record of revisions.values()) {
+          if (remoteInitialDigests.has(record.digest)) continue;
+          const didUpload = await putRecord(folderUrl, origin, auth, record);
+          if (didUpload) uploaded += 1;
+        }
+      }
+
+      const combined = new Map();
+      for (const revisions of local.values()) {
+        for (const record of revisions.values()) addRevision(combined, record);
+      }
+
+      // Download every remote revision that is not already local, including
+      // historical revisions, so the archive is complete on both sides.
+      const budget = { remaining: MAX_TOTAL_DOWNLOAD_BYTES };
+      const remoteInitialRecords = new Map();
+      let downloaded = 0;
+      for (const [digest, meta] of listing) {
+        let record = localByDigest.get(digest);
+        if (!record) {
+          record = await getRemoteRecord(folderUrl, origin, auth, digest, meta.size, budget);
+          if (!record) continue;
+          addRevision(combined, record);
+          localByDigest.set(digest, record);
+          downloaded += 1;
+        }
+        remoteInitialRecords.set(digest, record);
+      }
+
+      let conflicts = 0;
+      const ids = new Set([...initialLocalDigests.keys(), ...combined.keys()]);
+      const remoteByLocalId = new Map();
+      for (const [digest, record] of remoteInitialRecords) {
+        let set = remoteByLocalId.get(record.id);
+        if (!set) {
+          set = new Set();
+          remoteByLocalId.set(record.id, set);
+        }
+        set.add(digest);
+      }
+      for (const id of ids) {
+        const localDigests = initialLocalDigests.get(id) ?? new Set();
+        const remoteDigests = remoteByLocalId.get(id) ?? new Set();
+        const localOnly = [...localDigests].some(digest => !remoteDigests.has(digest));
+        const remoteOnly = [...remoteDigests].some(digest => !localDigests.has(digest));
+        if (localOnly && remoteOnly) conflicts += 1;
+      }
+
+      // Deterministic winner per id; preserve every other revision.
+      for (const revisions of combined.values()) {
+        const records = [...revisions.values()];
+        let winner = records[0];
+        for (const record of records.slice(1)) {
+          if (compareRecords(record, winner) > 0) winner = record;
+        }
+        for (const record of records) {
+          if (record.digest !== winner.digest) await archiveRecord(root, record);
+        }
+
+        const file = currentPath(root, winner.id);
+        const current = await readCurrentRecord(root, winner.id).catch(() => null);
+        if (!current || current.digest !== winner.digest) {
+          if (current && current.digest !== winner.digest) await archiveRecord(root, current);
+          await writeFileAtomic(file, serializeRecord(winner));
+        }
+      }
+
+      return { uploaded, downloaded, conflicts };
+    });
+  }
+
+  return {
+    getTranscript,
+    saveTranscript,
+    getWebdavSettings,
+    setWebdavSettings,
+    testWebdav,
+    syncTranscripts,
+  };
+}

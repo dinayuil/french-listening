@@ -1,0 +1,7421 @@
+(() => {
+  "use strict";
+
+  /* ------------------------------------------------------------------
+     Constants and seed data
+     ------------------------------------------------------------------ */
+
+  const STORAGE = {
+    subscriptions: "ecoute.subscriptions.v1",
+    videos: "ecoute.videos.v1",
+    captions: "ecoute.captions.v1",
+    checkins: "ecoute.checkins.v1",
+    preferences: "ecoute.preferences.v1",
+    desktopModel: "ecoute.desktop.model.v1",
+  };
+
+  const DEFAULT_SUBSCRIPTIONS = [
+    {
+      id: "sub-le-crayon",
+      name: "Le Crayon",
+      url: "https://feeds.acast.com/public/shows/6929ae46a443330de9a91585",
+    },
+    {
+      id: "sub-hugo",
+      name: "HugoDécrypte - Actus et interviews",
+      url: "https://feeds.acast.com/public/shows/95497e34-ecc2-596a-b910-bb3342918621",
+    },
+  ];
+
+  const READ_INTERVAL_MS = 3500;
+  const FEED_TIMEOUT_MS = 30000;
+  const FEED_SLOW_MS = 9000;
+  const TRANSCRIPT_TIMEOUT_MS = 25000;
+  const TRANSCRIPT_SLOW_MS = 9000;
+  const VIDEO_SLOW_MS = 6500;
+  const YT_API_TIMEOUT_MS = 15000;
+  const EPISODE_BATCH = 20;
+  const RATES = [0.75, 1, 1.25, 1.5];
+  const MAX_CAPTION_BYTES = 4 * 1024 * 1024;
+  const ROUTES = ["today", "subscriptions", "checkin"];
+
+  const demo = Object.freeze({
+    kind: "audio",
+    key: "demo:une-nouvelle-vie-pour-les-livres",
+    id: "demo",
+    isDemo: true,
+    title: "Une nouvelle vie pour les livres",
+    source: "Atelier d’écoute",
+    description:
+      "一段约五十三秒的法语示范，配有同步字幕。卡米耶和弟弟走进街角的二手书店，让旧书重新遇见读者。",
+    cover: "/demo-cover.webp",
+    audioUrl: "/demo-fr.mp3",
+    link: null,
+    durationSeconds: 53,
+    publishedAt: null,
+    transcripts: [{ url: "/demo-fr.vtt", type: "vtt", language: "fr" }],
+  });
+
+  const state = {
+    view: null,
+    subscriptions: [],
+    feeds: new Map(),
+    videos: [],
+    captions: {},
+    checkins: new Set(),
+    preferences: {
+      rate: 1,
+      captionsVisible: true,
+      followTranscript: true,
+    },
+    active: demo,
+    activeOrigin: "demo",
+    recommendation: null,
+    transcriptRecords: new Map(),
+    activeFeedId: null,
+    episodeLimits: new Map(),
+    calendarCursor: startOfMonth(new Date()),
+    editingSubscriptionId: null,
+    captionTarget: null,
+    storageOk: true,
+    storageWarningShown: false,
+    pendingPracticeFocus: false,
+    youtube: {
+      token: 0,
+      player: null,
+      mode: "idle",
+      pollTimer: null,
+      slowTimer: null,
+      readyTimer: null,
+      fallbackFrame: null,
+      practiceKey: null,
+      frame: null,
+    },
+    desktop: {
+      available: false,
+      models: [],
+      modelsStatus: "idle",
+      modelsError: "",
+      modelsRequest: null,
+      selectedModelId: "",
+      downloadingModelId: "",
+      downloadError: "",
+      lookups: new Map(),
+      lookupTokens: new Map(),
+      saved: new Map(),
+      drafts: new Map(),
+      ignoredSaved: new Set(),
+      cancelPromise: null,
+      generation: {
+        token: 0,
+        status: "idle",
+        practiceKey: "",
+        desktopId: "",
+        error: "",
+        startedAt: 0,
+        chooseFile: false,
+      },
+      preview: null,
+      webdav: {
+        loaded: false,
+        loading: false,
+        loadPromise: null,
+        settings: null,
+        error: "",
+        status: "",
+        busy: "",
+        pendingAutoSync: false,
+        lastSync: null,
+      },
+    },
+  };
+
+  let dom = {};
+  let audio = null;
+  let toastTimer = null;
+  let confirmResolver = null;
+  let ytApiPromise = null;
+  let lastActiveCueIndex = -1;
+
+  const audioState = {
+    key: null,
+    status: "",
+    statusKind: "",
+    slowTimer: null,
+    loadingSlow: false,
+  };
+
+  /* ------------------------------------------------------------------
+     Small utilities
+     ------------------------------------------------------------------ */
+
+  function $(selector, root = document) {
+    return root.querySelector(selector);
+  }
+
+  function $all(selector, root = document) {
+    return Array.from(root.querySelectorAll(selector));
+  }
+
+  function h(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [key, value] of Object.entries(props)) {
+        if (value === undefined || value === null || value === false) continue;
+        if (key === "class") {
+          node.className = value;
+        } else if (key === "text") {
+          node.textContent = value;
+        } else if (key === "dataset") {
+          for (const [dataKey, dataValue] of Object.entries(value)) {
+            if (dataValue !== undefined && dataValue !== null && dataValue !== false) {
+              node.dataset[dataKey] = String(dataValue);
+            }
+          }
+        } else if (key.startsWith("on") && typeof value === "function") {
+          node.addEventListener(key.slice(2).toLowerCase(), value);
+        } else if (value === true) {
+          node.setAttribute(key, "");
+        } else {
+          node.setAttribute(key, String(value));
+        }
+      }
+    }
+    const append = (child) => {
+      if (child === null || child === undefined || child === false) return;
+      if (Array.isArray(child)) {
+        child.forEach(append);
+      } else if (child instanceof Node) {
+        node.appendChild(child);
+      } else {
+        node.appendChild(document.createTextNode(String(child)));
+      }
+    };
+    children.forEach(append);
+    return node;
+  }
+
+  function icon(name, className = "") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", `icon${className ? ` ${className}` : ""}`);
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", `#i-${name}`);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function clear(node) {
+    if (node) node.replaceChildren();
+  }
+
+  function escapeSelectorValue(value) {
+    if (window.CSS && typeof window.CSS.escape === "function") {
+      return window.CSS.escape(String(value));
+    }
+    return String(value).replace(/["\\]/g, "\\$&");
+  }
+
+  function localDateKey(date = new Date()) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  function startOfMonth(date) {
+    return new Date(date.getFullYear(), date.getMonth(), 1);
+  }
+
+  function addMonths(date, amount) {
+    return new Date(date.getFullYear(), date.getMonth() + amount, 1);
+  }
+
+  function isSameMonth(a, b) {
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth();
+  }
+
+  function dayOrdinal(date = new Date()) {
+    return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+  }
+
+  function parseDate(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const date = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+
+  function formatLongDate(date = new Date()) {
+    try {
+      return new Intl.DateTimeFormat("zh-CN", {
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+        weekday: "long",
+      })
+        .format(date)
+        .replace(/(日)(星期|周)/, "$1 · $2");
+    } catch {
+      return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+    }
+  }
+
+  function formatShortDate(value, options = {}) {
+    const date = value instanceof Date ? value : parseDate(value);
+    if (!date) return "";
+    const includeYear = options.includeYear === true || date.getFullYear() !== new Date().getFullYear();
+    try {
+      return new Intl.DateTimeFormat("zh-CN", {
+        ...(includeYear ? { year: "numeric" } : {}),
+        month: "long",
+        day: "numeric",
+      }).format(date);
+    } catch {
+      return includeYear
+        ? `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
+        : `${date.getMonth() + 1}月${date.getDate()}日`;
+    }
+  }
+
+  function formatWeekday(value) {
+    const date = value instanceof Date ? value : parseDate(value);
+    if (!date) return "";
+    try {
+      return new Intl.DateTimeFormat("zh-CN", { weekday: "short" }).format(date);
+    } catch {
+      return "";
+    }
+  }
+
+  function formatMonth(date) {
+    try {
+      return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long" }).format(date);
+    } catch {
+      return `${date.getFullYear()}年${date.getMonth() + 1}月`;
+    }
+  }
+
+  function formatTime(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric < 0) return "--:--";
+    const total = Math.floor(numeric);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    if (hours > 0) {
+      return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+    }
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  function formatDuration(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric <= 0) return null;
+    return formatTime(Math.ceil(numeric));
+  }
+
+  function formatBytes(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric <= 0) return "";
+    const units = ["B", "KB", "MB", "GB"];
+    let size = numeric;
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+      size /= 1024;
+      unit += 1;
+    }
+    const digits = size >= 100 || unit === 0 ? 0 : size >= 10 ? 1 : 2;
+    return `${size.toFixed(digits)} ${units[unit]}`;
+  }
+
+  function truncateText(value, limit = 42) {
+    const text = String(value || "").trim();
+    if (!text || text.length <= limit) return text;
+    return `${text.slice(0, Math.max(1, limit - 1)).trimEnd()}…`;
+  }
+
+  function asHttpUrl(value, options = {}) {
+    if (typeof value !== "string") return null;
+    let raw = value.trim();
+    if (!raw) return null;
+    if (raw.startsWith("//")) raw = `https:${raw}`;
+    try {
+      const url = new URL(raw, window.location.origin);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+      if (options.image && url.protocol === "http:") url.protocol = "https:";
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function asResourceUrl(value) {
+    if (typeof value !== "string") return null;
+    const raw = value.trim();
+    if (!raw) return null;
+    if (raw.startsWith("/") && !raw.startsWith("//")) return raw;
+    return asHttpUrl(raw);
+  }
+
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      return "";
+    }
+  }
+
+  function normalizeFeedUrl(value) {
+    let raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) throw new Error("empty");
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = `https://${raw}`;
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new Error("invalid");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("invalid");
+    if (!url.hostname) throw new Error("invalid");
+    return url.href;
+  }
+
+  function parseYouTubeUrl(value) {
+    let raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) return null;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = `https://${raw}`;
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const host = url.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+    let id = "";
+    if (host === "youtu.be") {
+      id = url.pathname.split("/").filter(Boolean)[0] || "";
+    } else if (
+      host === "youtube.com" ||
+      host === "youtube-nocookie.com" ||
+      host === "music.youtube.com"
+    ) {
+      if (url.pathname === "/watch") {
+        id = url.searchParams.get("v") || "";
+      } else {
+        const parts = url.pathname.split("/").filter(Boolean);
+        if (["shorts", "embed", "live", "v"].includes(parts[0])) id = parts[1] || "";
+      }
+    }
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+    return {
+      id,
+      url: `https://www.youtube.com/watch?v=${id}`,
+      thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    };
+  }
+
+  function cleanText(value) {
+    if (typeof value !== "string") return "";
+    const doc = new DOMParser().parseFromString(value, "text/html");
+    return (doc.body.textContent || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\u200b/g, "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function initialOf(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text) return "é";
+    const first = Array.from(text)[0];
+    return /[a-zà-ÿ]/i.test(first) ? first.toUpperCase() : first;
+  }
+
+  function ninthOr(value, fallback) {
+    const text = cleanText(value);
+    return text || fallback;
+  }
+
+  function uid(prefix = "item") {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return `${prefix}-${window.crypto.randomUUID()}`;
+    }
+    return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+  }
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function prefersReducedMotion() {
+    return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function displayNameOfSubscription(subscription) {
+    return (
+      (subscription && typeof subscription.name === "string" && subscription.name.trim()) ||
+      hostOf(subscription && subscription.url) ||
+      "播客订阅"
+    );
+  }
+
+  function displayNameOfFeed(subscription, feed) {
+    return (
+      (subscription && typeof subscription.name === "string" && subscription.name.trim()) ||
+      (feed && typeof feed.title === "string" && feed.title.trim()) ||
+      hostOf(subscription && subscription.url) ||
+      "播客订阅"
+    );
+  }
+
+  function sourceTitleOfPractice(practice) {
+    return practice && typeof practice.source === "string" && practice.source.trim()
+      ? practice.source
+      : "独立节目";
+  }
+
+  function artworkForPractice(practice) {
+    if (!practice) return null;
+    if (practice.isDemo) return "/demo-cover.webp";
+    if (practice.kind === "video" && practice.videoId) {
+      return `https://i.ytimg.com/vi/${practice.videoId}/hqdefault.jpg`;
+    }
+    return asHttpUrl(practice.cover, { image: true });
+  }
+
+  function formatErrorForUser(kind, error) {
+    if (error && error.name === "AbortError") {
+      return kind === "feed"
+        ? "读取超时了，请稍后再试。"
+        : "读取超时了，请稍后再试。";
+    }
+    if (error && (error.message === "network" || error instanceof TypeError)) {
+      return "暂时连接不到服务，请检查网络后重试。";
+    }
+    if (kind === "feed") return "这个订阅暂时无法读取，请稍后重试。";
+    if (kind === "transcript") return "这条字幕暂时无法读取，请稍后重试。";
+    return "暂时无法完成这个操作，请稍后重试。";
+  }
+
+  function decodeEntities(value) {
+    if (!value) return "";
+    try {
+      const doc = new DOMParser().parseFromString(
+        String(value).replace(/</g, "&lt;"),
+        "text/html",
+      );
+      return doc.documentElement.textContent || "";
+    } catch {
+      return String(value);
+    }
+  }
+
+  function captionPlainText(value) {
+    return decodeEntities(
+      String(value || "")
+        .replace(/\u200b/g, "")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<[^>]*>/g, "")
+        .replace(/\{\\[^}]+\}/g, "")
+        .replace(/\{\\[^}]*$/g, "")
+        .replace(/\u00a0/g, " ")
+        .replace(/\r\n?/g, "\n"),
+    )
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line, index, lines) => line || (index > 0 && lines[index - 1]))
+      .join("\n")
+      .trim();
+  }
+
+  function createImageOrFallback(url, options = {}) {
+    const {
+      className = "",
+      fallbackClass = "",
+      initial = "é",
+      loading = "lazy",
+      alt = "",
+    } = options;
+    const wrap = h("div", { class: className });
+    const fallback = h("span", {
+      class: fallbackClass,
+      "aria-hidden": "true",
+      text: initial,
+    });
+    wrap.appendChild(fallback);
+    if (url) {
+      const img = h("img", {
+        src: url,
+        alt,
+        loading,
+        decoding: "async",
+      });
+      img.addEventListener("error", () => {
+        img.remove();
+      });
+      wrap.appendChild(img);
+    }
+    return wrap;
+  }
+
+  /* ------------------------------------------------------------------
+     Persistence
+     ------------------------------------------------------------------ */
+
+  function readJson(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return fallback;
+      return JSON.parse(raw);
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeJson(key, value) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (error) {
+      state.storageOk = false;
+      warnStorageOnce();
+      console.warn("écoute: local storage unavailable", error);
+      return false;
+    }
+  }
+
+  function warnStorageOnce() {
+    if (state.storageWarningShown) return;
+    state.storageWarningShown = true;
+    window.setTimeout(() => {
+      showToast("浏览器本地存储不可用，本次改动可能无法保留。", { tone: "error" });
+    }, 300);
+  }
+
+  function seedSubscriptions() {
+    return DEFAULT_SUBSCRIPTIONS.map((entry) => ({
+      ...entry,
+      addedAt: new Date().toISOString(),
+    }));
+  }
+
+  function sanitizeSubscription(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    let url;
+    try {
+      url = normalizeFeedUrl(raw.url);
+    } catch {
+      return null;
+    }
+    const name =
+      typeof raw.name === "string" ? raw.name.trim().slice(0, 120) : "";
+    return {
+      id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 120) : uid("sub"),
+      name,
+      url,
+      addedAt:
+        typeof raw.addedAt === "string" && parseDate(raw.addedAt)
+          ? raw.addedAt
+          : new Date().toISOString(),
+    };
+  }
+
+  function sanitizeVideo(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const youtube = parseYouTubeUrl(raw.url || raw.videoId || "");
+    if (!youtube) return null;
+    return {
+      id:
+        typeof raw.id === "string" && raw.id.trim()
+          ? raw.id.trim().slice(0, 120)
+          : `video-${youtube.id}`,
+      videoId: youtube.id,
+      url: youtube.url,
+      title:
+        typeof raw.title === "string" ? raw.title.trim().slice(0, 160) : "",
+      addedAt:
+        typeof raw.addedAt === "string" && parseDate(raw.addedAt)
+          ? raw.addedAt
+          : new Date().toISOString(),
+    };
+  }
+
+  function sanitizeImportedCaption(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const cues = Array.isArray(raw.cues)
+      ? raw.cues
+          .map((cue) => {
+            if (!cue || typeof cue !== "object") return null;
+            const start = Number(cue.start);
+            const end = Number(cue.end);
+            const text = typeof cue.text === "string" ? captionPlainText(cue.text) : "";
+            if (!Number.isFinite(start) || !Number.isFinite(end) || !text) return null;
+            return {
+              start: Math.max(0, start),
+              end: Math.max(start, end),
+              text: text.slice(0, 8000),
+            };
+          })
+          .filter(Boolean)
+          .slice(0, 12000)
+      : [];
+    const paragraphs = Array.isArray(raw.paragraphs)
+      ? raw.paragraphs
+          .filter((item) => typeof item === "string")
+          .map((item) => captionPlainText(item).slice(0, 20000))
+          .filter(Boolean)
+          .slice(0, 400)
+      : [];
+    if (!cues.length && !paragraphs.length) return null;
+    const format = ["vtt", "srt", "text"].includes(raw.format) ? raw.format : cues.length ? "vtt" : "text";
+    return {
+      format,
+      cues,
+      paragraphs,
+      name:
+        typeof raw.name === "string" && raw.name.trim()
+          ? raw.name.trim().slice(0, 160)
+          : "导入的字幕",
+      importedAt:
+        typeof raw.importedAt === "string" && parseDate(raw.importedAt)
+          ? raw.importedAt
+          : new Date().toISOString(),
+    };
+  }
+
+  function initStorage() {
+    const storedSubscriptions = readJson(STORAGE.subscriptions, null);
+    let subscriptions;
+    if (Array.isArray(storedSubscriptions)) {
+      subscriptions = storedSubscriptions.map(sanitizeSubscription).filter(Boolean);
+      if (!subscriptions.length && storedSubscriptions.length > 0) {
+        subscriptions = seedSubscriptions();
+      }
+      const seen = new Set();
+      subscriptions = subscriptions.filter((subscription) => {
+        if (seen.has(subscription.url)) return false;
+        seen.add(subscription.url);
+        return true;
+      });
+    } else {
+      subscriptions = seedSubscriptions();
+    }
+    state.subscriptions = subscriptions;
+    if (storedSubscriptions === null) {
+      writeJson(STORAGE.subscriptions, state.subscriptions);
+    }
+
+    const storedVideos = readJson(STORAGE.videos, []);
+    state.videos = Array.isArray(storedVideos) ? storedVideos.map(sanitizeVideo).filter(Boolean) : [];
+    const seenVideos = new Set();
+    state.videos = state.videos.filter((video) => {
+      if (seenVideos.has(video.videoId)) return false;
+      seenVideos.add(video.videoId);
+      return true;
+    });
+
+    const storedCaptions = readJson(STORAGE.captions, {});
+    if (storedCaptions && typeof storedCaptions === "object" && !Array.isArray(storedCaptions)) {
+      for (const [key, value] of Object.entries(storedCaptions)) {
+        const caption = sanitizeImportedCaption(value);
+        if (caption && typeof key === "string" && key) state.captions[key] = caption;
+      }
+    }
+
+    const storedCheckins = readJson(STORAGE.checkins, []);
+    if (Array.isArray(storedCheckins)) {
+      for (const key of storedCheckins) {
+        if (typeof key === "string" && /^\d{4}-\d{2}-\d{2}$/.test(key) && parseDate(`${key}T12:00:00`)) {
+          state.checkins.add(key);
+        }
+      }
+    }
+
+    const storedPreferences = readJson(STORAGE.preferences, {});
+    if (storedPreferences && typeof storedPreferences === "object") {
+      const rate = Number(storedPreferences.rate);
+      if (RATES.includes(rate)) state.preferences.rate = rate;
+      if (typeof storedPreferences.captionsVisible === "boolean") {
+        state.preferences.captionsVisible = storedPreferences.captionsVisible;
+      }
+      if (typeof storedPreferences.followTranscript === "boolean") {
+        state.preferences.followTranscript = storedPreferences.followTranscript;
+      }
+    }
+
+    for (const subscription of state.subscriptions) {
+      state.feeds.set(subscription.id, {
+        status: "loading",
+        data: null,
+        error: "",
+        slow: false,
+        controller: null,
+        requestToken: 0,
+        slowTimer: null,
+        timeoutTimer: null,
+        loadedAt: null,
+      });
+    }
+  }
+
+  function saveSubscriptions() {
+    return writeJson(STORAGE.subscriptions, state.subscriptions);
+  }
+
+  function saveVideos() {
+    return writeJson(STORAGE.videos, state.videos);
+  }
+
+  function saveCaptions() {
+    return writeJson(STORAGE.captions, state.captions);
+  }
+
+  function saveCheckins() {
+    const sorted = Array.from(state.checkins).sort().reverse();
+    return writeJson(STORAGE.checkins, sorted);
+  }
+
+  function savePreferences() {
+    return writeJson(STORAGE.preferences, state.preferences);
+  }
+
+  /* ------------------------------------------------------------------
+     API access and feed normalization
+     ------------------------------------------------------------------ */
+
+  async function fetchJson(url, options = {}) {
+    let response;
+    try {
+      response = await fetch(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: options.signal,
+      });
+    } catch (error) {
+      if (error && error.name === "AbortError") throw error;
+      const networkError = new Error("network");
+      networkError.cause = error;
+      throw networkError;
+    }
+
+    const raw = await response.text();
+    let data = null;
+    if (raw) {
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!response.ok) {
+      const error = new Error(
+        data && typeof data.error === "string" && data.error
+          ? data.error.slice(0, 400)
+          : `http-${response.status}`,
+      );
+      error.status = response.status;
+      throw error;
+    }
+    if (!data || typeof data !== "object") {
+      throw new Error("invalid-response");
+    }
+    if (typeof data.error === "string" && data.error.trim()) {
+      throw new Error(data.error.trim().slice(0, 400));
+    }
+    return data;
+  }
+
+  function normalizeTranscriptCandidate(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const url = asResourceUrl(raw.url);
+    if (!url) return null;
+    const rawType = typeof raw.type === "string" ? raw.type.toLowerCase() : "";
+    let type = "text";
+    if (rawType.includes("vtt") || rawType.includes("webvtt")) type = "vtt";
+    else if (rawType.includes("srt") || rawType.includes("subrip")) type = "srt";
+    else if (/\.vtt(?:[?#]|$)/i.test(url)) type = "vtt";
+    else if (/\.srt(?:[?#]|$)/i.test(url)) type = "srt";
+    return {
+      url,
+      type,
+      language:
+        typeof raw.language === "string" ? raw.language.trim().slice(0, 24) : "",
+    };
+  }
+
+  function normalizeEpisode(raw, index) {
+    if (!raw || typeof raw !== "object") return null;
+    const title = ninthOr(raw.title, "未命名节目");
+    const idSource =
+      (typeof raw.id === "string" && raw.id) ||
+      (typeof raw.audioUrl === "string" && raw.audioUrl) ||
+      (typeof raw.link === "string" && raw.link) ||
+      `${title}-${index}`;
+    const audioUrl = asHttpUrl(raw.audioUrl);
+    const link = asHttpUrl(raw.link);
+    const published = parseDate(raw.publishedAt);
+    const duration = Number(raw.durationSeconds);
+    const transcripts = Array.isArray(raw.transcripts)
+      ? raw.transcripts.map(normalizeTranscriptCandidate).filter(Boolean)
+      : [];
+    return {
+      id: String(idSource).slice(0, 300),
+      title,
+      description: cleanText(raw.description),
+      image: asHttpUrl(raw.image, { image: true }),
+      publishedAt: published ? published.toISOString() : null,
+      durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
+      audioUrl,
+      link,
+      transcripts,
+    };
+  }
+
+  function normalizeFeed(raw, subscription) {
+    if (!raw || typeof raw !== "object") throw new Error("invalid-feed");
+    const episodes = Array.isArray(raw.episodes)
+      ? raw.episodes.map(normalizeEpisode).filter(Boolean)
+      : [];
+    return {
+      title: ninthOr(raw.title, subscription.name || hostOf(subscription.url) || "播客订阅"),
+      description: cleanText(raw.description),
+      image:
+        asHttpUrl(raw.image, { image: true }) ||
+        episodes.find((episode) => episode.image)?.image ||
+        null,
+      url: asHttpUrl(raw.url) || subscription.url,
+      episodes,
+    };
+  }
+
+  function feedRecordFor(subscriptionId) {
+    if (!state.feeds.has(subscriptionId)) {
+      state.feeds.set(subscriptionId, {
+        status: "idle",
+        data: null,
+        error: "",
+        slow: false,
+        controller: null,
+        requestToken: 0,
+        slowTimer: null,
+        timeoutTimer: null,
+        loadedAt: null,
+      });
+    }
+    return state.feeds.get(subscriptionId);
+  }
+
+  function clearFeedTimers(record) {
+    if (record.slowTimer) {
+      window.clearTimeout(record.slowTimer);
+      record.slowTimer = null;
+    }
+    if (record.timeoutTimer) {
+      window.clearTimeout(record.timeoutTimer);
+      record.timeoutTimer = null;
+    }
+  }
+
+  function loadFeed(subscription, options = {}) {
+    const record = feedRecordFor(subscription.id);
+    const isInitial = options.initial === true;
+    if (record.controller) {
+      try {
+        record.controller.abort();
+      } catch {
+        /* noop */
+      }
+    }
+    clearFeedTimers(record);
+
+    record.requestToken += 1;
+    const token = record.requestToken;
+    record.status = "loading";
+    record.error = "";
+    record.slow = false;
+    record.loadedAt = null;
+    record.controller = new AbortController();
+    const controller = record.controller;
+    let timedOut = false;
+
+    if (!isInitial) {
+      refreshAfterFeedListChange();
+    }
+
+    record.slowTimer = window.setTimeout(() => {
+      if (record.requestToken !== token) return;
+      record.slow = true;
+      updateFeedSlowLabels(subscription.id);
+    }, FEED_SLOW_MS);
+
+    record.timeoutTimer = window.setTimeout(() => {
+      if (record.requestToken !== token) return;
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        /* noop */
+      }
+    }, FEED_TIMEOUT_MS);
+
+    fetchJson(`/api/feed?url=${encodeURIComponent(subscription.url)}`, {
+      signal: controller.signal,
+    })
+      .then((payload) => {
+        if (record.requestToken !== token) return;
+        const feed = normalizeFeed(payload, subscription);
+        record.status = "ready";
+        record.data = feed;
+        record.error = "";
+        record.slow = false;
+        record.loadedAt = new Date().toISOString();
+      })
+      .catch((error) => {
+        if (record.requestToken !== token) return;
+        if (error && error.name === "AbortError" && !timedOut) return;
+        record.status = "error";
+        record.data = null;
+        record.error = timedOut
+          ? "读取超时了，请稍后再试。"
+          : formatErrorForUser("feed", error);
+        record.slow = false;
+        console.warn("écoute: feed failed", subscription.url, error);
+      })
+      .finally(() => {
+        if (record.requestToken !== token) return;
+        clearFeedTimers(record);
+        record.controller = null;
+        recomputeRecommendation();
+        if (state.view === "today") refreshDailyPickSlot();
+        if (state.view === "subscriptions") refreshAfterFeedListChange();
+      });
+  }
+
+  function loadAllFeeds() {
+    for (const subscription of state.subscriptions) {
+      loadFeed(subscription, { initial: true });
+    }
+    refreshDailyPickSlot();
+  }
+
+  function retryFeed(subscriptionId) {
+    const subscription = state.subscriptions.find((item) => item.id === subscriptionId);
+    if (!subscription) return;
+    loadFeed(subscription);
+  }
+
+  function abortFeed(subscriptionId) {
+    const record = state.feeds.get(subscriptionId);
+    if (!record) return;
+    record.requestToken += 1;
+    if (record.controller) {
+      try {
+        record.controller.abort();
+      } catch {
+        /* noop */
+      }
+      record.controller = null;
+    }
+    clearFeedTimers(record);
+  }
+
+  function updateFeedSlowLabels(subscriptionId) {
+    for (const node of $all("[data-feed-loading-note]")) {
+      if (node.dataset.feedLoadingNote === subscriptionId) {
+        node.textContent = "网络较慢，仍在读取…";
+      }
+    }
+    const pickLoading = $("[data-pick-loading-note]");
+    if (pickLoading) {
+      const anySlow = state.subscriptions.some((subscription) => {
+        const record = state.feeds.get(subscription.id);
+        return record && record.status === "loading" && record.slow;
+      });
+      if (anySlow) pickLoading.textContent = "网络较慢，仍在准备今日推荐…";
+    }
+  }
+
+  /* ------------------------------------------------------------------
+     Recommendation
+     ------------------------------------------------------------------ */
+
+  function episodePracticeKey(subscriptionId, episodeId) {
+    return `feed:${subscriptionId}:${episodeId}`;
+  }
+
+  function practiceFromEpisode(subscription, feed, episode) {
+    const source = feed.title || displayNameOfSubscription(subscription);
+    return {
+      kind: "audio",
+      key: episodePracticeKey(subscription.id, episode.id),
+      id: episode.id,
+      episodeId: episode.id,
+      feedId: subscription.id,
+      feedUrl: feed.url || subscription.url,
+      isDemo: false,
+      title: episode.title,
+      source,
+      description: episode.description,
+      cover: episode.image || feed.image,
+      audioUrl: episode.audioUrl,
+      link: episode.link,
+      durationSeconds: episode.durationSeconds,
+      publishedAt: episode.publishedAt,
+      transcripts: episode.transcripts,
+    };
+  }
+
+  function practiceFromVideo(video) {
+    return {
+      kind: "video",
+      key: `video:${video.videoId}`,
+      id: video.id,
+      videoId: video.videoId,
+      title: video.title || "YouTube 视频",
+      source: "YouTube",
+      description: "官方 YouTube 视频。导入字幕后，可以点击句子跳回对应时间，练习精听。",
+      cover: `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`,
+      audioUrl: null,
+      link: parseYouTubeUrl(video.url)?.url || video.url,
+      durationSeconds: null,
+      publishedAt: null,
+      transcripts: [],
+    };
+  }
+
+  function sortedEpisodesFor(subscriptionId) {
+    const record = state.feeds.get(subscriptionId);
+    const feed = record && record.status === "ready" ? record.data : null;
+    if (!feed) return [];
+    return [...feed.episodes].sort((a, b) => {
+      const aDate = parseDate(a.publishedAt)?.getTime() || 0;
+      const bDate = parseDate(b.publishedAt)?.getTime() || 0;
+      return bDate - aDate;
+    });
+  }
+
+  function feedsAllSettled() {
+    return state.subscriptions.every((subscription) => {
+      const record = state.feeds.get(subscription.id);
+      return !record || record.status === "ready" || record.status === "error";
+    });
+  }
+
+  function recomputeRecommendation() {
+    // Keep the daily pick stable until every feed has settled, so the
+    // recommendation cannot be decided by whichever request finished first.
+    if (!feedsAllSettled()) {
+      if (
+        state.recommendation &&
+        !state.subscriptions.some(
+          (subscription) => subscription.id === state.recommendation.subscription.id,
+        )
+      ) {
+        state.recommendation = null;
+      }
+      return;
+    }
+
+    const candidates = [];
+    const seen = new Set();
+    for (const subscription of state.subscriptions) {
+      const record = state.feeds.get(subscription.id);
+      if (!record || record.status !== "ready" || !record.data) continue;
+      const recent = sortedEpisodesFor(subscription.id)
+        .filter((episode) => episode.audioUrl)
+        .slice(0, 5);
+      for (const episode of recent) {
+        const practice = practiceFromEpisode(subscription, record.data, episode);
+        if (seen.has(practice.key) || !practice.audioUrl) continue;
+        seen.add(practice.key);
+        candidates.push({
+          subscription,
+          feed: record.data,
+          episode,
+          practice,
+          timestamp: parseDate(episode.publishedAt)?.getTime() || 0,
+        });
+      }
+    }
+
+    if (!candidates.length) {
+      state.recommendation = null;
+      return;
+    }
+
+    candidates.sort((a, b) => b.timestamp - a.timestamp);
+    const pool = candidates.slice(0, 12);
+    const index = Math.abs(dayOrdinal(new Date())) % pool.length;
+    state.recommendation = pool[index];
+  }
+
+  function recommendationIsLoading() {
+    return state.subscriptions.some((subscription) => {
+      const record = state.feeds.get(subscription.id);
+      return record && record.status === "loading";
+    });
+  }
+
+  /* ------------------------------------------------------------------
+     Check-ins
+     ------------------------------------------------------------------ */
+
+  function calculateCurrentStreak(checkins = state.checkins) {
+    const cursor = new Date();
+    cursor.setHours(12, 0, 0, 0);
+    if (!checkins.has(localDateKey(cursor))) {
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    let count = 0;
+    while (checkins.has(localDateKey(cursor))) {
+      count += 1;
+      cursor.setDate(cursor.getDate() - 1);
+      if (count > 10000) break;
+    }
+    return count;
+  }
+
+  function monthCheckinCount(viewedMonth = new Date()) {
+    const prefix = `${viewedMonth.getFullYear()}-${String(viewedMonth.getMonth() + 1).padStart(2, "0")}-`;
+    return Array.from(state.checkins).filter((key) => key.startsWith(prefix)).length;
+  }
+
+  function checkinStats(cursorMonth = state.calendarCursor) {
+    return {
+      currentStreak: calculateCurrentStreak(),
+      monthCount: monthCheckinCount(cursorMonth),
+      totalCount: state.checkins.size,
+      todayKey: localDateKey(),
+      checkedToday: state.checkins.has(localDateKey()),
+    };
+  }
+
+  function toggleTodayCheckin(shouldCheck) {
+    const today = localDateKey();
+    const exists = state.checkins.has(today);
+    if (typeof shouldCheck === "boolean" && shouldCheck === exists) return;
+    if (exists) state.checkins.delete(today);
+    else state.checkins.add(today);
+    const saved = saveCheckins();
+    if (!saved) {
+      if (exists) state.checkins.add(today);
+      else state.checkins.delete(today);
+      return;
+    }
+    showToast(exists ? "已撤销今天的打卡。" : "今天已打卡，练习留住了。");
+    updateAllStreakLabels();
+    if (state.view === "checkin") {
+      const focusSelector = exists
+        ? '[data-action="checkin-today"]'
+        : '[data-action="undo-checkin"]';
+      renderView({ preserveScroll: true, focusSelector });
+    } else {
+      refreshTodayCheckinCard();
+    }
+  }
+
+  function updateAllStreakLabels() {
+    const streak = String(calculateCurrentStreak());
+    for (const node of $all("[data-streak-count]")) node.textContent = streak;
+  }
+
+  /* ------------------------------------------------------------------
+     Caption parsing
+     ------------------------------------------------------------------ */
+
+  function parseCaptionTimestamp(value) {
+    const raw = String(value || "")
+      .trim()
+      .replace(",", ".");
+    const parts = raw.split(":");
+    if (parts.length < 2) return null;
+    const seconds = Number(parts.pop());
+    const minutes = Number(parts.pop());
+    const hours = parts.length ? Number(parts.pop()) : 0;
+    if (![seconds, minutes, hours].every((part) => Number.isFinite(part))) return null;
+    return hours * 3600 + minutes * 60 + seconds;
+  }
+
+  const TIMESTAMP_PATTERN =
+    /^\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})/;
+
+  function parseTimedCaptions(rawText) {
+    const normalized = String(rawText || "")
+      .replace(/^\uFEFF/, "")
+      .replace(/\r\n?/g, "\n");
+    const lines = normalized.split("\n");
+    const cues = [];
+    let current = null;
+
+    const flush = () => {
+      if (!current) return;
+      const text = captionPlainText(current.lines.join("\n"));
+      if (text && Number.isFinite(current.start) && Number.isFinite(current.end)) {
+        cues.push({
+          start: Math.max(0, current.start),
+          end: Math.max(current.start, current.end),
+          text,
+        });
+      }
+      current = null;
+    };
+
+    for (const line of lines) {
+      const match = line.match(TIMESTAMP_PATTERN);
+      if (match) {
+        flush();
+        const start = parseCaptionTimestamp(match[1]);
+        const end = parseCaptionTimestamp(match[2]);
+        if (start === null || end === null) continue;
+        current = { start, end, lines: [] };
+        continue;
+      }
+      if (!current) continue;
+      if (!line.trim()) {
+        if (current.lines.some((entry) => entry.trim())) flush();
+        continue;
+      }
+      if (/^(WEBVTT|NOTE|STYLE|REGION)\b/i.test(line.trim()) && !current.lines.length) {
+        continue;
+      }
+      current.lines.push(line);
+    }
+    flush();
+
+    const deduped = [];
+    const seen = new Set();
+    for (const cue of cues.sort((a, b) => a.start - b.start)) {
+      const signature = `${cue.start.toFixed(3)}|${cue.end.toFixed(3)}|${cue.text}`;
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+      deduped.push(cue);
+      if (deduped.length >= 12000) break;
+    }
+    return deduped;
+  }
+
+  function parseCaptionText(rawText, typeHint = "") {
+    const text = String(rawText || "")
+      .replace(/^\uFEFF/, "")
+      .trim();
+    if (!text) throw new Error("empty-captions");
+    const hint = String(typeHint || "").toLowerCase();
+    const looksLikeCues = /-->/.test(text) || /^WEBVTT\b/i.test(text);
+    if (looksLikeCues) {
+      const cues = parseTimedCaptions(text);
+      if (!cues.length) throw new Error("unreadable-captions");
+      let format = "vtt";
+      if (hint.includes("srt") || hint.includes("subrip")) format = "srt";
+      else if (/^\s*WEBVTT\b/i.test(text)) format = "vtt";
+      else if (/\d{2}:\d{2}:\d{2},\d{3}\s*-->/.test(text)) format = "srt";
+      return { format, cues, paragraphs: [] };
+    }
+
+    if (hint.includes("vtt") || hint.includes("srt")) {
+      throw new Error("unreadable-captions");
+    }
+
+    const withoutTimestampLines = text
+      .split("\n")
+      .filter((line) => !TIMESTAMP_PATTERN.test(line) && !/^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3}$/.test(line.trim()))
+      .join("\n");
+    const cleaned = captionPlainText(withoutTimestampLines);
+    const paragraphs = cleaned
+      .split(/\n{2,}/)
+      .map((paragraph) => paragraph.trim())
+      .filter(Boolean)
+      .slice(0, 400);
+    if (!paragraphs.length) throw new Error("unreadable-captions");
+    return { format: "text", cues: [], paragraphs };
+  }
+
+  function typeHintFromUrl(url) {
+    if (typeof url !== "string") return "";
+    if (/\.vtt(?:[?#]|$)/i.test(url)) return "vtt";
+    if (/\.srt(?:[?#]|$)/i.test(url)) return "srt";
+    if (/\.txt(?:[?#]|$)/i.test(url)) return "text";
+    return "";
+  }
+
+  /* ------------------------------------------------------------------
+     Desktop bridge: local models, generated transcripts, WebDAV
+     ------------------------------------------------------------------ */
+
+  function hasDesktopBridge() {
+    return Boolean(window.ecouteDesktop && typeof window.ecouteDesktop === "object");
+  }
+
+  function desktopApi() {
+    const api = window.ecouteDesktop;
+    if (!api || typeof api !== "object") return null;
+    const required = [
+      "models",
+      "downloadModel",
+      "transcribe",
+      "getTranscript",
+      "saveTranscript",
+      "getWebdavSettings",
+      "setWebdavSettings",
+      "testWebdav",
+      "syncTranscripts",
+    ];
+    if (required.some((name) => typeof api[name] !== "function")) return null;
+    return api;
+  }
+
+  function desktopIdForPractice(practice) {
+    if (!practice) return "";
+    if (practice.isDemo) return "demo:une-nouvelle-vie-pour-les-livres";
+    if (practice.kind === "video") {
+      return practice.videoId ? `video:${practice.videoId}` : "";
+    }
+    let feedUrl = typeof practice.feedUrl === "string" ? practice.feedUrl.trim() : "";
+    if (!feedUrl && practice.feedId) {
+      const subscription = state.subscriptions.find((item) => item.id === practice.feedId);
+      if (subscription) feedUrl = subscription.url;
+    }
+    if (!feedUrl || !practice.episodeId) return "";
+    return JSON.stringify(["rss", feedUrl, String(practice.episodeId)]);
+  }
+
+  function sanitizeDesktopModel(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = typeof raw.id === "string" ? raw.id.trim().slice(0, 200) : "";
+    if (!id) return null;
+    const size = Number(raw.sizeBytes);
+    return {
+      id,
+      name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim().slice(0, 160) : id,
+      description:
+        typeof raw.description === "string" ? raw.description.trim().slice(0, 500) : "",
+      sizeBytes: Number.isFinite(size) && size > 0 ? size : 0,
+      installed: raw.installed === true,
+    };
+  }
+
+  function selectedDesktopModel() {
+    const desktop = state.desktop;
+    return desktop.models.find((model) => model.id === desktop.selectedModelId) || null;
+  }
+
+  function desktopErrorText(error, fallback = "桌面功能暂时不可用，请稍后再试。") {
+    let message =
+      error && typeof error.message === "string"
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "";
+    message = message
+      .replace(/^Error invoking remote method '[^']*':\s*/i, "")
+      .replace(/^Error invoking remote method "[^"]*":\s*/i, "")
+      .replace(/^(?:Error:\s*)+/i, "")
+      .trim();
+    if (!message) return fallback;
+    return message.length > 280 ? `${message.slice(0, 277).trimEnd()}…` : message;
+  }
+
+  function cancelDesktopTranscription() {
+    const api = window.ecouteDesktop;
+    if (!api || typeof api.cancelTranscription !== "function") {
+      return Promise.resolve(false);
+    }
+    try {
+      return Promise.resolve(api.cancelTranscription())
+        .then((accepted) => accepted === true)
+        .catch((error) => {
+          console.warn("écoute: desktop transcription cancel failed", error);
+          return false;
+        });
+    } catch (error) {
+      console.warn("écoute: desktop transcription cancel failed", error);
+      return Promise.resolve(false);
+    }
+  }
+
+  function setDesktopModels(rawModels) {
+    const desktop = state.desktop;
+    const list = Array.isArray(rawModels)
+      ? rawModels.map(sanitizeDesktopModel).filter(Boolean).slice(0, 60)
+      : [];
+    desktop.models = list;
+    const stored = readJson(STORAGE.desktopModel, "");
+    const preferred = desktop.selectedModelId || (typeof stored === "string" ? stored : "");
+    const chosen =
+      list.find((model) => model.id === preferred) ||
+      list.find((model) => model.installed) ||
+      list[0] ||
+      null;
+    desktop.selectedModelId = chosen ? chosen.id : "";
+    if (chosen) writeJson(STORAGE.desktopModel, chosen.id);
+  }
+
+  function loadDesktopModels() {
+    const api = desktopApi();
+    const desktop = state.desktop;
+    if (!api) return Promise.resolve();
+    if (desktop.modelsRequest) return desktop.modelsRequest;
+    desktop.modelsStatus = "loading";
+    desktop.modelsError = "";
+    refreshDesktopSurfaces({ settings: true });
+
+    const request = Promise.resolve()
+      .then(() => api.models())
+      .then((rawModels) => {
+        if (!Array.isArray(rawModels)) throw new Error("模型列表格式不正确。");
+        setDesktopModels(rawModels);
+        desktop.modelsStatus = "ready";
+        desktop.modelsError = "";
+      })
+      .catch((error) => {
+        desktop.modelsStatus = "error";
+        desktop.modelsError = desktopErrorText(error, "无法读取本机模型。");
+        console.warn("écoute: desktop models failed", error);
+      })
+      .finally(() => {
+        desktop.modelsRequest = null;
+        refreshDesktopSurfaces({ settings: true });
+      });
+
+    desktop.modelsRequest = request;
+    return request;
+  }
+
+  function selectDesktopModel(modelId) {
+    const desktop = state.desktop;
+    if (!desktop.models.some((model) => model.id === modelId)) return;
+    if (desktop.selectedModelId === modelId) return;
+    desktop.selectedModelId = modelId;
+    desktop.downloadError = "";
+    writeJson(STORAGE.desktopModel, modelId);
+    refreshDesktopSurfaces();
+    syncDesktopModelSelectionInSettings();
+  }
+
+  function syncDesktopModelSelectionInSettings() {
+    const list = dom.desktopModelList;
+    if (!list) return;
+    const selectedId = state.desktop.selectedModelId;
+    for (const item of $all("[data-model-id]", list)) {
+      const selected = item.dataset.modelId === selectedId;
+      item.classList.toggle("is-selected", selected);
+      const radio = $("input[type='radio']", item);
+      if (radio) radio.checked = selected;
+    }
+  }
+
+  async function downloadDesktopModel(modelId) {
+    const api = desktopApi();
+    const desktop = state.desktop;
+    const model = desktop.models.find((item) => item.id === modelId);
+    if (!api || !model || desktop.downloadingModelId) return;
+    desktop.downloadingModelId = modelId;
+    desktop.downloadError = "";
+    refreshDesktopSurfaces({ settings: true });
+
+    try {
+      const raw = await api.downloadModel(modelId);
+      const updated = sanitizeDesktopModel(raw);
+      if (updated) {
+        const index = desktop.models.findIndex((item) => item.id === modelId);
+        if (index >= 0) desktop.models[index] = { ...desktop.models[index], ...updated };
+        else desktop.models.push(updated);
+      } else {
+        const refreshed = await api.models();
+        setDesktopModels(refreshed);
+      }
+      desktop.selectedModelId = modelId;
+      writeJson(STORAGE.desktopModel, modelId);
+      desktop.modelsStatus = "ready";
+      showToast(`模型「${model.name}」已下载，可以生成字幕了。`, { duration: 4600 });
+    } catch (error) {
+      desktop.downloadError = desktopErrorText(error, "模型下载没有完成，请稍后再试。");
+      showToast(desktop.downloadError, { tone: "error", duration: 6000 });
+      console.warn("écoute: desktop model download failed", error);
+    } finally {
+      desktop.downloadingModelId = "";
+      refreshDesktopSurfaces({ settings: true });
+    }
+  }
+
+  function sanitizeSavedDesktopTranscript(raw, fallback = {}) {
+    if (!raw || typeof raw !== "object") return null;
+    const text =
+      typeof raw.text === "string" && raw.text.trim()
+        ? raw.text
+        : typeof fallback.text === "string" && fallback.text.trim()
+          ? fallback.text
+          : "";
+    if (!text) return null;
+    const id =
+      typeof raw.id === "string" && raw.id.trim()
+        ? raw.id.trim()
+        : typeof fallback.id === "string"
+          ? fallback.id
+          : "";
+    if (!id) return null;
+    return {
+      id,
+      title:
+        typeof raw.title === "string" && raw.title.trim()
+          ? raw.title.trim().slice(0, 200)
+          : typeof fallback.title === "string" && fallback.title.trim()
+            ? fallback.title.trim().slice(0, 200)
+            : "本机生成字幕",
+      source:
+        typeof raw.source === "string"
+          ? raw.source.trim().slice(0, 200)
+          : typeof fallback.source === "string"
+            ? fallback.source.trim().slice(0, 200)
+            : "",
+      text,
+      savedAt:
+        typeof raw.savedAt === "string" && parseDate(raw.savedAt)
+          ? raw.savedAt
+          : typeof fallback.createdAt === "string" && parseDate(fallback.createdAt)
+            ? fallback.createdAt
+            : new Date().toISOString(),
+    };
+  }
+
+  function applyDesktopSavedTranscript(practice, saved) {
+    if (!practice || !practice.key || !saved || !saved.text) return false;
+    if (state.captions[practice.key]) return false;
+    let parsed;
+    try {
+      parsed = parseCaptionText(saved.text, "vtt");
+    } catch (error) {
+      console.warn("écoute: saved desktop transcript unreadable", error);
+      return false;
+    }
+    if (!parsed.cues.length && !parsed.paragraphs.length) return false;
+
+    const record = transcriptRecordFor(practice);
+    cancelTranscriptRecordLoad(record);
+    record.status = "ready";
+    record.source = "desktop";
+    record.sourceLabel = "本机生成字幕";
+    record.format = parsed.format;
+    record.cues = parsed.cues;
+    record.paragraphs = parsed.paragraphs;
+    record.name = saved.title || "本机生成字幕";
+    record.importedAt = saved.savedAt || null;
+    record.desktopId = saved.id;
+    record.desktopSavedAt = saved.savedAt || null;
+    record.transcriptUrl = null;
+    record.language = parsed.cues.length ? "fr" : "";
+    record.error = "";
+    record.slow = false;
+    state.desktop.saved.set(saved.id, saved);
+    return true;
+  }
+
+  function ensureDesktopSavedTranscript(practice, options = {}) {
+    const api = desktopApi();
+    const desktop = state.desktop;
+    if (!api || !practice) return Promise.resolve(false);
+    const id = desktopIdForPractice(practice);
+    if (!id) return Promise.resolve(false);
+    if (state.captions[practice.key]) return Promise.resolve(false);
+    if (desktop.ignoredSaved.has(id)) return Promise.resolve(false);
+
+    const force = options.force === true;
+    if (!force) {
+      const existing = desktop.lookups.get(id);
+      if (existing) return existing.promise;
+      const record = state.transcriptRecords.get(practice.key);
+      if (record && record.source === "desktop" && record.desktopId === id) {
+        return Promise.resolve(true);
+      }
+      const cached = desktop.saved.get(id);
+      if (cached) {
+        const current = state.active;
+        if (
+          current &&
+          current.key === practice.key &&
+          desktopIdForPractice(current) === id &&
+          !state.captions[practice.key]
+        ) {
+          applyDesktopSavedTranscript(current, cached);
+          refreshTranscriptPanel();
+        }
+        return Promise.resolve(true);
+      }
+    }
+
+    const token = (desktop.lookupTokens.get(id) || 0) + 1;
+    desktop.lookupTokens.set(id, token);
+    const promise = (async () => {
+      try {
+        const raw = await api.getTranscript(id);
+        if (desktop.lookupTokens.get(id) !== token) return false;
+        if (!raw) return false;
+        const saved = sanitizeSavedDesktopTranscript(raw);
+        if (!saved) return false;
+        desktop.saved.set(id, saved);
+        if (desktop.ignoredSaved.has(id)) return false;
+        const current = state.active;
+        if (
+          current &&
+          current.key === practice.key &&
+          desktopIdForPractice(current) === id &&
+          !state.captions[practice.key]
+        ) {
+          const applied = applyDesktopSavedTranscript(current, saved);
+          if (applied && state.view === "today") refreshTranscriptPanel();
+        }
+        return true;
+      } catch (error) {
+        if (desktop.lookupTokens.get(id) !== token) return false;
+        console.warn("écoute: desktop transcript lookup failed", error);
+        return false;
+      }
+    })();
+
+    desktop.lookups.set(id, { token, status: "loading", promise });
+    promise.finally(() => {
+      if (desktop.lookupTokens.get(id) === token) {
+        desktop.lookups.set(id, { token, status: "settled", promise });
+      }
+    });
+    return promise;
+  }
+
+  function desktopDraftFor(practice) {
+    const id = desktopIdForPractice(practice);
+    if (!id) return null;
+    return state.desktop.drafts.get(id) || null;
+  }
+
+  async function generateDesktopTranscript(practice) {
+    const api = desktopApi();
+    const desktop = state.desktop;
+    if (!api || !practice) return;
+    if (desktop.cancelPromise) await desktop.cancelPromise;
+    if (desktop.generation.status === "running") return;
+
+    const id = desktopIdForPractice(practice);
+    if (!id) {
+      showToast("这条内容缺少稳定的字幕标识，暂时无法生成。", { tone: "error" });
+      return;
+    }
+
+    let model = selectedDesktopModel();
+    if (!model && desktop.modelsStatus !== "loading" && !desktop.models.length) {
+      await loadDesktopModels();
+      model = selectedDesktopModel();
+    }
+    if (!model) {
+      showToast("还没有可用的转录模型，请在设置中下载一个。", { tone: "error" });
+      openDesktopSettings();
+      return;
+    }
+    if (!model.installed) {
+      showToast(`模型「${model.name}」还没有下载，请先在设置中下载。`, { tone: "error" });
+      openDesktopSettings();
+      return;
+    }
+
+    const params = { modelId: model.id };
+    if (practice.isDemo) {
+      params.demo = true;
+    } else if (practice.kind === "video") {
+      params.chooseFile = true;
+    } else if (practice.audioUrl) {
+      params.audioUrl = practice.audioUrl;
+    } else {
+      params.chooseFile = true;
+    }
+
+    desktop.generation.token += 1;
+    const token = desktop.generation.token;
+    desktop.generation = {
+      token,
+      status: "running",
+      practiceKey: practice.key,
+      desktopId: id,
+      error: "",
+      startedAt: Date.now(),
+      chooseFile: Boolean(params.chooseFile),
+    };
+    desktop.ignoredSaved.delete(id);
+    refreshDesktopSurfaces();
+    showToast(
+      params.chooseFile
+        ? "请选择与当前节目同源的音频或视频版本；字幕时间轴会按该文件计算。"
+        : "已开始本机转写，结果会先预览，不会自动保存。",
+      { duration: 5200 },
+    );
+
+    try {
+      const result = await api.transcribe(params);
+      if (desktop.generation.token !== token) return;
+      if (!result) {
+        desktop.generation.status = "idle";
+        desktop.generation.error = "";
+        refreshDesktopSurfaces();
+        showToast("没有选择文件，本次没有生成字幕。");
+        return;
+      }
+      if (typeof result.text !== "string" || !result.text.trim()) {
+        throw new Error("转录没有返回字幕内容。");
+      }
+      const parsed = parseCaptionText(result.text, result.type || "vtt");
+      if (!parsed.cues.length && !parsed.paragraphs.length) {
+        throw new Error("生成的字幕没有可识别的时间轴。");
+      }
+      const draft = {
+        id,
+        practiceKey: practice.key,
+        title: practice.title || "未命名节目",
+        source: practice.source || (practice.kind === "video" ? "YouTube" : "本机转录"),
+        text: result.text,
+        cues: parsed.cues,
+        paragraphs: parsed.paragraphs,
+        createdAt: new Date().toISOString(),
+        modelName: model.name,
+        chooseFile: Boolean(params.chooseFile),
+        practiceKind: practice.kind,
+      };
+      desktop.drafts.set(id, draft);
+      desktop.generation.status = "idle";
+      desktop.generation.error = "";
+      refreshDesktopSurfaces();
+
+      const current = state.active;
+      const stillCurrent =
+        current && current.key === practice.key && desktopIdForPractice(current) === id;
+      if (stillCurrent && !document.querySelector("dialog[open]")) {
+        openDesktopPreview(draft);
+      } else if (stillCurrent) {
+        showToast("字幕已生成，可在字幕面板中预览并确认保存。", { duration: 5200 });
+      } else {
+        showToast(
+          `「${truncateText(practice.title, 22)}」的字幕已生成，回到该节目即可预览保存。`,
+          { duration: 6500 },
+        );
+      }
+    } catch (error) {
+      if (desktop.generation.token !== token) return;
+      desktop.generation.status = "error";
+      desktop.generation.error = desktopErrorText(error, "本机转写没有完成，请稍后再试。");
+      refreshDesktopSurfaces();
+      showToast(desktop.generation.error, { tone: "error", duration: 6500 });
+      console.warn("écoute: desktop transcription failed", error);
+    }
+  }
+
+  function cancelDesktopGeneration() {
+    const desktop = state.desktop;
+    if (desktop.generation.status !== "running") return;
+    desktop.generation.token += 1;
+    desktop.generation.status = "idle";
+    desktop.generation.error = "";
+    const cancellation = cancelDesktopTranscription();
+    desktop.cancelPromise = cancellation;
+    refreshDesktopSurfaces();
+    showToast("已取消本次生成，结果不会保存。");
+    cancellation.finally(() => {
+      if (desktop.cancelPromise === cancellation) {
+        desktop.cancelPromise = null;
+        refreshDesktopBar();
+      }
+    });
+  }
+
+  function openDesktopPreview(draft) {
+    const desktop = state.desktop;
+    const active = state.active;
+    if (!draft || !active) return;
+    if (active.key !== draft.practiceKey || desktopIdForPractice(active) !== draft.id) {
+      showToast("这条生成结果与当前节目不一致，请回到原节目再预览。", { tone: "error" });
+      return;
+    }
+
+    desktop.preview = { draft, saved: false };
+    dom.previewTitle.textContent = draft.title;
+    dom.previewMeta.textContent = [
+      draft.source,
+      draft.modelName ? `模型：${draft.modelName}` : "",
+      draft.cues.length ? `${draft.cues.length} 句` : "纯文本",
+      "尚未保存",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const chooseFileNote =
+      draft.chooseFile || draft.practiceKind === "video"
+        ? "时间轴按你选择的媒体文件计算。视频预览会跳转到当前视频的对应时间，请确认所选文件与当前视频同源。"
+        : "点击任意一句可跳转到当前播放的对应时间。";
+    dom.previewNote.textContent = `${chooseFileNote} 取消不会保存，也不会同步到 WebDAV。`;
+    dom.previewError.hidden = true;
+    dom.previewError.textContent = "";
+    dom.previewStatus.hidden = true;
+    dom.previewStatus.replaceChildren();
+    dom.previewSave.disabled = false;
+    dom.previewSave.textContent = "确认保存";
+
+    const list = h("div", { class: "transcript-list desktop-preview-list" });
+    if (draft.cues.length) {
+      list.append(
+        ...draft.cues.map((cue, index) =>
+          h(
+            "button",
+            {
+              class: "cue cue--preview",
+              type: "button",
+              "data-preview-time": String(cue.start),
+              title: `试听 ${formatTime(cue.start)}`,
+            },
+            h("span", { class: "cue__time", text: formatTime(cue.start) }),
+            h("span", { class: "cue__text", lang: "fr", text: cue.text }),
+            h("span", { class: "cue__index", text: String(index + 1).padStart(2, "0") }),
+          ),
+        ),
+      );
+    } else {
+      list.append(
+        h(
+          "div",
+          { class: "transcript-copy" },
+          h("span", { class: "transcript-tag" }, icon("file"), "纯文本 · 无时间轴"),
+          draft.paragraphs.map((paragraph) =>
+            h("p", { lang: /[a-zà-ÿ]/i.test(paragraph) ? "fr" : undefined, text: paragraph }),
+          ),
+        ),
+      );
+    }
+    dom.previewList.replaceChildren(list);
+    openModal(dom.desktopPreviewDialog);
+    focusWithoutScroll(dom.previewTitle);
+  }
+
+  function seekDesktopPreviewCue(seconds) {
+    const preview = state.desktop.preview;
+    if (!preview) return;
+    const active = state.active;
+    if (
+      !active ||
+      active.key !== preview.draft.practiceKey ||
+      desktopIdForPractice(active) !== preview.draft.id
+    ) {
+      showToast("当前节目已经切换，已停止试听跳转。", { tone: "error" });
+      return;
+    }
+    seekToMediaTime(Math.max(0, Number(seconds) || 0), true);
+  }
+
+  async function saveDesktopPreview() {
+    const api = desktopApi();
+    const desktop = state.desktop;
+    const preview = desktop.preview;
+    if (!api || !preview) return;
+    const draft = preview.draft;
+
+    setButtonBusy(dom.previewSave, true, "正在保存…");
+    dom.previewError.hidden = true;
+    dom.previewError.textContent = "";
+    setDialogStatus(dom.previewStatus, "正在保存确认的字幕…");
+
+    try {
+      const raw = await api.saveTranscript({
+        id: draft.id,
+        title: draft.title,
+        source: draft.source,
+        text: draft.text,
+      });
+      const saved = sanitizeSavedDesktopTranscript(raw, draft);
+      if (!saved) throw new Error("保存后没有收到可用的字幕记录。");
+      desktop.saved.set(saved.id, saved);
+      desktop.drafts.delete(draft.id);
+      desktop.lookups.delete(saved.id);
+      desktop.lookupTokens.delete(saved.id);
+      desktop.ignoredSaved.delete(saved.id);
+      desktop.generation.status = "idle";
+      desktop.generation.error = "";
+      preview.saved = true;
+
+      const active = state.active;
+      let applied = false;
+      if (
+        active &&
+        active.key === draft.practiceKey &&
+        desktopIdForPractice(active) === saved.id &&
+        !state.captions[active.key]
+      ) {
+        applied = applyDesktopSavedTranscript(active, saved);
+      }
+
+      closeModal(dom.desktopPreviewDialog);
+      desktop.preview = null;
+      if (state.view === "today" && active && active.key === draft.practiceKey && applied) {
+        refreshTranscriptPanel();
+      } else {
+        refreshDesktopSurfaces();
+      }
+      showToast("字幕已确认保存。若已开启 WebDAV，会在后台同步；可在设置中查看。", {
+        duration: 5200,
+      });
+      void syncConfirmedTranscriptInBackground();
+    } catch (error) {
+      const message = desktopErrorText(error, "字幕没有保存成功，请稍后再试。");
+      dom.previewError.textContent = message;
+      dom.previewError.hidden = false;
+      setDialogStatus(dom.previewStatus, "");
+      console.warn("écoute: desktop transcript save failed", error);
+    } finally {
+      setButtonBusy(dom.previewSave, false);
+    }
+  }
+
+  function useOfficialTranscriptForActive() {
+    const practice = state.active;
+    if (!practice) return;
+    const record = transcriptRecordFor(practice);
+    const id = desktopIdForPractice(practice);
+    if (id) state.desktop.ignoredSaved.add(id);
+    cancelTranscriptRecordLoad(record);
+    record.status = "idle";
+    record.source = null;
+    record.sourceLabel = "";
+    record.cues = [];
+    record.paragraphs = [];
+    record.desktopId = null;
+    record.desktopSavedAt = null;
+    record.error = "";
+    if (!practice.transcripts || !practice.transcripts.length) {
+      record.status = "empty";
+      refreshTranscriptPanel();
+      showToast("这条节目没有官方字幕。");
+      return;
+    }
+    ensureTranscript(practice);
+    refreshTranscriptPanel();
+    showToast("已改用节目原字幕。本机生成的字幕仍然保留。");
+  }
+
+  function sanitizeWebdavSettings(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    return {
+      url: typeof raw.url === "string" ? raw.url.trim().slice(0, 1000) : "",
+      username: typeof raw.username === "string" ? raw.username.trim().slice(0, 200) : "",
+      hasPassword: raw.hasPassword === true,
+      enabled: raw.enabled === true,
+    };
+  }
+
+  function populateWebdavForm(settings) {
+    if (!dom.webdavUrl || !dom.webdavUsername || !dom.webdavPassword || !dom.webdavEnabled) {
+      return;
+    }
+    dom.webdavUrl.value = settings && settings.url ? settings.url : "";
+    dom.webdavUsername.value = settings && settings.username ? settings.username : "";
+    dom.webdavPassword.value = "";
+    dom.webdavPassword.placeholder =
+      settings && settings.hasPassword ? "已保存密码，留空保持不变" : "WebDAV 密码";
+    dom.webdavEnabled.checked = Boolean(settings && settings.enabled);
+  }
+
+  function webdavStatusLine() {
+    const webdav = state.desktop.webdav;
+    if (webdav.error) return `WebDAV：${truncateText(webdav.error, 68)}`;
+    if (webdav.lastSync) {
+      const counts = `上传 ${webdav.lastSync.uploaded} 条 · 下载 ${webdav.lastSync.downloaded} 条 · 冲突 ${webdav.lastSync.conflicts} 条`;
+      return `最近同步：${counts}（${formatShortDate(webdav.lastSync.at)}）`;
+    }
+    return webdav.status || "同步只包含你确认保存的字幕。";
+  }
+
+  function setWebdavFeedback(message, tone = "") {
+    const node = dom.webdavFeedback;
+    if (!node) return;
+    node.textContent = message || "";
+    node.hidden = !message;
+    node.classList.toggle("is-error", tone === "error");
+    node.classList.toggle("is-success", tone === "success");
+    node.classList.toggle("is-warning", tone === "warning");
+  }
+
+  function refreshWebdavControls() {
+    const webdav = state.desktop.webdav;
+    const busy = Boolean(webdav.busy);
+    for (const button of [dom.webdavSave, dom.webdavTest, dom.webdavSync]) {
+      if (button) button.disabled = busy || webdav.loading;
+    }
+    const summary = dom.webdavSummary;
+    if (summary) summary.textContent = webdavStatusLine();
+  }
+
+  function loadDesktopWebdavSettings(options = {}) {
+    const api = desktopApi();
+    const webdav = state.desktop.webdav;
+    if (!api) return Promise.resolve();
+    if (webdav.loading) return webdav.loadPromise || Promise.resolve();
+    if (webdav.loaded && options.force !== true) return Promise.resolve();
+    webdav.loading = true;
+    webdav.error = "";
+    refreshWebdavControls();
+
+    const request = (async () => {
+      try {
+        const raw = await api.getWebdavSettings();
+        const settings = sanitizeWebdavSettings(raw) || {
+          url: "",
+          username: "",
+          hasPassword: false,
+          enabled: false,
+        };
+        webdav.settings = settings;
+        webdav.loaded = true;
+        populateWebdavForm(settings);
+        setWebdavFeedback("", "");
+      } catch (error) {
+        webdav.error = desktopErrorText(error, "读取 WebDAV 设置失败。");
+        setWebdavFeedback(webdav.error, "error");
+        console.warn("écoute: WebDAV settings failed", error);
+      } finally {
+        webdav.loading = false;
+        webdav.loadPromise = null;
+        refreshWebdavControls();
+      }
+    })();
+
+    webdav.loadPromise = request;
+    return request;
+  }
+
+  function readWebdavForm() {
+    return {
+      url: dom.webdavUrl ? dom.webdavUrl.value.trim() : "",
+      username: dom.webdavUsername ? dom.webdavUsername.value.trim() : "",
+      password: dom.webdavPassword ? dom.webdavPassword.value : "",
+      enabled: Boolean(dom.webdavEnabled && dom.webdavEnabled.checked),
+    };
+  }
+
+  function validateWebdavForm(values, options = {}) {
+    if (!values.url) {
+      return values.enabled || options.requireUrl ? "请填写 WebDAV 地址。" : "";
+    }
+    let url;
+    try {
+      url = new URL(values.url);
+    } catch {
+      return "请输入完整的 HTTP 或 HTTPS 地址。";
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "WebDAV 地址需要以 http:// 或 https:// 开头。";
+    }
+    return "";
+  }
+
+  async function saveWebdavSettings(options = {}) {
+    const api = desktopApi();
+    const webdav = state.desktop.webdav;
+    if (!api) return false;
+    const values = readWebdavForm();
+    const validation = validateWebdavForm(values);
+    if (validation) {
+      setWebdavFeedback(validation, "error");
+      focusFormField(dom.webdavUrl);
+      return false;
+    }
+
+    webdav.busy = "save";
+    refreshWebdavControls();
+    setWebdavFeedback("正在保存 WebDAV 设置…");
+    const payload = {
+      url: values.url,
+      username: values.username,
+      enabled: values.enabled,
+    };
+    if (values.password) payload.password = values.password;
+
+    try {
+      const raw = await api.setWebdavSettings(payload);
+      const settings = sanitizeWebdavSettings(raw) || {
+        url: values.url,
+        username: values.username,
+        hasPassword: Boolean(values.password) || Boolean(webdav.settings?.hasPassword),
+        enabled: values.enabled,
+      };
+      webdav.settings = settings;
+      webdav.loaded = true;
+      webdav.error = "";
+      webdav.status = "WebDAV 设置已保存。";
+      populateWebdavForm(settings);
+      if (!options.quiet) setWebdavFeedback("WebDAV 设置已保存。", "success");
+      return true;
+    } catch (error) {
+      webdav.error = desktopErrorText(error, "WebDAV 设置没有保存成功。");
+      setWebdavFeedback(webdav.error, "error");
+      console.warn("écoute: WebDAV save failed", error);
+      return false;
+    } finally {
+      webdav.busy = "";
+      refreshWebdavControls();
+      if (!options.deferDrain) drainPendingWebdavSync();
+    }
+  }
+
+  async function testWebdavConnection() {
+    const api = desktopApi();
+    const webdav = state.desktop.webdav;
+    if (!api) return;
+    const validation = validateWebdavForm(readWebdavForm(), { requireUrl: true });
+    if (validation) {
+      setWebdavFeedback(validation, "error");
+      focusFormField(dom.webdavUrl);
+      return;
+    }
+    const saved = await saveWebdavSettings({ quiet: true, deferDrain: true });
+    if (!saved) return;
+
+    webdav.busy = "test";
+    refreshWebdavControls();
+    setWebdavFeedback("正在连接 WebDAV…");
+    try {
+      const result = await api.testWebdav();
+      if (!result || result.connected !== true) throw new Error("未能连接 WebDAV。");
+      webdav.status = "WebDAV 连接成功。";
+      setWebdavFeedback("WebDAV 连接成功。", "success");
+    } catch (error) {
+      webdav.error = desktopErrorText(error, "WebDAV 连接失败，请检查地址与账号。");
+      setWebdavFeedback(webdav.error, "error");
+      console.warn("écoute: WebDAV test failed", error);
+    } finally {
+      webdav.busy = "";
+      refreshWebdavControls();
+      drainPendingWebdavSync();
+    }
+  }
+
+  async function syncWebdavTranscripts() {
+    const api = desktopApi();
+    const webdav = state.desktop.webdav;
+    if (!api) return;
+    const validation = validateWebdavForm(readWebdavForm(), { requireUrl: true });
+    if (validation) {
+      setWebdavFeedback(validation, "error");
+      focusFormField(dom.webdavUrl);
+      return;
+    }
+    const saved = await saveWebdavSettings({ quiet: true, deferDrain: true });
+    if (!saved) return;
+
+    webdav.pendingAutoSync = false;
+    webdav.busy = "sync";
+    refreshWebdavControls();
+    setWebdavFeedback("正在同步已确认的字幕…");
+    try {
+      const result = await api.syncTranscripts();
+      const { conflicts } = applyWebdavSyncResult(result, "同步完成");
+      setWebdavFeedback(
+        `${webdav.status} 当前播放没有切换。`,
+        conflicts ? "warning" : "success",
+      );
+      const active = state.active;
+      if (active && !state.captions[active.key] && !desktopDraftFor(active)) {
+        void ensureDesktopSavedTranscript(active, { force: true });
+      }
+      refreshDesktopSurfaces();
+    } catch (error) {
+      webdav.error = desktopErrorText(error, "同步没有完成，请检查 WebDAV 设置。");
+      setWebdavFeedback(webdav.error, "error");
+      console.warn("écoute: WebDAV sync failed", error);
+    } finally {
+      webdav.busy = "";
+      refreshWebdavControls();
+      drainPendingWebdavSync();
+    }
+  }
+
+  function applyWebdavSyncResult(result, prefix = "同步完成") {
+    const webdav = state.desktop.webdav;
+    const uploaded = Math.max(0, Number(result && result.uploaded) || 0);
+    const downloaded = Math.max(0, Number(result && result.downloaded) || 0);
+    const conflicts = Math.max(0, Number(result && result.conflicts) || 0);
+    webdav.lastSync = {
+      at: new Date().toISOString(),
+      uploaded,
+      downloaded,
+      conflicts,
+    };
+    webdav.status = `${prefix}：上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条。`;
+    webdav.error = "";
+    return { uploaded, downloaded, conflicts };
+  }
+
+  async function syncConfirmedTranscriptInBackground() {
+    const api = desktopApi();
+    const webdav = state.desktop.webdav;
+    if (!api) return;
+    if (webdav.busy) {
+      webdav.pendingAutoSync = true;
+      refreshWebdavControls();
+      return;
+    }
+    await performBackgroundWebdavSync();
+  }
+
+  async function performBackgroundWebdavSync() {
+    const api = desktopApi();
+    const webdav = state.desktop.webdav;
+    if (!api) return;
+    if (!webdav.loaded) await loadDesktopWebdavSettings();
+    if (webdav.busy) {
+      webdav.pendingAutoSync = true;
+      refreshWebdavControls();
+      return;
+    }
+    if (!webdav.settings || !webdav.settings.enabled) {
+      webdav.pendingAutoSync = false;
+      refreshWebdavControls();
+      return;
+    }
+
+    webdav.pendingAutoSync = false;
+    webdav.busy = "background-sync";
+    webdav.status = "正在后台同步刚保存的字幕…";
+    refreshWebdavControls();
+    try {
+      const result = await api.syncTranscripts();
+      const counts = applyWebdavSyncResult(result, "已自动同步");
+      setWebdavFeedback(
+        `${webdav.status}${counts.conflicts ? " 有冲突时可在下次手动同步复查。" : ""}`,
+        counts.conflicts ? "warning" : "success",
+      );
+      refreshDesktopSurfaces();
+    } catch (error) {
+      webdav.error = desktopErrorText(error, "WebDAV 同步没有完成。");
+      webdav.status = "";
+      setWebdavFeedback(webdav.error, "error");
+      showToast("字幕已保存在本机，但 WebDAV 同步失败；可在设置中立即重试。", {
+        tone: "error",
+        duration: 6800,
+      });
+      console.warn("écoute: background WebDAV sync failed", error);
+      refreshDesktopSurfaces();
+    } finally {
+      webdav.busy = "";
+      refreshWebdavControls();
+      drainPendingWebdavSync();
+    }
+  }
+
+  function drainPendingWebdavSync() {
+    const webdav = state.desktop.webdav;
+    if (!webdav.pendingAutoSync || webdav.busy) return;
+    void performBackgroundWebdavSync();
+  }
+
+  function renderDesktopSidebarStatus() {
+    const node = document.querySelector("[data-desktop-sidebar]");
+    const desktop = state.desktop;
+    if (!node) return;
+    node.hidden = !desktop.available;
+    if (!desktop.available) return;
+
+    const note = document.querySelector("[data-sidebar-note]");
+    if (note) {
+      note.replaceChildren(
+        "订阅与打卡只保存在本机；确认保存的字幕可同步到 WebDAV。",
+      );
+    }
+
+    const statusNode = node.querySelector("[data-desktop-sidebar-status]");
+    const model = selectedDesktopModel();
+    let status = "本机模型可用";
+    let tone = "ready";
+    if (desktop.modelsStatus === "loading" && !desktop.models.length) {
+      status = "正在读取模型…";
+      tone = "loading";
+    } else if (desktop.modelsStatus === "error" && !desktop.models.length) {
+      status = "本机转录不可用";
+      tone = "error";
+    } else if (!model) {
+      status = "未找到转录模型";
+      tone = "error";
+    } else if (!model.installed) {
+      status = `${truncateText(model.name, 18)} 待下载`;
+      tone = "warning";
+    } else {
+      status = `${truncateText(model.name, 18)} 已就绪`;
+      tone = "ready";
+    }
+    if (statusNode) statusNode.textContent = status;
+    node.dataset.tone = tone;
+    const modelNode = node.querySelector("[data-desktop-sidebar-model]");
+    if (modelNode) {
+      modelNode.textContent = model && model.installed ? "本机转录" : "桌面版";
+    }
+  }
+
+  function desktopTranscriptStatus(practice, model) {
+    const desktop = state.desktop;
+    const generation = desktop.generation;
+    if (desktop.modelsStatus === "loading" && !desktop.models.length) {
+      return "正在读取本机模型…";
+    }
+    if (desktop.modelsStatus === "error" && !desktop.models.length) {
+      return desktop.modelsError || "本机转录暂时不可用。";
+    }
+    if (generation.status === "running" && generation.practiceKey === practice.key) {
+      return "正在本机转写，可能需要几分钟；结果先预览，不会自动保存。";
+    }
+    if (desktop.downloadingModelId) {
+      const downloading = desktop.models.find((item) => item.id === desktop.downloadingModelId);
+      return `正在下载模型${downloading ? `「${downloading.name}」` : ""}，完成后即可生成字幕。`;
+    }
+    if (generation.status === "error" && generation.practiceKey === practice.key) {
+      return `生成失败：${generation.error}`;
+    }
+    if (!model) return "还没有可用的转录模型。";
+    const id = desktopIdForPractice(practice);
+    const draft = id ? desktop.drafts.get(id) : null;
+    if (draft) return "有一条生成结果待确认，确认后才会保存。";
+    if (!model.installed) return `「${model.name}」尚未下载，下载后才能生成字幕。`;
+    const record = state.transcriptRecords.get(practice.key);
+    if (record && record.status === "ready" && record.source === "desktop" && record.desktopId === id) {
+      return record.desktopSavedAt
+        ? `正在使用本机生成字幕 · 保存于 ${formatShortDate(record.desktopSavedAt)}。`
+        : "正在使用本机生成字幕。";
+    }
+    if (id && desktop.saved.has(id) && state.captions[practice.key]) {
+      return "本机有已保存的字幕，但导入字幕优先显示。";
+    }
+    if (practice.kind === "video") {
+      return "生成时需要选择一个与当前视频同源的音频或视频版本；时间轴会按该文件计算。";
+    }
+    return "可在本机生成带时间轴的字幕；预览确认后才保存。";
+  }
+
+  function buildDesktopTranscriptBar(practice) {
+    const desktop = state.desktop;
+    if (!desktop.available || !practice) return null;
+    const model = selectedDesktopModel();
+    const id = desktopIdForPractice(practice);
+    const draft = id ? desktop.drafts.get(id) : null;
+    const running =
+      desktop.generation.status === "running" && desktop.generation.practiceKey === practice.key;
+    const record = state.transcriptRecords.get(practice.key);
+    const usingSaved =
+      record && record.status === "ready" && record.source === "desktop" && record.desktopId === id;
+    const status = desktopTranscriptStatus(practice, model);
+    const statusTone =
+      desktop.modelsStatus === "error" && !desktop.models.length
+        ? "error"
+        : desktop.generation.status === "error" && desktop.generation.practiceKey === practice.key
+          ? "error"
+          : running
+            ? "busy"
+            : model && model.installed
+              ? "ready"
+              : "warning";
+
+    const controls = h("div", { class: "desktop-strip__controls" });
+
+    if (desktop.models.length) {
+      const select = h(
+        "select",
+        {
+          class: "desktop-select",
+          "data-desktop-model-select": true,
+          "aria-label": "本机转录模型",
+          disabled: desktop.modelsStatus === "loading" || Boolean(desktop.downloadingModelId),
+        },
+        desktop.models.map((item) =>
+          h(
+            "option",
+            {
+              value: item.id,
+              selected: item.id === desktop.selectedModelId || undefined,
+              text: `${item.name}${item.installed ? "" : " · 需下载"}`,
+            },
+          ),
+        ),
+      );
+      controls.appendChild(select);
+    }
+
+    if (model && !model.installed) {
+      const downloading = desktop.downloadingModelId === model.id;
+      controls.appendChild(
+        h(
+          "button",
+          {
+            class: "button button--small desktop-download",
+            type: "button",
+            "data-desktop-action": "download-model",
+            "data-id": model.id,
+            disabled: downloading || Boolean(desktop.downloadingModelId),
+          },
+          icon("download"),
+          downloading ? "正在下载…" : "下载模型",
+        ),
+      );
+    }
+
+    if (draft && !running) {
+      controls.appendChild(
+        h(
+          "button",
+          {
+            class: "button button--primary button--small",
+            type: "button",
+            "data-desktop-action": "preview-draft",
+          },
+          icon("captions"),
+          "预览并保存",
+        ),
+      );
+    } else if (running) {
+      controls.appendChild(
+        h(
+          "button",
+          {
+            class: "button button--ghost button--small",
+            type: "button",
+            "data-desktop-action": "cancel-generation",
+          },
+          icon("close"),
+          "取消生成",
+        ),
+      );
+    } else {
+      controls.appendChild(
+        h(
+          "button",
+          {
+            class: "button button--primary button--small desktop-generate",
+            type: "button",
+            "data-desktop-action": "generate",
+            disabled: !model || !model.installed,
+            title:
+              !model || !model.installed
+                ? "请先在设置中下载一个转录模型"
+                : practice.kind === "video"
+                  ? "选择与当前视频同源的音频或视频版本生成字幕"
+                  : "在本机生成带时间轴的字幕",
+          },
+          icon(model && model.installed ? "captions" : "download"),
+          practice.kind === "video" ? "选择文件生成" : "生成字幕",
+        ),
+      );
+    }
+
+    if (usingSaved && practice.transcripts && practice.transcripts.length) {
+      controls.appendChild(
+        h(
+          "button",
+          {
+            class: "tool-pill",
+            type: "button",
+            "data-desktop-action": "use-official",
+            title: "暂时改用节目提供的字幕；本机保存的字幕仍会保留",
+          },
+          icon("refresh"),
+          "用节目字幕",
+        ),
+      );
+    }
+
+    controls.appendChild(
+      h(
+        "button",
+        {
+          class: "tool-pill desktop-settings-link",
+          type: "button",
+          "data-desktop-action": "open-settings",
+          title: "模型与 WebDAV 同步设置",
+        },
+        icon("sliders"),
+        "设置",
+      ),
+    );
+
+    return h(
+      "div",
+      {
+        class: `desktop-strip${statusTone === "error" ? " is-error" : ""}`,
+        "data-desktop-strip": true,
+        dataset: { tone: statusTone },
+      },
+      h(
+        "div",
+        { class: "desktop-strip__main" },
+        h(
+          "span",
+          { class: "desktop-strip__badge" },
+          h("span", { class: "desktop-strip__dot", "aria-hidden": "true" }),
+          h("span", { text: model && model.installed ? "本机转录" : "桌面转录" }),
+        ),
+        h("p", {
+          class: "desktop-strip__status",
+          role: "status",
+          "aria-live": "polite",
+          text: status,
+        }),
+      ),
+      controls,
+    );
+  }
+
+  function refreshDesktopBar() {
+    if (state.view !== "today") return;
+    const old = $(".desktop-strip");
+    if (!old) return;
+    const activeElement = document.activeElement;
+    const hadFocus = old.contains(activeElement);
+    const hadModelFocus = hadFocus && activeElement.hasAttribute("data-desktop-model-select");
+    const focusAction = hadFocus ? activeElement.dataset.desktopAction || "" : "";
+    const next = buildDesktopTranscriptBar(state.active);
+    if (!next) {
+      old.remove();
+      return;
+    }
+    old.replaceWith(next);
+    if (hadFocus) {
+      const selector = hadModelFocus
+        ? "[data-desktop-model-select]"
+        : focusAction
+          ? `[data-desktop-action="${focusAction}"]`
+          : "button, select";
+      const target = next.querySelector(selector) || next.querySelector("button, select");
+      if (target) focusWithoutScroll(target);
+    }
+  }
+
+  function renderDesktopModelList() {
+    const list = dom.desktopModelList;
+    if (!list) return;
+    const desktop = state.desktop;
+    if (dom.desktopModelSummary) {
+      if (desktop.modelsStatus === "loading" && !desktop.models.length) {
+        dom.desktopModelSummary.textContent = "正在读取…";
+      } else if (desktop.modelsStatus === "error" && !desktop.models.length) {
+        dom.desktopModelSummary.textContent = "读取失败";
+      } else if (!desktop.models.length) {
+        dom.desktopModelSummary.textContent = "暂无模型";
+      } else {
+        const installed = desktop.models.filter((model) => model.installed).length;
+        dom.desktopModelSummary.textContent = `${desktop.models.length} 个模型 · ${installed} 个已下载`;
+      }
+    }
+
+    if (desktop.modelsStatus === "loading" && !desktop.models.length) {
+      list.replaceChildren(
+        h(
+          "div",
+          { class: "desktop-model-empty", role: "status" },
+          h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+          h("span", { text: "正在读取本机模型…" }),
+        ),
+      );
+      return;
+    }
+
+    if (desktop.modelsStatus === "error" && !desktop.models.length) {
+      list.replaceChildren(
+        h(
+          "div",
+          { class: "desktop-model-empty is-error", role: "alert" },
+          h("p", { text: desktop.modelsError || "无法读取本机模型。" }),
+          h(
+            "button",
+            {
+              class: "button button--small",
+              type: "button",
+              "data-desktop-action": "retry-models",
+            },
+            icon("refresh"),
+            "重试",
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (!desktop.models.length) {
+      list.replaceChildren(
+        h(
+          "div",
+          { class: "desktop-model-empty" },
+          h("p", { text: "没有找到可用的转录模型。" }),
+          h(
+            "button",
+            {
+              class: "button button--small",
+              type: "button",
+              "data-desktop-action": "retry-models",
+            },
+            icon("refresh"),
+            "重新读取",
+          ),
+        ),
+      );
+      return;
+    }
+
+    const items = desktop.models.map((model) => {
+      const downloading = desktop.downloadingModelId === model.id;
+      const selected = model.id === desktop.selectedModelId;
+      const action = model.installed
+        ? h(
+            "span",
+            { class: "desktop-model-ready" },
+            icon("check"),
+            "已下载",
+          )
+        : h(
+            "button",
+            {
+              class: "button button--small",
+              type: "button",
+              "data-desktop-action": "download-model",
+              "data-id": model.id,
+              disabled: downloading || Boolean(desktop.downloadingModelId),
+            },
+            icon("download"),
+            downloading ? "正在下载…" : "下载",
+          );
+
+      return h(
+        "div",
+        {
+          class: `desktop-model-item${selected ? " is-selected" : ""}`,
+          "data-model-id": model.id,
+        },
+        h(
+          "label",
+          { class: "desktop-model-choice" },
+          h("input", {
+            class: "desktop-model-radio",
+            type: "radio",
+            name: "desktop-model",
+            value: model.id,
+            "data-desktop-model-radio": true,
+            checked: selected || undefined,
+          }),
+          h(
+            "span",
+            { class: "desktop-model-body" },
+            h(
+              "span",
+              { class: "desktop-model-name" },
+              model.name,
+              model.installed
+                ? h("span", { class: "desktop-model-tag", text: "本机" })
+                : null,
+            ),
+            model.description
+              ? h("span", { class: "desktop-model-desc", text: model.description })
+              : null,
+            h("span", {
+              class: "desktop-model-meta",
+              text: [
+                model.sizeBytes ? formatBytes(model.sizeBytes) : "",
+                model.installed ? "无需再下载" : "首次使用需要下载",
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            }),
+          ),
+        ),
+        h("div", { class: "desktop-model-action" }, action),
+      );
+    });
+
+    if (desktop.downloadError) {
+      items.push(
+        h("p", {
+          class: "desktop-model-error",
+          role: "alert",
+          text: desktop.downloadError,
+        }),
+      );
+    }
+    list.replaceChildren(...items);
+  }
+
+  function openDesktopSettings() {
+    const desktop = state.desktop;
+    if (!desktop.available) {
+      showToast("本机转录只在桌面版可用。", { tone: "error" });
+      return;
+    }
+    renderDesktopModelList();
+    refreshWebdavControls();
+    populateWebdavForm(desktop.webdav.settings || { url: "", username: "", hasPassword: false, enabled: false });
+    if (desktop.webdav.error) setWebdavFeedback(desktop.webdav.error, "error");
+    else setWebdavFeedback("", "");
+    openModal(dom.desktopSettingsDialog);
+    if (desktop.modelsStatus === "idle" || (desktop.modelsStatus === "error" && !desktop.models.length)) {
+      void loadDesktopModels();
+    }
+    if (!desktop.webdav.loaded) void loadDesktopWebdavSettings();
+  }
+
+  function refreshDesktopSettingsModels() {
+    if (!dom.desktopSettingsDialog || !dom.desktopSettingsDialog.open) return;
+    renderDesktopModelList();
+  }
+
+  function refreshDesktopSurfaces(options = {}) {
+    renderDesktopSidebarStatus();
+    refreshDesktopBar();
+    if (options.settings) refreshDesktopSettingsModels();
+    if (options.webdav) refreshWebdavControls();
+  }
+
+  function initDesktop() {
+    const api = desktopApi();
+    state.desktop.available = Boolean(api);
+    if (!api) return;
+    renderDesktopSidebarStatus();
+    void loadDesktopModels();
+    void loadDesktopWebdavSettings();
+  }
+
+  /* ------------------------------------------------------------------
+     Transcript loading
+     ------------------------------------------------------------------ */
+
+  function transcriptRecordFor(practice) {
+    if (!state.transcriptRecords.has(practice.key)) {
+      state.transcriptRecords.set(practice.key, {
+        status: "idle",
+        source: null,
+        sourceLabel: "",
+        format: null,
+        cues: [],
+        paragraphs: [],
+        name: "",
+        importedAt: null,
+        error: "",
+        slow: false,
+        loadToken: 0,
+        controller: null,
+        slowTimer: null,
+        timeoutTimer: null,
+        transcriptUrl: null,
+        language: "",
+      });
+    }
+    return state.transcriptRecords.get(practice.key);
+  }
+
+  function applyImportedCaptionToRecord(record, caption) {
+    record.status = "ready";
+    record.source = "imported";
+    record.sourceLabel = "导入字幕";
+    record.format = caption.format;
+    record.cues = caption.cues;
+    record.paragraphs = caption.paragraphs;
+    record.name = caption.name;
+    record.importedAt = caption.importedAt;
+    record.error = "";
+    record.slow = false;
+    record.transcriptUrl = null;
+  }
+
+  function ensureTranscript(practice) {
+    const record = transcriptRecordFor(practice);
+    const imported = state.captions[practice.key];
+    if (imported) {
+      applyImportedCaptionToRecord(record, imported);
+      return record;
+    }
+    if (record.source === "imported") {
+      record.status = "idle";
+      record.cues = [];
+      record.paragraphs = [];
+      record.source = null;
+      record.importedAt = null;
+    }
+    if (record.status !== "idle") return record;
+    if (!practice.transcripts || !practice.transcripts.length) {
+      record.status = "empty";
+      return record;
+    }
+    startTranscriptLoad(practice, record, practice.transcripts[0], { force: false });
+    return record;
+  }
+
+  function clearTranscriptTimers(record) {
+    if (record.slowTimer) {
+      window.clearTimeout(record.slowTimer);
+      record.slowTimer = null;
+    }
+    if (record.timeoutTimer) {
+      window.clearTimeout(record.timeoutTimer);
+      record.timeoutTimer = null;
+    }
+  }
+
+  function cancelTranscriptRecordLoad(record) {
+    if (!record) return;
+    if (record.controller) {
+      try {
+        record.controller.abort();
+      } catch {
+        /* noop */
+      }
+    }
+    clearTranscriptTimers(record);
+    record.loadToken += 1;
+    record.controller = null;
+    record.slow = false;
+  }
+
+  function startTranscriptLoad(practice, record, candidate, options = {}) {
+    if (!candidate || !candidate.url) {
+      record.status = "empty";
+      return;
+    }
+    if (record.controller) {
+      try {
+        record.controller.abort();
+      } catch {
+        /* noop */
+      }
+    }
+    clearTranscriptTimers(record);
+    record.loadToken += 1;
+    const token = record.loadToken;
+    record.status = "loading";
+    record.source = practice.isDemo ? "demo" : "remote";
+    record.sourceLabel = practice.isDemo ? "示范字幕" : "节目字幕";
+    record.format = candidate.type || "vtt";
+    record.cues = [];
+    record.paragraphs = [];
+    record.error = "";
+    record.slow = false;
+    record.name = "";
+    record.importedAt = null;
+    record.transcriptUrl = candidate.url;
+    record.language = candidate.language || "";
+    record.controller = new AbortController();
+    const controller = record.controller;
+    let timedOut = false;
+
+    record.slowTimer = window.setTimeout(() => {
+      if (record.loadToken !== token) return;
+      record.slow = true;
+      updateTranscriptSlowLabel(practice);
+    }, TRANSCRIPT_SLOW_MS);
+
+    record.timeoutTimer = window.setTimeout(() => {
+      if (record.loadToken !== token) return;
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        /* noop */
+      }
+    }, TRANSCRIPT_TIMEOUT_MS);
+
+    const direct = practice.isDemo || String(candidate.url).startsWith("/");
+    const endpoint = direct
+      ? candidate.url
+      : `/api/transcript?url=${encodeURIComponent(candidate.url)}`;
+
+    const request = direct
+      ? fetch(endpoint, { cache: "no-cache", signal: controller.signal }).then(async (response) => {
+          if (!response.ok) throw new Error(`http-${response.status}`);
+          const text = await response.text();
+          if (!text || !text.trim()) throw new Error("empty-captions");
+          return { text, type: candidate.type };
+        })
+      : fetchJson(endpoint, { signal: controller.signal }).then((payload) => {
+          if (typeof payload.text !== "string" || !payload.text.trim()) {
+            throw new Error("empty-captions");
+          }
+          return {
+            text: payload.text,
+            type: payload.type || candidate.type,
+          };
+        });
+
+    request
+      .then((payload) => {
+        if (record.loadToken !== token) return;
+        const parsed = parseCaptionText(payload.text, payload.type || candidate.type);
+        record.status = "ready";
+        record.source = practice.isDemo ? "demo" : "remote";
+        record.sourceLabel = practice.isDemo ? "示范字幕" : "节目字幕";
+        record.format = parsed.format;
+        record.cues = parsed.cues;
+        record.paragraphs = parsed.paragraphs;
+        record.error = "";
+        record.slow = false;
+        record.controller = null;
+        clearTranscriptTimers(record);
+        refreshTranscriptViewIfActive(practice);
+      })
+      .catch((error) => {
+        if (record.loadToken !== token) return;
+        if (error && error.name === "AbortError" && !timedOut) return;
+        record.status = "error";
+        record.error = timedOut
+          ? "字幕读取超时了，请稍后再试。"
+          : /unreadable|empty-captions/.test(String(error && error.message))
+            ? "这份字幕没有可识别的文本或时间轴。"
+            : formatErrorForUser("transcript", error);
+        record.slow = false;
+        record.controller = null;
+        clearTranscriptTimers(record);
+        console.warn("écoute: transcript failed", candidate.url, error);
+        refreshTranscriptViewIfActive(practice);
+      });
+  }
+
+  function retryTranscriptForActive() {
+    const practice = state.active;
+    if (!practice) return;
+    const record = transcriptRecordFor(practice);
+    if (record.controller) {
+      try {
+        record.controller.abort();
+      } catch {
+        /* noop */
+      }
+    }
+    clearTranscriptTimers(record);
+    record.loadToken += 1;
+    record.status = "idle";
+    record.error = "";
+    record.source = null;
+    record.cues = [];
+    record.paragraphs = [];
+    const imported = state.captions[practice.key];
+    if (imported) {
+      applyImportedCaptionToRecord(record, imported);
+    } else {
+      ensureTranscript(practice);
+    }
+    refreshTranscriptPanel();
+  }
+
+  function updateTranscriptSlowLabel(practice) {
+    if (!practice || state.active.key !== practice.key || state.view !== "today") return;
+    const note = $("[data-transcript-loading-note]");
+    if (note) note.textContent = "网络较慢，仍在读取字幕…";
+  }
+
+  function refreshTranscriptViewIfActive(practice) {
+    if (state.view !== "today" || !practice || state.active.key !== practice.key) return;
+    refreshTranscriptPanel();
+  }
+
+  /* ------------------------------------------------------------------
+     Route / view shell
+     ------------------------------------------------------------------ */
+
+  function routeFromHash() {
+    const raw = window.location.hash.replace(/^#\/?/, "").trim();
+    return ROUTES.includes(raw) ? raw : "today";
+  }
+
+  function updateNavigation() {
+    for (const link of $all("[data-nav]")) {
+      if (link.dataset.nav === state.view) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+    const titles = {
+      today: "今日练习 · écoute.",
+      subscriptions: "订阅节目 · écoute.",
+      checkin: "打卡 · écoute.",
+    };
+    document.title = titles[state.view] || "écoute. · 法语听力日课";
+  }
+
+  function cleanupVideoPlayer() {
+    const yt = state.youtube;
+    yt.token += 1;
+    yt.mode = "idle";
+    yt.practiceKey = null;
+    yt.frame = null;
+    yt.fallbackFrame = null;
+    yt.pendingSeek = null;
+    if (yt.pollTimer) {
+      window.clearInterval(yt.pollTimer);
+      yt.pollTimer = null;
+    }
+    if (yt.slowTimer) {
+      window.clearTimeout(yt.slowTimer);
+      yt.slowTimer = null;
+    }
+    if (yt.readyTimer) {
+      window.clearTimeout(yt.readyTimer);
+      yt.readyTimer = null;
+    }
+    if (yt.player) {
+      try {
+        yt.player.destroy();
+      } catch {
+        /* noop */
+      }
+      yt.player = null;
+    }
+  }
+
+  function renderView(options = {}) {
+    const preserveScroll = options.preserveScroll !== false;
+    const previousScroll = window.scrollY;
+    cleanupVideoPlayer();
+    if (state.active.kind === "video") pauseAudio();
+    updateNavigation();
+    updateAllStreakLabels();
+
+    const fragment = document.createDocumentFragment();
+    if (state.view === "today") {
+      fragment.appendChild(buildTodayView());
+    } else if (state.view === "subscriptions") {
+      fragment.appendChild(buildSubscriptionsView());
+    } else {
+      fragment.appendChild(buildCheckinView());
+    }
+
+    dom.view.replaceChildren(fragment);
+    if (preserveScroll) {
+      window.scrollTo({ top: previousScroll, left: 0, behavior: "auto" });
+    }
+
+    if (state.view === "today") {
+      syncAudioForActivePractice();
+      syncAudioUI();
+      if (state.active.kind === "video") initVideoPlayer();
+      updateActiveCueForCurrentTime(currentMediaTime());
+      if (state.desktop.available) void ensureDesktopSavedTranscript(state.active);
+    }
+
+    updateMiniPlayer();
+
+    if (options.focusSelector) {
+      window.requestAnimationFrame(() => {
+        const target = $(options.focusSelector);
+        if (target) focusWithoutScroll(target);
+      });
+    }
+  }
+
+  function focusWithoutScroll(node) {
+    if (!node || typeof node.focus !== "function") return;
+    try {
+      node.focus({ preventScroll: true });
+    } catch {
+      node.focus();
+    }
+  }
+
+  function handleRouteChange(options = {}) {
+    const next = routeFromHash();
+    const changed = next !== state.view;
+    state.view = next;
+    renderView({ preserveScroll: !changed });
+    updateNavigation();
+
+    if (changed) {
+      window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+      if (state.pendingPracticeFocus) {
+        state.pendingPracticeFocus = false;
+        window.requestAnimationFrame(() => {
+          const practice = $(".practice-hero") || $(".practice-title");
+          if (practice) {
+            practice.scrollIntoView({
+              block: "start",
+              behavior: prefersReducedMotion() ? "auto" : "smooth",
+            });
+          }
+          const title = $(".practice-title");
+          if (title) focusWithoutScroll(title);
+        });
+      } else {
+        window.requestAnimationFrame(() => {
+          const heading = $(".page-head h1");
+          if (heading) focusWithoutScroll(heading);
+        });
+      }
+    }
+  }
+
+  function activatePractice(practice, origin = "library") {
+    if (!practice) return;
+    const same = state.active && state.active.key === practice.key;
+    state.active = practice;
+    state.activeOrigin = origin;
+    lastActiveCueIndex = -1;
+
+    if (state.view !== "today") {
+      state.pendingPracticeFocus = true;
+      if (window.location.hash === "#/today") {
+        handleRouteChange();
+      } else {
+        window.location.hash = "#/today";
+      }
+    } else if (same) {
+      const title = $(".practice-title");
+      if (title) focusWithoutScroll(title);
+    } else {
+      renderView({ preserveScroll: true });
+      window.requestAnimationFrame(() => {
+        const practiceEl = $(".practice-hero");
+        if (practiceEl) {
+          practiceEl.scrollIntoView({
+            block: "start",
+            behavior: prefersReducedMotion() ? "auto" : "smooth",
+          });
+        }
+        const title = $(".practice-title");
+        if (title) focusWithoutScroll(title);
+      });
+    }
+  }
+
+  function activateDemo() {
+    activatePractice(demo, "demo");
+    showToast("已切换到示范片段。");
+  }
+
+  /* ------------------------------------------------------------------
+     Audio player
+     ------------------------------------------------------------------ */
+
+  function activeIsAudio() {
+    return Boolean(state.active && state.active.kind === "audio");
+  }
+
+  function audioMatchesActive() {
+    return Boolean(
+      audio &&
+        activeIsAudio() &&
+        audio.dataset.practiceKey === state.active.key,
+    );
+  }
+
+  function pauseAudio() {
+    if (audio && !audio.paused) {
+      try {
+        audio.pause();
+      } catch {
+        /* noop */
+      }
+    }
+  }
+
+  function syncAudioForActivePractice() {
+    if (!audio) return;
+    if (!activeIsAudio()) {
+      pauseAudio();
+      return;
+    }
+    const practice = state.active;
+    if (audio.dataset.practiceKey !== practice.key) {
+      pauseAudio();
+      clearAudioSlowTimer();
+      audio.dataset.practiceKey = practice.key;
+      audioState.key = practice.key;
+      audioState.status = "";
+      audioState.statusKind = "";
+      try {
+        audio.playbackRate = state.preferences.rate;
+        audio.defaultPlaybackRate = state.preferences.rate;
+      } catch {
+        /* noop */
+      }
+      if (practice.audioUrl) {
+        audio.src = practice.audioUrl;
+        audioState.status = "正在载入音频…";
+        try {
+          audio.load();
+        } catch {
+          setAudioStatus("音频加载失败，请稍后重试。", "error");
+        }
+      } else {
+        audio.removeAttribute("src");
+        try {
+          audio.load();
+        } catch {
+          /* noop */
+        }
+        setAudioStatus("这条节目没有可播放的音频。", "error");
+      }
+    } else {
+      try {
+        audio.playbackRate = state.preferences.rate;
+      } catch {
+        /* noop */
+      }
+    }
+  }
+
+  function clearAudioSlowTimer() {
+    if (audioState.slowTimer) {
+      window.clearTimeout(audioState.slowTimer);
+      audioState.slowTimer = null;
+    }
+    audioState.loadingSlow = false;
+  }
+
+  function setAudioStatus(text, kind = "") {
+    audioState.status = text || "";
+    audioState.statusKind = kind || "";
+    const statusNode = $(".js-player-status");
+    if (statusNode) {
+      statusNode.textContent = audioState.status;
+      statusNode.classList.toggle("is-error", kind === "error");
+      statusNode.classList.toggle("is-slow", kind === "slow");
+    }
+  }
+
+  function describeAudioError() {
+    const code = audio && audio.error ? audio.error.code : 0;
+    if (code === 1) return "播放已取消。";
+    if (code === 2) return "网络中断，音频没有加载成功。请检查网络后重试。";
+    if (code === 3) return "这个音频格式暂时无法播放。";
+    if (code === 4) return "音频地址不可用，可能已从节目源移除。";
+    return "音频暂时无法播放，请稍后重试。";
+  }
+
+  function getPracticeDuration(practice = state.active) {
+    if (!practice) return null;
+    if (practice.kind === "audio" && audioMatchesActive() && Number.isFinite(audio.duration) && audio.duration > 0) {
+      return audio.duration;
+    }
+    if (Number.isFinite(practice.durationSeconds) && practice.durationSeconds > 0) {
+      return practice.durationSeconds;
+    }
+    return null;
+  }
+
+  function updatePlayIcon(button, playing, labelOverride) {
+    if (!button) return;
+    const use = button.querySelector("use");
+    if (use) use.setAttribute("href", playing ? "#i-pause" : "#i-play");
+    button.setAttribute("aria-label", labelOverride || (playing ? "暂停" : "播放"));
+    button.dataset.playing = playing ? "true" : "false";
+  }
+
+  function updateAudioPlayButtons() {
+    const playing = Boolean(audioMatchesActive() && !audio.paused && !audio.ended);
+    for (const button of $all('[data-action="toggle-play"]')) {
+      updatePlayIcon(button, playing);
+    }
+    updatePlayIcon(dom.miniToggle, playing);
+  }
+
+  function updateSpeedButtonStates() {
+    for (const button of $all('[data-action="set-speed"]')) {
+      const rate = Number(button.dataset.rate);
+      button.setAttribute("aria-pressed", rate === Number(state.preferences.rate) ? "true" : "false");
+    }
+  }
+
+  function updateCaptionLabels() {
+    const visible = state.preferences.captionsVisible;
+    for (const label of $all(".js-caption-state")) {
+      label.textContent = visible ? "字幕已开" : "字幕已关";
+    }
+    for (const button of $all('[data-action="toggle-captions"]')) {
+      button.setAttribute("aria-pressed", visible ? "true" : "false");
+    }
+  }
+
+  function updateFollowButtons() {
+    for (const button of $all('[data-action="toggle-follow"]')) {
+      button.setAttribute("aria-pressed", state.preferences.followTranscript ? "true" : "false");
+    }
+  }
+
+  function syncAudioUI() {
+    if (!audio) return;
+    const deck = $(".player-deck");
+    if (deck && activeIsAudio() && audioMatchesActive()) {
+      const playing = !audio.paused && !audio.ended;
+      deck.classList.toggle("is-playing", playing);
+      updatePlayIcon($('[data-action="toggle-play"]', deck), playing);
+      const duration = getPracticeDuration();
+      const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const range = $("[data-player-progress]", deck);
+      if (range) {
+        const percent = duration ? clamp((current / duration) * 100, 0, 100) : 0;
+        range.value = String(Math.round(percent * 10));
+        range.style.setProperty("--progress", `${percent}%`);
+        range.setAttribute(
+          "aria-valuetext",
+          `${formatTime(current)} / ${formatTime(duration)}`,
+        );
+        range.disabled = !duration;
+      }
+      const currentNode = $("[data-player-current]", deck);
+      if (currentNode) currentNode.textContent = formatTime(current);
+      const durationNode = $("[data-player-duration]", deck);
+      if (durationNode) durationNode.textContent = duration ? formatTime(Math.ceil(duration)) : "--:--";
+      for (const node of $all("[data-duration-label]")) {
+        if (duration) node.textContent = formatTime(Math.ceil(duration));
+      }
+      const statusNode = $(".js-player-status", deck);
+      if (statusNode) {
+        statusNode.textContent = audioState.status;
+        statusNode.classList.toggle("is-error", audioState.statusKind === "error");
+        statusNode.classList.toggle("is-slow", audioState.statusKind === "slow");
+      }
+      updateSpeedButtonStates();
+      updateCaptionLabels();
+      updateFollowButtons();
+    }
+    updateAudioPlayButtons();
+    updateMiniPlayer();
+  }
+
+  function audioTimeUpdate() {
+    if (!audioMatchesActive()) {
+      updateMiniPlayer();
+      return;
+    }
+    const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const duration = getPracticeDuration();
+    const deck = $(".player-deck");
+    if (deck) {
+      const range = $("[data-player-progress]", deck);
+      if (range) {
+        const percent = duration ? clamp((current / duration) * 100, 0, 100) : 0;
+        range.value = String(Math.round(percent * 10));
+        range.style.setProperty("--progress", `${percent}%`);
+        range.setAttribute(
+          "aria-valuetext",
+          `${formatTime(current)} / ${formatTime(duration)}`,
+        );
+        range.disabled = !duration;
+      }
+      const currentNode = $("[data-player-current]", deck);
+      if (currentNode) currentNode.textContent = formatTime(current);
+      const durationNode = $("[data-player-duration]", deck);
+      if (durationNode) durationNode.textContent = duration ? formatTime(Math.ceil(duration)) : "--:--";
+    }
+    updateActiveCueForCurrentTime(current);
+    updateMiniPlayer();
+    updateAudioPlayButtons();
+  }
+
+  function audioLoadedMetadata() {
+    if (!audioMatchesActive()) return;
+    clearAudioSlowTimer();
+    if (audioState.statusKind !== "error" && !audio.paused) {
+      setAudioStatus("");
+    } else if (audioState.statusKind !== "error") {
+      setAudioStatus("准备就绪。");
+    }
+    syncAudioUI();
+    updateActiveCueForCurrentTime(audio.currentTime);
+  }
+
+  function playAudio() {
+    if (!audio || !activeIsAudio()) return;
+    if (!audioMatchesActive()) syncAudioForActivePractice();
+    if (!audio.getAttribute("src")) {
+      setAudioStatus("这条节目没有可播放的音频。", "error");
+      return;
+    }
+    if (audio.error) {
+      try {
+        audio.load();
+      } catch {
+        /* noop */
+      }
+    }
+    try {
+      audio.playbackRate = state.preferences.rate;
+    } catch {
+      /* noop */
+    }
+    const result = audio.play();
+    if (result && typeof result.catch === "function") {
+      result.catch((error) => {
+        console.warn("écoute: audio play failed", error);
+        if (error && error.name === "AbortError") return;
+        setAudioStatus(
+          error && error.name === "NotAllowedError"
+            ? "浏览器需要你再次点击播放。"
+            : "音频暂时无法播放，请稍后重试。",
+          "error",
+        );
+        updateAudioPlayButtons();
+      });
+    }
+  }
+
+  function toggleAudioPlayback() {
+    if (!audioMatchesActive()) {
+      syncAudioForActivePractice();
+      if (activeIsAudio() && audio.hasAttribute("src")) {
+        playAudio();
+      }
+      return;
+    }
+    if (audio.paused || audio.ended) playAudio();
+    else audio.pause();
+  }
+
+  function seekAudioTo(seconds, shouldPlay = false) {
+    if (!audio) return;
+    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
+    const target = clamp(Number(seconds) || 0, 0, duration || Number.MAX_SAFE_INTEGER);
+    try {
+      audio.currentTime = target;
+    } catch {
+      /* noop */
+    }
+    updateActiveCueForCurrentTime(target);
+    if (shouldPlay) playAudio();
+    audioTimeUpdate();
+  }
+
+  function skipAudioBy(seconds) {
+    if (!audioMatchesActive()) return;
+    const next = (audio.currentTime || 0) + seconds;
+    seekAudioTo(next, !audio.paused);
+  }
+
+  function setPlaybackRate(rate) {
+    const numeric = Number(rate);
+    if (!RATES.includes(numeric)) return;
+    state.preferences.rate = numeric;
+    savePreferences();
+    if (audio) {
+      try {
+        audio.playbackRate = numeric;
+      } catch {
+        /* noop */
+      }
+    }
+    if (activeIsVideo()) {
+      applyVideoPlaybackRate(numeric);
+    }
+    updateSpeedButtonStates();
+    if (state.active.kind === "video" || state.view === "today") {
+      refreshVideoStatusForRate();
+    }
+  }
+
+  function seekFromRange(value) {
+    if (!audioMatchesActive()) return;
+    const duration = getPracticeDuration();
+    if (!duration) return;
+    const percent = clamp(Number(value) || 0, 0, 1000) / 1000;
+    seekAudioTo(duration * percent, false);
+  }
+
+  function replayCue() {
+    const record = state.transcriptRecords.get(state.active.key);
+    if (!record || !record.cues || !record.cues.length) {
+      if (activeIsAudio()) {
+        seekAudioTo(Math.max(0, (audio.currentTime || 0) - 5), true);
+      } else {
+        seekVideoTo(Math.max(0, getCurrentVideoTime() - 5), true);
+      }
+      return;
+    }
+    let index = findCueIndex(record.cues, currentMediaTime());
+    if (index < 0) {
+      for (let i = record.cues.length - 1; i >= 0; i -= 1) {
+        if (record.cues[i].start <= currentMediaTime() + 0.25) {
+          index = i;
+          break;
+        }
+      }
+    }
+    if (activeIsVideo() && state.youtube.mode === "fallback" && index < 0) {
+      if (lastActiveCueIndex >= 0 && record.cues[lastActiveCueIndex]) {
+        index = lastActiveCueIndex;
+      } else {
+        setVideoStatus("基础播放器读不到播放时间，请先点击一句字幕跳转。", "slow");
+        return;
+      }
+    }
+    const target = index >= 0 ? record.cues[index].start : Math.max(0, currentMediaTime() - 5);
+    seekToMediaTime(target, true);
+  }
+
+  function updateMiniPlayer() {
+    if (!dom.mini || !audio) return;
+    const eligible =
+      state.view !== "today" &&
+      state.active &&
+      state.active.kind === "audio" &&
+      audio.dataset.practiceKey === state.active.key &&
+      (audio.currentTime > 0 || !audio.paused);
+    if (!eligible) {
+      dom.mini.hidden = true;
+      return;
+    }
+    dom.mini.hidden = false;
+    const practice = state.active;
+    dom.miniTitle.textContent = practice.title;
+    const playing = !audio.paused && !audio.ended;
+    updatePlayIcon(dom.miniToggle, playing);
+    const duration = getPracticeDuration();
+    const percent = duration ? clamp((audio.currentTime / duration) * 100, 0, 100) : 0;
+    dom.miniProgress.style.width = `${percent}%`;
+    const art = artworkForPractice(practice);
+    if (art) {
+      if (dom.miniCover.getAttribute("src") !== art) dom.miniCover.src = art;
+      dom.miniCover.hidden = false;
+      if (dom.miniFallback) dom.miniFallback.style.display = "none";
+    } else {
+      dom.miniCover.removeAttribute("src");
+      dom.miniCover.hidden = true;
+      if (dom.miniFallback) dom.miniFallback.style.display = "grid";
+    }
+  }
+
+  function setupAudioEvents() {
+    if (!audio) return;
+    audio.addEventListener("loadstart", () => {
+      if (!audioMatchesActive()) return;
+      if (audioState.statusKind !== "error") setAudioStatus("正在载入音频…");
+    });
+    audio.addEventListener("loadedmetadata", audioLoadedMetadata);
+    audio.addEventListener("durationchange", () => {
+      if (audioMatchesActive()) syncAudioUI();
+    });
+    audio.addEventListener("canplay", () => {
+      if (!audioMatchesActive()) return;
+      clearAudioSlowTimer();
+      if (audioState.statusKind !== "error" && audioState.loadingSlow) {
+        setAudioStatus(audio.paused ? "准备就绪。" : "");
+      }
+      updateAudioPlayButtons();
+    });
+    audio.addEventListener("play", () => {
+      if (!audioMatchesActive()) return;
+      clearAudioSlowTimer();
+      setAudioStatus("");
+      const deck = $(".player-deck");
+      if (deck) deck.classList.add("is-playing");
+      updateAudioPlayButtons();
+      updateMiniPlayer();
+    });
+    audio.addEventListener("playing", () => {
+      if (!audioMatchesActive()) return;
+      clearAudioSlowTimer();
+      setAudioStatus("");
+      updateActiveCueForCurrentTime(audio.currentTime);
+    });
+    audio.addEventListener("pause", () => {
+      if (!audioMatchesActive()) return;
+      const deck = $(".player-deck");
+      if (deck) deck.classList.remove("is-playing");
+      if (!audio.ended && audioState.statusKind !== "error") {
+        setAudioStatus(audio.currentTime > 0 ? "已暂停。" : "准备就绪。");
+      }
+      updateAudioPlayButtons();
+      updateMiniPlayer();
+    });
+    audio.addEventListener("waiting", () => {
+      if (!audioMatchesActive()) return;
+      setAudioStatus("正在缓冲…", "slow");
+      clearAudioSlowTimer();
+      audioState.slowTimer = window.setTimeout(() => {
+        if (!audioMatchesActive()) return;
+        if (audio.readyState < 3) {
+          audioState.loadingSlow = true;
+          setAudioStatus("网络较慢，仍在缓冲…", "slow");
+        }
+      }, 7000);
+    });
+    audio.addEventListener("stalled", () => {
+      if (!audioMatchesActive()) return;
+      setAudioStatus("网络较慢，仍在缓冲…", "slow");
+    });
+    audio.addEventListener("ended", () => {
+      if (!audioMatchesActive()) return;
+      setAudioStatus("播放结束。");
+      updateActiveCueForCurrentTime(-1);
+      updateAudioPlayButtons();
+      updateMiniPlayer();
+    });
+    audio.addEventListener("error", () => {
+      if (!audioMatchesActive()) return;
+      clearAudioSlowTimer();
+      setAudioStatus(describeAudioError(), "error");
+      updateAudioPlayButtons();
+    });
+    audio.addEventListener("timeupdate", audioTimeUpdate);
+    audio.addEventListener("seeking", () => {
+      if (audioMatchesActive()) {
+        updateActiveCueForCurrentTime(audio.currentTime);
+        audioTimeUpdate();
+      }
+    });
+    audio.addEventListener("ratechange", () => {
+      if (audioMatchesActive()) updateSpeedButtonStates();
+    });
+  }
+
+  function activeIsVideo() {
+    return Boolean(state.active && state.active.kind === "video");
+  }
+
+  function currentMediaTime() {
+    if (!state.active) return 0;
+    if (state.active.kind === "video") return getCurrentVideoTime();
+    if (audioMatchesActive()) return Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    return 0;
+  }
+
+  /* ------------------------------------------------------------------
+     YouTube video
+     ------------------------------------------------------------------ */
+
+  function buildVideoOverlay(practice, options = {}) {
+    const externalUrl = asHttpUrl(practice.link);
+    const showSpinner = options.spinner !== false;
+    const showExternal = options.external !== false;
+    return h(
+      "div",
+      { class: "video-overlay", "data-video-overlay": true },
+      h(
+        "div",
+        { class: "video-overlay__inner" },
+        showSpinner
+          ? h("div", { class: "spinner", "data-video-spinner": true, "aria-hidden": "true" })
+          : null,
+        h("p", {
+          class: "video-overlay__title",
+          "data-video-overlay-title": true,
+          text: options.title || "正在连接 YouTube 官方播放器…",
+        }),
+        h("p", {
+          class: "video-overlay__text",
+          "data-video-overlay-text": true,
+          text: options.text || "首次载入可能需要几秒。你也可以直接打开 YouTube 观看。",
+        }),
+        externalUrl
+          ? h(
+              "a",
+              {
+                class: "button button--cream button--small",
+                href: externalUrl,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                "data-video-external": true,
+                hidden: !showExternal,
+              },
+              "在 YouTube 打开",
+              icon("external"),
+            )
+          : null,
+      ),
+    );
+  }
+
+  function setVideoOverlay(options = {}) {
+    const overlay = $("[data-video-overlay]");
+    if (!overlay) return;
+    overlay.hidden = false;
+    const spinner = $("[data-video-spinner]", overlay);
+    if (spinner) spinner.hidden = options.spinner === false;
+    const title = $("[data-video-overlay-title]", overlay);
+    if (title) title.textContent = options.title || "";
+    const text = $("[data-video-overlay-text]", overlay);
+    if (text) text.textContent = options.text || "";
+    const external = $("[data-video-external]", overlay);
+    if (external) external.hidden = options.external === false;
+  }
+
+  function hideVideoOverlay() {
+    const overlay = $("[data-video-overlay]");
+    if (overlay) overlay.hidden = true;
+  }
+
+  function setVideoStatus(text, kind = "") {
+    const node = $("[data-video-status]");
+    if (!node) return;
+    node.textContent = text || "";
+    node.classList.toggle("is-error", kind === "error");
+    node.classList.toggle("is-slow", kind === "slow");
+  }
+
+  function setVideoSpeedAvailability(disabled, reason = "") {
+    const buttons = $all('.video-toolbar [data-action="set-speed"]');
+    for (const button of buttons) {
+      button.disabled = Boolean(disabled);
+      if (disabled) button.title = reason || "当前播放器不支持调整速度";
+      else button.removeAttribute("title");
+    }
+  }
+
+  function ensureYouTubeApi() {
+    if (hasDesktopBridge()) {
+      return Promise.reject(new Error("youtube-api-disabled-on-desktop"));
+    }
+    if (window.YT && typeof window.YT.Player === "function") {
+      return Promise.resolve(window.YT);
+    }
+    if (ytApiPromise) return ytApiPromise;
+
+    ytApiPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      let poll = null;
+      let timeout = null;
+
+      const cleanup = () => {
+        if (poll) {
+          window.clearInterval(poll);
+          poll = null;
+        }
+        if (timeout) {
+          window.clearTimeout(timeout);
+          timeout = null;
+        }
+      };
+
+      const finish = () => {
+        if (settled) return;
+        if (!(window.YT && typeof window.YT.Player === "function")) return;
+        settled = true;
+        cleanup();
+        resolve(window.YT);
+      };
+
+      const fail = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        ytApiPromise = null;
+        reject(new Error("youtube-api-unavailable"));
+      };
+
+      window.onYouTubeIframeAPIReady = () => {
+        window.setTimeout(finish, 0);
+      };
+
+      let script = document.getElementById("youtube-iframe-api");
+      if (!script) {
+        script = document.createElement("script");
+        script.id = "youtube-iframe-api";
+        script.src = "https://www.youtube.com/iframe_api";
+        script.async = true;
+        script.addEventListener("error", fail);
+        document.head.appendChild(script);
+      }
+
+      poll = window.setInterval(finish, 250);
+      timeout = window.setTimeout(fail, YT_API_TIMEOUT_MS);
+      finish();
+    });
+
+    return ytApiPromise;
+  }
+
+  function clearVideoSessionTimers() {
+    const yt = state.youtube;
+    if (yt.pollTimer) {
+      window.clearInterval(yt.pollTimer);
+      yt.pollTimer = null;
+    }
+    if (yt.slowTimer) {
+      window.clearTimeout(yt.slowTimer);
+      yt.slowTimer = null;
+    }
+    if (yt.readyTimer) {
+      window.clearTimeout(yt.readyTimer);
+      yt.readyTimer = null;
+    }
+  }
+
+  function initVideoPlayer() {
+    if (!activeIsVideo() || state.view !== "today") return;
+    const practice = state.active;
+    const stage = $("[data-video-stage]");
+    if (!stage) return;
+
+    cleanupVideoPlayer();
+    const yt = state.youtube;
+    const token = yt.token + 1;
+    yt.token = token;
+    yt.mode = "loading";
+    yt.practiceKey = practice.key;
+    yt.frame = $("[data-video-frame]", stage);
+    yt.pendingSeek = null;
+
+    if (!practice.videoId) {
+      setVideoStatus("这个视频链接无效。", "error");
+      setVideoOverlay({
+        title: "视频链接无效",
+        text: "请重新添加一个有效的 YouTube 链接。",
+        spinner: false,
+        external: Boolean(practice.link),
+      });
+      return;
+    }
+
+    if (hasDesktopBridge()) {
+      fallbackVideoEmbed(practice, token);
+      return;
+    }
+
+    setVideoSpeedAvailability(true, "播放器载入后再选择速度");
+    setVideoStatus("正在连接 YouTube 官方播放器…");
+    setVideoOverlay({
+      title: "正在连接 YouTube 官方播放器…",
+      text: "首次载入可能需要几秒。如果一直无法载入，可以直接打开 YouTube 观看。",
+      spinner: true,
+      external: true,
+    });
+
+    yt.slowTimer = window.setTimeout(() => {
+      if (yt.token !== token || yt.mode !== "loading") return;
+      setVideoStatus("YouTube 加载较慢，请稍候…", "slow");
+      setVideoOverlay({
+        title: "YouTube 加载较慢…",
+        text: "仍可继续等待，或者直接打开 YouTube 观看。",
+        spinner: true,
+        external: true,
+      });
+    }, VIDEO_SLOW_MS);
+
+    yt.readyTimer = window.setTimeout(() => {
+      if (yt.token !== token || yt.mode !== "loading") return;
+      fallbackVideoEmbed(practice, token, "YouTube 播放器响应超时");
+    }, YT_API_TIMEOUT_MS + 5000);
+
+    ensureYouTubeApi()
+      .then((YT) => {
+        if (yt.token !== token || state.view !== "today" || state.active.key !== practice.key) return;
+        const mount = $("[data-video-mount]");
+        if (!mount) return;
+        const origin = /^https?:$/.test(window.location.protocol) ? window.location.origin : undefined;
+        try {
+          const player = new YT.Player(mount, {
+            videoId: practice.videoId,
+            playerVars: {
+              rel: 0,
+              playsinline: 1,
+              ...(origin ? { origin } : {}),
+            },
+            events: {
+              onReady: (event) => {
+                if (yt.token !== token) return;
+                yt.player = event.target;
+                yt.mode = "api";
+                clearVideoSessionTimers();
+                hideVideoOverlay();
+                setVideoStatus("");
+                setVideoSpeedAvailability(false);
+                try {
+                  const iframe = event.target.getIframe ? event.target.getIframe() : null;
+                  if (iframe) iframe.setAttribute("title", `${practice.title} — YouTube`);
+                } catch {
+                  /* noop */
+                }
+                try {
+                  event.target.setPlaybackRate(state.preferences.rate);
+                } catch {
+                  /* noop */
+                }
+                startVideoPolling(token);
+                if (Number.isFinite(yt.pendingSeek)) {
+                  const target = yt.pendingSeek;
+                  yt.pendingSeek = null;
+                  try {
+                    event.target.seekTo(target, true);
+                    event.target.playVideo();
+                  } catch {
+                    /* noop */
+                  }
+                  updateActiveCueForCurrentTime(target);
+                }
+              },
+              onStateChange: (event) => {
+                if (yt.token !== token) return;
+                handleYouTubeState(event.data);
+              },
+              onError: (event) => {
+                if (yt.token !== token) return;
+                handleYouTubeError(event.data);
+              },
+            },
+          });
+          yt.player = player;
+        } catch (error) {
+          console.warn("écoute: YouTube player could not be created", error);
+          fallbackVideoEmbed(practice, token, "官方播放器无法启动");
+        }
+      })
+      .catch((error) => {
+        if (yt.token !== token) return;
+        console.warn("écoute: YouTube API failed", error);
+        fallbackVideoEmbed(practice, token, "YouTube 播放器没有响应");
+      });
+  }
+
+  function startVideoPolling(token) {
+    const yt = state.youtube;
+    if (yt.pollTimer) window.clearInterval(yt.pollTimer);
+    yt.pollTimer = window.setInterval(() => {
+      if (yt.token !== token || yt.mode !== "api" || state.view !== "today") return;
+      const frame = $("[data-video-frame]");
+      if (!frame || !$("[data-video-stage]")) return;
+      const time = getCurrentVideoTime();
+      updateActiveCueForCurrentTime(time);
+    }, 320);
+  }
+
+  function getCurrentVideoTime() {
+    if (!activeIsVideo()) return 0;
+    const yt = state.youtube;
+    if (yt.mode !== "api" || !yt.player) return 0;
+    try {
+      const value = yt.player.getCurrentTime();
+      return Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function handleYouTubeState(playerState) {
+    if (playerState === 1) {
+      hideVideoOverlay();
+      setVideoStatus("");
+    } else if (playerState === 2) {
+      setVideoStatus("已暂停。");
+      updateActiveCueForCurrentTime(getCurrentVideoTime());
+    } else if (playerState === 3) {
+      setVideoStatus("视频缓冲中…", "slow");
+    } else if (playerState === 0) {
+      setVideoStatus("播放结束。");
+      updateActiveCueForCurrentTime(-1);
+    } else if (playerState === 5) {
+      setVideoStatus("准备就绪。");
+    }
+  }
+
+  function handleYouTubeError(code) {
+    const yt = state.youtube;
+    if (yt.pollTimer) {
+      window.clearInterval(yt.pollTimer);
+      yt.pollTimer = null;
+    }
+    yt.mode = "error";
+    clearVideoSessionTimers();
+    let message = "播放器返回了未知错误。";
+    if (code === 2) message = "这个 YouTube 链接无效。";
+    else if (code === 5) message = "浏览器不支持 HTML5 视频播放。";
+    else if (code === 100) message = "视频不存在、已设为私密，或已被删除。";
+    else if (code === 101 || code === 150) {
+      message = "作者或版权方不允许在站外播放。请打开 YouTube 观看。";
+    }
+    setVideoStatus(message, "error");
+    setVideoSpeedAvailability(true, "播放器不可用");
+    setVideoOverlay({
+      title: "这个视频无法在页面内播放",
+      text: message,
+      spinner: false,
+      external: true,
+    });
+  }
+
+  function buildYouTubeEmbedUrl(videoId, options = {}) {
+    const params = new URLSearchParams({
+      rel: "0",
+      playsinline: "1",
+      modestbranding: "1",
+    });
+    if (Number.isFinite(options.start) && options.start > 0) {
+      params.set("start", String(Math.max(0, Math.floor(options.start))));
+    }
+    if (options.autoplay) params.set("autoplay", "1");
+    return `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
+  }
+
+  function fallbackVideoEmbed(practice, token, reason = "") {
+    const yt = state.youtube;
+    if (yt.token !== token) return;
+    const isDesktop = hasDesktopBridge();
+    yt.mode = "fallback";
+    clearVideoSessionTimers();
+    const stage = $("[data-video-stage]");
+    const frame = $("[data-video-frame]", stage || document);
+    if (!stage || !frame) return;
+
+    if (yt.player) {
+      try {
+        yt.player.destroy();
+      } catch {
+        /* noop */
+      }
+      yt.player = null;
+    }
+
+    const iframe = h("iframe", {
+      src: buildYouTubeEmbedUrl(practice.videoId),
+      title: `${practice.title} — YouTube`,
+      allow: "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share",
+      allowfullscreen: true,
+      referrerpolicy: "strict-origin-when-cross-origin",
+    });
+    const overlay = buildVideoOverlay(practice, {
+      title: isDesktop
+        ? "正在载入 YouTube 视频…"
+        : reason
+          ? `${reason}，正在切换到基础播放器…`
+          : "正在载入基础播放器…",
+      text: isDesktop
+        ? "点击字幕时，视频会从该时间点重新载入；字幕时间轴以当前视频或同源音频版本为准。"
+        : "基础播放器无法同步时间；点击字幕时，视频会从该时间点重新载入。",
+      spinner: true,
+      external: true,
+    });
+    frame.replaceChildren(iframe, overlay);
+    yt.fallbackFrame = iframe;
+    yt.frame = frame;
+
+    iframe.addEventListener("load", () => {
+      if (yt.token !== token) return;
+      hideVideoOverlay();
+      setVideoStatus(
+        isDesktop
+          ? "桌面版：点击字幕会从对应时间重新载入视频。"
+          : "基础播放器模式：点击字幕会从对应时间重新载入视频。",
+      );
+    });
+
+    setVideoStatus(
+      isDesktop
+        ? "正在载入 YouTube 视频…"
+        : "YouTube 播放器未就绪，正在使用基础嵌入模式…",
+      "slow",
+    );
+    setVideoSpeedAvailability(true, "基础播放器不支持站点内调速，可在 YouTube 播放器中调整");
+    updateActiveCueForCurrentTime(0);
+  }
+
+  function seekVideoTo(seconds, shouldPlay = true) {
+    if (!activeIsVideo()) return;
+    const yt = state.youtube;
+    const practice = state.active;
+    const target = Math.max(0, Number(seconds) || 0);
+    if (yt.mode === "api" && yt.player) {
+      try {
+        if (typeof yt.player.seekTo === "function") yt.player.seekTo(target, true);
+        if (shouldPlay && typeof yt.player.playVideo === "function") yt.player.playVideo();
+        updateActiveCueForCurrentTime(target);
+      } catch {
+        setVideoStatus("视频跳转失败，请稍后重试。", "error");
+      }
+      return;
+    }
+    if (yt.mode === "fallback" && yt.fallbackFrame && yt.fallbackFrame.isConnected) {
+      yt.fallbackFrame.src = buildYouTubeEmbedUrl(practice.videoId, {
+        start: target,
+        autoplay: shouldPlay,
+      });
+      setVideoStatus(`正在从 ${formatTime(target)} 重新载入视频…`, "slow");
+      updateActiveCueForCurrentTime(target);
+      return;
+    }
+    if (yt.mode === "loading") {
+      yt.pendingSeek = target;
+      setVideoStatus(`播放器就绪后会跳到 ${formatTime(target)}。`);
+      updateActiveCueForCurrentTime(target);
+      return;
+    }
+    setVideoStatus("播放器当前不可用，无法跳转。你可以打开 YouTube 观看。", "error");
+  }
+
+  function applyVideoPlaybackRate(rate) {
+    const yt = state.youtube;
+    if (yt.mode !== "api" || !yt.player) return;
+    try {
+      yt.player.setPlaybackRate(rate);
+    } catch {
+      setVideoStatus("当前播放器暂时无法调整速度。", "slow");
+    }
+  }
+
+  function refreshVideoStatusForRate() {
+    if (!activeIsVideo()) return;
+    const yt = state.youtube;
+    setVideoSpeedAvailability(
+      yt.mode === "fallback" || yt.mode === "error" || yt.mode === "loading",
+      yt.mode === "fallback"
+        ? "基础播放器不支持站点内调速，可在 YouTube 播放器中调整"
+        : undefined,
+    );
+  }
+
+  function seekToMediaTime(seconds, shouldPlay = true) {
+    if (!state.active) return;
+    if (state.active.kind === "audio") {
+      seekAudioTo(seconds, shouldPlay);
+    } else {
+      seekVideoTo(seconds, shouldPlay);
+    }
+  }
+
+  function findCueIndex(cues, time) {
+    if (!Array.isArray(cues) || !cues.length || !Number.isFinite(time) || time < 0) return -1;
+    let low = 0;
+    let high = cues.length - 1;
+    let answer = -1;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      if (cues[middle].start <= time) {
+        answer = middle;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    if (answer < 0) return -1;
+    const cue = cues[answer];
+    if (time < cue.end + 0.02) return answer;
+    return -1;
+  }
+
+  function scrollCueIntoView(cueElement) {
+    if (!cueElement || !state.preferences.followTranscript) return;
+    if (!state.preferences.captionsVisible) return;
+    const list = cueElement.closest(".transcript-list");
+    if (!list || list.closest("[hidden]")) return;
+    const listRect = list.getBoundingClientRect();
+    const cueRect = cueElement.getBoundingClientRect();
+    if (cueRect.top < listRect.top + 12 || cueRect.bottom > listRect.bottom - 12) {
+      const nextTop =
+        list.scrollTop + (cueRect.top - listRect.top) - list.clientHeight * 0.32;
+      list.scrollTo({
+        top: Math.max(0, nextTop),
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+    }
+  }
+
+  function updateActiveCueForCurrentTime(time) {
+    if (!state.active) return;
+    const record = state.transcriptRecords.get(state.active.key);
+    const cues = record && record.status === "ready" ? record.cues : [];
+    const list = $(".transcript-list");
+    const cueNodes = list ? $all(".cue", list) : [];
+    let index = findCueIndex(cues, Number(time));
+
+    const currentlyMarked = cueNodes.findIndex((node) => node.classList.contains("is-active"));
+    if (index === lastActiveCueIndex && (index < 0 || currentlyMarked === index)) return;
+
+    for (const node of cueNodes) {
+      node.classList.remove("is-active");
+      node.removeAttribute("aria-current");
+    }
+    if (index >= 0 && cueNodes[index]) {
+      cueNodes[index].classList.add("is-active");
+      cueNodes[index].setAttribute("aria-current", "true");
+      scrollCueIntoView(cueNodes[index]);
+    }
+    lastActiveCueIndex = index;
+  }
+
+  function seekToCueIndex(index) {
+    const record = state.transcriptRecords.get(state.active.key);
+    if (!record || record.status !== "ready" || !record.cues[index]) return;
+    const cue = record.cues[index];
+    updateActiveCueForCurrentTime(cue.start);
+    seekToMediaTime(cue.start, true);
+  }
+
+  function toggleCaptionsVisibility(originElement) {
+    state.preferences.captionsVisible = !state.preferences.captionsVisible;
+    savePreferences();
+    const panel = $(".transcript-panel");
+    const grid = $(".study-grid");
+    if (panel) panel.hidden = !state.preferences.captionsVisible;
+    if (grid) grid.classList.toggle("is-captions-hidden", !state.preferences.captionsVisible);
+    updateCaptionLabels();
+    if (state.preferences.captionsVisible) {
+      updateActiveCueForCurrentTime(currentMediaTime());
+      const activeCue = $(".cue.is-active");
+      if (activeCue) scrollCueIntoView(activeCue);
+    }
+    if (originElement && originElement.closest(".transcript-panel") && !state.preferences.captionsVisible) {
+      const playerToggle = $('.player-deck [data-action="toggle-captions"]') ||
+        $('.video-toolbar [data-action="toggle-captions"]') ||
+        $('.practice-guidance [data-action="toggle-captions"]');
+      if (playerToggle) focusWithoutScroll(playerToggle);
+    }
+  }
+
+  function toggleFollowTranscript() {
+    state.preferences.followTranscript = !state.preferences.followTranscript;
+    savePreferences();
+    updateFollowButtons();
+    if (state.preferences.followTranscript) {
+      const activeCue = $(".cue.is-active");
+      if (activeCue) scrollCueIntoView(activeCue);
+    }
+  }
+
+  /* ------------------------------------------------------------------
+     Shared render pieces
+     ------------------------------------------------------------------ */
+
+  function buildPageHead({ eyebrow, title, subtitle, side = null }) {
+    return h(
+      "header",
+      { class: "page-head" },
+      h(
+        "div",
+        { class: "page-head__main" },
+        h("p", { class: "eyebrow", text: eyebrow }),
+        h("h1", { tabindex: "-1", text: title }),
+        subtitle ? h("p", { class: "page-sub", text: subtitle }) : null,
+      ),
+      side ? h("div", { class: "page-head__side" }, side) : null,
+    );
+  }
+
+  function buildStreakPill() {
+    return h(
+      "a",
+      { class: "streak-pill", href: "#/checkin", "aria-label": "查看打卡日历" },
+      icon("calendar"),
+      h("span", { text: "连续" }),
+      h("strong", {
+        dataset: { streakCount: true },
+        text: String(calculateCurrentStreak()),
+      }),
+      h("span", { text: "天" }),
+    );
+  }
+
+  function buildSpeedGroup() {
+    return h(
+      "div",
+      { class: "speed-group", role: "group", "aria-label": "播放速度" },
+      RATES.map((rate) =>
+        h(
+          "button",
+          {
+            class: "speed-button",
+            type: "button",
+            "data-action": "set-speed",
+            "data-rate": String(rate),
+            "aria-pressed": Number(state.preferences.rate) === rate ? "true" : "false",
+            "aria-label": `${rate} 倍速`,
+            title: `${rate} 倍速`,
+            text: `${rate}×`,
+          },
+        ),
+      ),
+    );
+  }
+
+  function buildCover(practice, label) {
+    const cover = h("div", { class: "practice-cover" });
+    cover.appendChild(
+      h("div", {
+        class: "cover-fallback",
+        "aria-hidden": "true",
+        dataset: { initial: initialOf(sourceTitleOfPractice(practice)) },
+      }),
+    );
+    const url = artworkForPractice(practice);
+    if (url) {
+      const img = h("img", {
+        src: url,
+        alt: "",
+        decoding: "async",
+        loading: "eager",
+      });
+      img.addEventListener("error", () => img.remove());
+      cover.appendChild(img);
+    }
+    const duration = formatDuration(getPracticeDuration(practice));
+    cover.appendChild(
+      h(
+        "div",
+        { class: "cover-topline" },
+        h("span", { class: "cover-badge", text: label }),
+      ),
+    );
+    cover.appendChild(
+      h(
+        "div",
+        { class: "cover-bottomline" },
+        h("span", { class: "cover-caption", text: sourceTitleOfPractice(practice) }),
+        h("span", {
+          class: "cover-duration",
+          "data-duration-label": true,
+          text: duration || "--:--",
+        }),
+      ),
+    );
+    return cover;
+  }
+
+  function practiceKickerLabel(practice) {
+    if (practice.isDemo) return "示范练习";
+    if (practice.kind === "video") return "视频精听";
+    if (
+      state.recommendation &&
+      state.recommendation.practice &&
+      state.recommendation.practice.key === practice.key
+    ) {
+      return "今日推荐";
+    }
+    return "订阅节目";
+  }
+
+  function buildPracticeInfo(practice) {
+    const typeLabel = practice.isDemo
+      ? "示范音频"
+      : practice.kind === "video"
+        ? "官方视频"
+        : "音频节目";
+    const kicker = practiceKickerLabel(practice);
+    const duration = formatDuration(getPracticeDuration(practice));
+    const published = parseDate(practice.publishedAt);
+    const source = sourceTitleOfPractice(practice);
+    const longTitle = practice.title && Array.from(practice.title).length > 44;
+
+    const meta = h("div", { class: "practice-meta" });
+    if (duration) {
+      meta.appendChild(
+        h(
+          "span",
+          { class: "meta-item" },
+          icon("clock"),
+          h("span", {
+            "data-duration-label": true,
+            text: duration,
+          }),
+        ),
+      );
+    }
+    if (published) {
+      meta.appendChild(
+        h(
+          "span",
+          { class: "meta-item" },
+          icon("calendar"),
+          h("span", { text: formatShortDate(published) }),
+        ),
+      );
+    }
+    if (practice.transcripts && practice.transcripts.length) {
+      meta.appendChild(
+        h(
+          "span",
+          { class: "meta-item" },
+          icon("captions"),
+          h("span", { text: "节目提供字幕" }),
+        ),
+      );
+    }
+    if (practice.kind === "video") {
+      meta.appendChild(
+        h(
+          "span",
+          { class: "meta-item" },
+          icon("video"),
+          h("span", { text: "YouTube 官方播放器" }),
+        ),
+      );
+    }
+
+    const actions = h("div", { class: "practice-actions" });
+    if (!practice.isDemo) {
+      actions.appendChild(
+        h(
+          "button",
+          {
+            class: "text-button",
+            type: "button",
+            "data-action": "use-demo",
+          },
+          icon("headphones"),
+          "听示范片段",
+        ),
+      );
+    }
+    const externalLink = asHttpUrl(practice.link);
+    if (externalLink) {
+      actions.appendChild(
+        h(
+          "a",
+          {
+            class: "text-button",
+            href: externalLink,
+            target: "_blank",
+            rel: "noopener noreferrer",
+          },
+          practice.kind === "video" ? "在 YouTube 打开" : "打开原始页面",
+          icon("external"),
+        ),
+      );
+    }
+
+    return h(
+      "div",
+      { class: "practice-info" },
+      h(
+        "div",
+        { class: "kicker-row" },
+        h("span", { class: "kicker", text: kicker }),
+        h("span", { class: "kicker-sep", "aria-hidden": "true" }),
+        h("span", { class: "kicker-note", text: typeLabel }),
+      ),
+      h("h2", {
+        class: `practice-title${longTitle || practice.kind === "video" ? " practice-title--small" : ""}`,
+        id: "practice-title",
+        tabindex: "-1",
+        lang: practice.kind === "video" ? undefined : "fr",
+        text: practice.title,
+      }),
+      h(
+        "div",
+        { class: "source-line" },
+        h("strong", { text: source }),
+        h("span", { class: "source-dot", "aria-hidden": "true" }),
+        h("span", { text: practice.isDemo ? "约 53 秒" : typeLabel }),
+      ),
+      practice.description
+        ? h("p", { class: "practice-description", text: practice.description })
+        : null,
+      meta.childNodes.length ? meta : null,
+      actions.childNodes.length ? actions : null,
+    );
+  }
+
+  function buildPracticeHero(practice) {
+    if (practice.kind === "video") {
+      return h(
+        "section",
+        { class: "practice-hero practice-hero--video", "aria-labelledby": "practice-title" },
+        buildVideoStage(practice),
+        buildPracticeInfo(practice),
+      );
+    }
+    return h(
+      "section",
+      { class: "practice-hero", "aria-labelledby": "practice-title" },
+      buildCover(practice, practiceKickerLabel(practice)),
+      buildPracticeInfo(practice),
+    );
+  }
+
+  function buildAudioPlayer(practice) {
+    const duration = formatDuration(getPracticeDuration(practice));
+    const hasAudio = Boolean(practice.audioUrl);
+    const initialStatus = hasAudio ? "正在载入音频…" : "这条节目没有可播放的音频。";
+    return h(
+      "section",
+      { class: "player-deck", "aria-label": "音频播放器" },
+      h(
+        "div",
+        { class: "player-top" },
+        h(
+          "div",
+          { class: "player-label" },
+          h("span", { text: "法语音频" }),
+        ),
+        h(
+          "div",
+          { class: "transport" },
+          h(
+            "button",
+            {
+              class: "transport-button",
+              type: "button",
+              "data-action": "skip-back",
+              "aria-label": "后退 10 秒",
+              title: "后退 10 秒",
+            },
+            icon("rewind"),
+            h("span", { class: "transport__num", "aria-hidden": "true", text: "10" }),
+          ),
+          h(
+            "button",
+            {
+              class: "play-main transport-button",
+              type: "button",
+              "data-action": "toggle-play",
+              "aria-label": "播放",
+              title: "播放 / 暂停",
+            },
+            icon("play"),
+          ),
+          h(
+            "button",
+            {
+              class: "transport-button",
+              type: "button",
+              "data-action": "skip-forward",
+              "aria-label": "前进 10 秒",
+              title: "前进 10 秒",
+            },
+            icon("forward"),
+            h("span", { class: "transport__num", "aria-hidden": "true", text: "10" }),
+          ),
+        ),
+        h(
+          "div",
+          { class: "speed-group-wrap" },
+          h("span", { class: "speed-label", text: "速度" }),
+          buildSpeedGroup(),
+        ),
+      ),
+      h(
+        "div",
+        { class: "progress-row" },
+        h("span", {
+          class: "timecode",
+          "data-player-current": true,
+          text: "00:00",
+        }),
+        h(
+          "div",
+          { class: "progress-control" },
+          h("input", {
+            class: "progress-range",
+            type: "range",
+            min: "0",
+            max: "1000",
+            step: "1",
+            value: "0",
+            "data-player-progress": true,
+            "aria-label": "播放进度",
+            "aria-valuetext": `00:00 / ${duration || "--:--"}`,
+            disabled: !hasAudio,
+          }),
+        ),
+        h("span", {
+          class: "timecode timecode--right",
+          "data-player-duration": true,
+          text: duration || "--:--",
+        }),
+      ),
+      h(
+        "div",
+        { class: "player-sub" },
+        h(
+          "button",
+          {
+            class: "deck-tool",
+            type: "button",
+            "data-action": "toggle-captions",
+            "aria-pressed": state.preferences.captionsVisible ? "true" : "false",
+          },
+          icon("captions"),
+          h("span", {
+            class: "js-caption-state",
+            text: state.preferences.captionsVisible ? "字幕已开" : "字幕已关",
+          }),
+        ),
+        h(
+          "button",
+          {
+            class: "deck-tool",
+            type: "button",
+            "data-action": "replay-cue",
+          },
+          icon("repeat"),
+          "重听本句",
+        ),
+        h(
+          "button",
+          {
+            class: "deck-tool",
+            type: "button",
+            "data-action": "open-captions",
+          },
+          icon("file"),
+          "导入字幕",
+        ),
+        h("span", {
+          class: `player-status js-player-status${hasAudio ? "" : " is-error"}`,
+          role: "status",
+          "aria-live": "polite",
+          text: initialStatus,
+        }),
+      ),
+    );
+  }
+
+  function buildVideoStage(practice) {
+    return h(
+      "div",
+      { class: "video-stage", "data-video-stage": true, "aria-label": "视频播放器" },
+      h(
+        "div",
+        { class: "video-frame", "data-video-frame": true },
+        h("div", { class: "video-mount", "data-video-mount": true }),
+        buildVideoOverlay(practice, {
+          title: "正在连接 YouTube 官方播放器…",
+          text: "首次载入可能需要几秒。如果一直无法载入，可以直接打开 YouTube 观看。",
+          spinner: true,
+          external: true,
+        }),
+      ),
+      h(
+        "div",
+        { class: "video-toolbar" },
+        h(
+          "button",
+          { class: "deck-tool", type: "button", "data-action": "replay-cue" },
+          icon("repeat"),
+          "重听本句",
+        ),
+        h(
+          "button",
+          {
+            class: "deck-tool",
+            type: "button",
+            "data-action": "toggle-captions",
+            "aria-pressed": state.preferences.captionsVisible ? "true" : "false",
+          },
+          icon("captions"),
+          h("span", {
+            class: "js-caption-state",
+            text: state.preferences.captionsVisible ? "字幕已开" : "字幕已关",
+          }),
+        ),
+        buildSpeedGroup(),
+      ),
+      h("div", {
+        class: "video-status",
+        "data-video-status": true,
+        role: "status",
+        "aria-live": "polite",
+        text: "正在连接 YouTube 官方播放器…",
+      }),
+    );
+  }
+
+  function buildImportedNote(record) {
+    return h(
+      "div",
+      { class: "imported-note" },
+      h(
+        "span",
+        { class: "imported-note__label" },
+        icon("file"),
+        h("span", { text: `已导入：${record.name || "字幕文件"}` }),
+      ),
+      h(
+        "button",
+        {
+          class: "text-button text-button--danger",
+          type: "button",
+          "data-action": "remove-imported-captions",
+        },
+        "移除导入字幕",
+      ),
+    );
+  }
+
+  function buildDesktopTranscriptNote(record, practice) {
+    return h(
+      "div",
+      { class: "imported-note imported-note--desktop" },
+      h(
+        "span",
+        { class: "imported-note__label" },
+        icon("monitor"),
+        h("span", {
+          text: `本机生成${record.desktopSavedAt ? ` · 保存于 ${formatShortDate(record.desktopSavedAt)}` : ""}`,
+        }),
+      ),
+      h(
+        "div",
+        { class: "imported-note__actions" },
+        h("span", {
+          class: "desktop-note-tag",
+          text: "已保存",
+        }),
+        practice.transcripts && practice.transcripts.length
+          ? h(
+              "button",
+              {
+                class: "text-button",
+                type: "button",
+                "data-desktop-action": "use-official",
+              },
+              "改用节目字幕",
+            )
+          : null,
+      ),
+    );
+  }
+
+  function transcriptStatusText(record, practice) {
+    if (!record) return "尚未载入字幕";
+    if (record.status === "loading") {
+      return record.slow ? "网络较慢，仍在读取字幕…" : "正在读取字幕…";
+    }
+    if (record.status === "error") return "字幕读取失败";
+    if (record.status === "empty") {
+      return practice.kind === "video" ? "还没有导入字幕" : "这条节目没有提供字幕";
+    }
+    if (record.status === "ready") {
+      if (record.source === "imported") {
+        return `已导入 · ${record.name || "字幕文件"}`;
+      }
+      const count = record.cues && record.cues.length
+        ? `${record.cues.length} 句`
+        : "纯文本";
+      const lang = record.language && /^fr/i.test(record.language) ? "法语 · " : "";
+      if (record.source === "desktop") {
+        return `本机生成 · ${lang}${count} · ${(record.format || "text").toUpperCase()}`;
+      }
+      return `${lang}${count} · ${(record.format || "text").toUpperCase()}`;
+    }
+    return "尚未载入字幕";
+  }
+
+  function buildTranscriptState({ practice, record }) {
+    if (!record) return null;
+
+    if (record.status === "loading" || record.status === "idle") {
+      return h(
+        "div",
+        { class: "transcript-skeleton", role: "status", "aria-live": "polite" },
+        h("div", { class: "skeleton-line" }),
+        h("div", { class: "skeleton-line skeleton-line--short" }),
+        h("div", { class: "skeleton-line" }),
+        h("div", { class: "skeleton-line skeleton-line--tiny" }),
+        h(
+          "div",
+          { class: "transcript-loading-note" },
+          h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+          h("span", {
+            "data-transcript-loading-note": true,
+            text: record.slow ? "网络较慢，仍在读取字幕…" : "正在读取字幕…",
+          }),
+        ),
+      );
+    }
+
+    if (record.status === "error") {
+      return h(
+        "div",
+        { class: "transcript-state", role: "alert" },
+        h("span", { class: "transcript-state__icon" }, icon("alert")),
+        h("h4", { text: "字幕暂时没有载入" }),
+        h("p", { text: record.error || "稍后重试，或导入你自己的字幕文件。" }),
+        h(
+          "div",
+          { class: "transcript-state__actions" },
+          h(
+            "button",
+            {
+              class: "button button--small",
+              type: "button",
+              "data-action": "retry-transcript",
+            },
+            icon("refresh"),
+            "重试",
+          ),
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-action": "open-captions",
+            },
+            "导入字幕",
+          ),
+          asHttpUrl(practice.link)
+            ? h(
+                "a",
+                {
+                  class: "text-button",
+                  href: asHttpUrl(practice.link),
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                },
+                "打开原始页面",
+                icon("external"),
+              )
+            : null,
+        ),
+      );
+    }
+
+    if (
+      record.status === "empty" ||
+      (record.status === "ready" && !record.cues.length && !record.paragraphs.length)
+    ) {
+      const isVideo = practice.kind === "video";
+      return h(
+        "div",
+        { class: "transcript-state" },
+        h("span", { class: "transcript-state__icon" }, icon("captions")),
+        h("h4", {
+          text: isVideo ? "这条视频还没有可用字幕。" : "这条节目没有提供字幕。",
+        }),
+        h("p", {
+          text: isVideo
+            ? "YouTube 的字幕受登录与版权限制，不能直接读取。导入你保存的 .vtt / .srt 文件后，就能逐句回放。"
+            : "可以导入本地的 .vtt、.srt 或 .txt 文件，配合音频逐句精听。",
+        }),
+        h(
+          "div",
+          { class: "transcript-state__actions" },
+          h(
+            "button",
+            {
+              class: "button button--primary button--small",
+              type: "button",
+              "data-action": "open-captions",
+            },
+            icon("plus"),
+            "导入字幕",
+          ),
+          asHttpUrl(practice.link)
+            ? h(
+                "a",
+                {
+                  class: "text-button",
+                  href: asHttpUrl(practice.link),
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                },
+                practice.kind === "video" ? "打开 YouTube" : "打开原始页面",
+                icon("external"),
+              )
+            : null,
+        ),
+      );
+    }
+
+    if (record.status === "ready" && record.cues.length) {
+      return h(
+        "div",
+        { class: "transcript-list" },
+        record.cues.map((cue, index) =>
+          h(
+            "button",
+            {
+              class: "cue",
+              type: "button",
+              "data-action": "seek-cue",
+              "data-index": String(index),
+              title: `跳转到 ${formatTime(cue.start)}`,
+            },
+            h("span", { class: "cue__time", text: formatTime(cue.start) }),
+            h("span", { class: "cue__text", lang: "fr", text: cue.text }),
+          ),
+        ),
+      );
+    }
+
+    if (record.status === "ready") {
+      return h(
+        "div",
+        { class: "transcript-copy" },
+        h("span", { class: "transcript-tag" }, icon("file"), "纯文本 · 无时间轴"),
+        record.paragraphs.map((paragraph) =>
+          h("p", { lang: /[a-zà-ÿ]/i.test(paragraph) ? "fr" : undefined, text: paragraph }),
+        ),
+      );
+    }
+
+    return null;
+  }
+
+  function buildTranscriptPanel(practice) {
+    const record = state.transcriptRecords.get(practice.key);
+    const visible = state.preferences.captionsVisible;
+    const status = transcriptStatusText(record, practice);
+    const canFollow = record && record.status === "ready" && record.cues.length > 1;
+    return h(
+      "section",
+      {
+        class: "transcript-panel",
+        "aria-labelledby": "transcript-title",
+        hidden: !visible,
+      },
+      h(
+        "div",
+        { class: "panel-head" },
+        h(
+          "div",
+          { class: "panel-head__main" },
+          h("p", { class: "panel-kicker", text: "原文对照" }),
+          h("h3", { class: "panel-title", id: "transcript-title", text: "字幕与逐句" }),
+          h("p", {
+            class: "panel-status",
+            "data-transcript-status": true,
+            text: status,
+          }),
+        ),
+        h(
+          "div",
+          { class: "panel-actions" },
+          canFollow
+            ? h(
+                "button",
+                {
+                  class: "tool-pill follow-toggle",
+                  type: "button",
+                  "data-action": "toggle-follow",
+                  "aria-pressed": state.preferences.followTranscript ? "true" : "false",
+                  title: "播放时自动滚动到当前句子",
+                },
+                "跟随",
+              )
+            : null,
+          h(
+            "button",
+            {
+              class: "tool-pill",
+              type: "button",
+              "data-action": "open-captions",
+            },
+            icon("plus"),
+            "导入字幕",
+          ),
+          h(
+            "button",
+            {
+              class: "tool-pill",
+              type: "button",
+              "data-action": "toggle-captions",
+              title: "隐藏字幕",
+            },
+            icon("captions"),
+            "隐藏",
+          ),
+        ),
+      ),
+      buildDesktopTranscriptBar(practice),
+      record && record.status === "ready" && record.source === "imported"
+        ? buildImportedNote(record)
+        : null,
+      record && record.status === "ready" && record.source === "desktop"
+        ? buildDesktopTranscriptNote(record, practice)
+        : null,
+      buildTranscriptState({ practice, record }),
+    );
+  }
+
+  function buildMethodPanel() {
+    const steps = [
+      {
+        title: "盲听一遍",
+        text: "先不看字幕，抓住大意，也留意还没听出来的词。",
+      },
+      {
+        title: "对照字幕",
+        text: "打开字幕，点击任一句跳回那里，反复听清连读和语调。",
+      },
+      {
+        title: "跟读并打卡",
+        text: "降到 0.75× 跟读，再回到这里留下今天的记录。",
+      },
+    ];
+    return h(
+      "section",
+      { class: "method-panel", "aria-labelledby": "method-title" },
+      h(
+        "div",
+        { class: "method-panel__head" },
+        h("h3", { id: "method-title", text: "练习建议" }),
+        h("span", { class: "method-panel__label", text: "三步" }),
+      ),
+      h(
+        "ol",
+        { class: "method-list" },
+        steps.map((step, index) =>
+          h(
+            "li",
+            { class: "method-step" },
+            h("span", {
+              class: "method-step__num",
+              text: String(index + 1).padStart(2, "0"),
+            }),
+            h(
+              "div",
+              {},
+              h("h4", { text: step.title }),
+              h("p", { text: step.text }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  function buildMiniCheckin() {
+    const checked = state.checkins.has(localDateKey());
+    const streak = calculateCurrentStreak();
+    return h(
+      "section",
+      {
+        class: `mini-checkin js-mini-checkin${checked ? " is-done" : ""}`,
+        "aria-labelledby": "mini-checkin-label",
+      },
+      h("p", {
+        class: "mini-checkin__label",
+        id: "mini-checkin-label",
+        text: "连续练习",
+      }),
+      h(
+        "div",
+        { class: "mini-checkin__row" },
+        h(
+          "p",
+          {},
+          h("span", {
+            class: "mini-checkin__number",
+            "data-streak-count": true,
+            text: String(streak),
+          }),
+          h("span", { class: "mini-checkin__unit", text: "天" }),
+        ),
+      ),
+      h("p", {
+        class: "mini-checkin__status",
+        text: checked
+          ? "今天已经打卡，明天再继续。"
+          : "完成一次练习后，就在这里留下今天的记录。",
+      }),
+      h(
+        "div",
+        { class: "mini-checkin__actions" },
+        checked
+          ? [
+              h(
+                "button",
+                {
+                  class: "button button--cream button--small",
+                  type: "button",
+                  disabled: true,
+                },
+                icon("check"),
+                "今日已打卡",
+              ),
+              h(
+                "button",
+                {
+                  class: "text-button",
+                  type: "button",
+                  "data-action": "undo-checkin",
+                },
+                "撤销",
+              ),
+            ]
+          : h(
+              "button",
+              {
+                class: "button button--cream button--small",
+                type: "button",
+                "data-action": "checkin-today",
+              },
+              "标记今天",
+            ),
+        h("a", { class: "mini-checkin__link", href: "#/checkin" }, "打卡日历"),
+      ),
+      h("p", { class: "mini-checkin__note", text: "记录保存在当前浏览器。" }),
+    );
+  }
+
+  function buildStudyArea(practice) {
+    const grid = h("div", {
+      class: `study-grid${state.preferences.captionsVisible ? "" : " is-captions-hidden"}`,
+    });
+    grid.appendChild(buildTranscriptPanel(practice));
+    grid.appendChild(
+      h(
+        "aside",
+        { class: "practice-guide" },
+        buildMethodPanel(),
+        buildMiniCheckin(),
+      ),
+    );
+    return grid;
+  }
+
+  function refreshTodayCheckinCard() {
+    const old = $(".js-mini-checkin");
+    if (!old) return;
+    const activeElement = document.activeElement;
+    const hadFocus = old.contains(activeElement);
+    const focusAction = hadFocus ? activeElement.dataset.action : "";
+    const next = buildMiniCheckin();
+    old.replaceWith(next);
+    if (hadFocus) {
+      const target =
+        (focusAction && next.querySelector(`[data-action="${focusAction}"]`)) ||
+        next.querySelector("button:not(:disabled), a");
+      if (target) focusWithoutScroll(target);
+    }
+    updateAllStreakLabels();
+    updateCaptionLabels();
+  }
+
+  function refreshTranscriptPanel() {
+    if (state.view !== "today") return;
+    const old = $(".transcript-panel");
+    if (!old) return;
+    const activeElement = document.activeElement;
+    const hadFocus = old.contains(activeElement);
+    const focusAction = hadFocus ? activeElement.dataset.action : "";
+    const focusIndex = hadFocus ? activeElement.dataset.index : "";
+    const next = buildTranscriptPanel(state.active);
+    old.replaceWith(next);
+    lastActiveCueIndex = -1;
+    updateActiveCueForCurrentTime(currentMediaTime());
+    if (hadFocus) {
+      let target = null;
+      if (focusAction === "seek-cue" && focusIndex !== "") {
+        target = next.querySelector(
+          `[data-action="seek-cue"][data-index="${escapeSelectorValue(focusIndex)}"]`,
+        );
+      }
+      if (!target && focusAction) {
+        target = next.querySelector(`[data-action="${focusAction}"]`);
+      }
+      if (!target) target = next.querySelector("button, a");
+      if (target) focusWithoutScroll(target);
+    }
+  }
+
+  function buildDailyPickContent() {
+    const recommendation = state.recommendation;
+    const activeKey = state.active ? state.active.key : "";
+    if (recommendation && recommendation.practice.key !== activeKey) {
+      const practice = recommendation.practice;
+      const url = artworkForPractice(practice);
+      const thumb = h("span", {
+        class: "daily-pick__thumb",
+        "aria-hidden": "true",
+        dataset: { initial: initialOf(practice.source) },
+      });
+      if (url) {
+        const img = h("img", { src: url, alt: "", loading: "lazy", decoding: "async" });
+        img.addEventListener("error", () => img.remove());
+        thumb.appendChild(img);
+      }
+      const meta = [];
+      if (parseDate(practice.publishedAt)) meta.push(formatShortDate(practice.publishedAt));
+      const duration = formatDuration(practice.durationSeconds);
+      if (duration) meta.push(duration);
+      return h(
+        "button",
+        {
+          class: "daily-pick",
+          type: "button",
+          "data-action": "use-recommendation",
+        },
+        h(
+          "span",
+          { class: "daily-pick__label" },
+          "今日推荐",
+          h("small", { text: "每天一条" }),
+        ),
+        thumb,
+        h(
+          "span",
+          { class: "daily-pick__body" },
+          h("span", { class: "daily-pick__mobile-label", text: "今日推荐" }),
+          h("span", { class: "daily-pick__source", text: practice.source }),
+          h("span", { class: "daily-pick__title", text: practice.title }),
+          meta.length
+            ? h("span", { class: "daily-pick__meta", text: meta.join(" · ") })
+            : null,
+        ),
+        h("span", { class: "daily-pick__cta" }, "开始精听", icon("arrow-right")),
+      );
+    }
+
+    if (!recommendation && recommendationIsLoading()) {
+      return h(
+        "div",
+        {
+          class: "daily-pick daily-pick--loading",
+          role: "status",
+          "aria-busy": "true",
+        },
+        h(
+          "span",
+          { class: "daily-pick__label" },
+          "今日推荐",
+          h("small", { text: "请稍候" }),
+        ),
+        h("span", { class: "daily-pick__thumb", "aria-hidden": "true" }),
+        h(
+          "span",
+          { class: "daily-pick__body" },
+          h("span", {
+            class: "daily-pick__source",
+            "data-pick-loading-note": true,
+            text: "正在从订阅里准备今天的一条…",
+          }),
+          h("span", {
+            class: "daily-pick__title",
+            text: "正在读取订阅",
+          }),
+          h("span", { class: "skeleton-line skeleton-line--short" }),
+        ),
+        h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+      );
+    }
+    return null;
+  }
+
+  function buildDailyPickSlot() {
+    const slot = h("div", { class: "daily-pick-slot js-daily-pick-slot" });
+    const content = buildDailyPickContent();
+    if (content) slot.appendChild(content);
+    return slot;
+  }
+
+  function refreshDailyPickSlot() {
+    const slot = $(".js-daily-pick-slot");
+    if (!slot || state.view !== "today") return;
+    const content = buildDailyPickContent();
+    if (content) slot.replaceChildren(content);
+    else slot.replaceChildren();
+  }
+
+  function buildTodayView() {
+    ensureTranscript(state.active);
+    const head = buildPageHead({
+      eyebrow: `每日法语 · ${formatLongDate()}`,
+      title: "今日练习",
+      subtitle:
+        "先听示范，或从订阅的节目里挑一条精听。字幕可以随时隐藏，也可以逐句回放。",
+      side: buildStreakPill(),
+    });
+    head.classList.add("page-head--today");
+    const fragment = document.createDocumentFragment();
+    fragment.append(head);
+    fragment.append(buildDailyPickSlot());
+    fragment.append(buildPracticeHero(state.active));
+    if (state.active.kind === "audio") {
+      fragment.append(buildAudioPlayer(state.active));
+    }
+    fragment.append(buildStudyArea(state.active));
+    return fragment;
+  }
+
+  /* ------------------------------------------------------------------
+     Subscriptions view
+     ------------------------------------------------------------------ */
+
+  function buildFeedArt(url, name) {
+    const wrap = h("div", { class: "feed-art-wrap" });
+    wrap.appendChild(
+      h("span", {
+        class: "feed-art-fallback",
+        "aria-hidden": "true",
+        text: initialOf(name),
+      }),
+    );
+    if (url) {
+      const img = h("img", {
+        class: "feed-art",
+        src: url,
+        alt: "",
+        loading: "lazy",
+        decoding: "async",
+      });
+      img.addEventListener("error", () => img.remove());
+      wrap.appendChild(img);
+    }
+    return wrap;
+  }
+
+  function buildFeedRow(subscription, index) {
+    const record = feedRecordFor(subscription.id);
+    const name = displayNameOfSubscription(subscription);
+    const row = h("article", {
+      class: `feed-row${record.status === "error" ? " is-error" : ""}`,
+      dataset: { subId: subscription.id },
+    });
+    row.appendChild(
+      h("span", {
+        class: "feed-index",
+        "aria-hidden": "true",
+        text: String(index + 1).padStart(2, "0"),
+      }),
+    );
+
+    if (record.status === "loading" || record.status === "idle") {
+      row.appendChild(
+        h(
+          "div",
+          { class: "feed-open", "aria-busy": "true" },
+          h("div", { class: "feed-art-wrap is-skeleton", "aria-hidden": "true" }),
+          h(
+            "div",
+            { class: "feed-info" },
+            h("h3", { class: "feed-name", text: name }),
+            h(
+              "div",
+              { class: "skeleton-text", "aria-hidden": "true" },
+              h("span", { class: "skeleton-line", style: "width: 88%" }),
+              h("span", { class: "skeleton-line skeleton-line--short", style: "width: 66%" }),
+            ),
+            h(
+              "div",
+              { class: "feed-meta" },
+              h("span", { class: "feed-meta__url", text: hostOf(subscription.url) }),
+            ),
+            h(
+              "p",
+              { class: "feed-slow", role: "status" },
+              h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+              h("span", {
+                "data-feed-loading-note": subscription.id,
+                text: record.slow ? "网络较慢，仍在读取…" : "正在读取订阅…",
+              }),
+            ),
+          ),
+        ),
+      );
+    } else if (record.status === "error") {
+      row.appendChild(
+        h(
+          "div",
+          { class: "feed-open", role: "group" },
+          buildFeedArt(null, name),
+          h(
+            "div",
+            { class: "feed-info" },
+            h("h3", { class: "feed-name", text: name }),
+            h(
+              "div",
+              { class: "feed-error", role: "alert" },
+              h("span", {
+                class: "feed-error__message",
+                text: record.error || "订阅读取失败。",
+              }),
+            ),
+            h(
+              "div",
+              { class: "feed-meta" },
+              h("span", {
+                class: "feed-meta__url",
+                title: subscription.url,
+                text: hostOf(subscription.url),
+              }),
+            ),
+          ),
+        ),
+      );
+    } else {
+      const feed = record.data;
+      const displayName = displayNameOfFeed(subscription, feed);
+      const latest = feed.episodes.reduce((current, episode) => {
+        const date = parseDate(episode.publishedAt);
+        return date && (!current || date > current) ? date : current;
+      }, null);
+      row.appendChild(
+        h(
+          "button",
+          {
+            class: "feed-open",
+            type: "button",
+            "data-action": "open-feed",
+            "data-id": subscription.id,
+            "aria-label": `查看 ${displayName} 的节目`,
+          },
+          buildFeedArt(feed.image, displayName),
+          h(
+            "div",
+            { class: "feed-info" },
+            h("h3", { class: "feed-name", text: displayName }),
+            feed.description
+              ? h("p", { class: "feed-desc", text: feed.description })
+              : h("p", { class: "feed-desc muted", text: "暂无简介。" }),
+            h(
+              "div",
+              { class: "feed-meta" },
+              h("span", { text: `${feed.episodes.length} 条节目` }),
+              latest ? h("span", { text: `更新至 ${formatShortDate(latest)}` }) : null,
+              h("span", {
+                class: "feed-meta__url",
+                title: subscription.url,
+                text: hostOf(subscription.url),
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const actions = h("div", { class: "feed-actions" });
+    if (record.status === "error") {
+      actions.appendChild(
+        h(
+          "button",
+          {
+            class: "button button--small",
+            type: "button",
+            "data-action": "retry-feed",
+            "data-id": subscription.id,
+          },
+          icon("refresh"),
+          "重试",
+        ),
+      );
+    }
+    actions.append(
+      h(
+        "button",
+        {
+          class: "icon-button",
+          type: "button",
+          "data-action": "edit-subscription",
+          "data-id": subscription.id,
+          "aria-label": `编辑订阅 ${name}`,
+          title: "编辑订阅",
+        },
+        icon("edit"),
+      ),
+      h(
+        "button",
+        {
+          class: "icon-button",
+          type: "button",
+          "data-action": "remove-subscription",
+          "data-id": subscription.id,
+          "aria-label": `移除订阅 ${name}`,
+          title: "移除订阅",
+        },
+        icon("trash"),
+      ),
+    );
+    row.appendChild(actions);
+    return row;
+  }
+
+  function buildEmptySubscriptions() {
+    return h(
+      "div",
+      { class: "empty-state" },
+      h("span", { class: "empty-state__icon" }, icon("rss")),
+      h("h3", { text: "还没有订阅" }),
+      h("p", {
+        text: "添加一个公开的 RSS 播客地址，就能在这里读到节目；粘贴 YouTube 链接也可以做视频精听。",
+      }),
+      h(
+        "div",
+        { class: "empty-state__actions" },
+        h(
+          "button",
+          {
+            class: "button button--primary",
+            type: "button",
+            "data-action": "open-add-subscription",
+          },
+          icon("plus"),
+          "添加订阅",
+        ),
+        h(
+          "button",
+          {
+            class: "button button--ghost",
+            type: "button",
+            "data-action": "add-video",
+          },
+          icon("video"),
+          "添加视频",
+        ),
+      ),
+    );
+  }
+
+  function buildVideoCard(video, index) {
+    const practice = practiceFromVideo(video);
+    const caption = state.captions[practice.key];
+    const isActive = state.active.key === practice.key;
+    const card = h("article", { class: `video-card${isActive ? " is-active" : ""}` });
+    const thumb = h("div", { class: "video-thumb" });
+    const img = h("img", {
+      src: `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`,
+      alt: "",
+      loading: "lazy",
+      decoding: "async",
+    });
+    img.addEventListener("error", () => img.remove());
+    thumb.append(
+      h("span", {
+        class: "video-thumb__fallback",
+        "aria-hidden": "true",
+        text: "YT",
+      }),
+      img,
+      h("span", { class: "video-thumb__badge" }, icon("video"), "YouTube"),
+      h("span", { class: "video-thumb__play", "aria-hidden": "true" }, icon("play")),
+    );
+    card.appendChild(thumb);
+    card.appendChild(
+      h(
+        "div",
+        { class: "video-card__body" },
+        h("h3", { class: "video-title", text: video.title || "YouTube 视频" }),
+        h(
+          "div",
+          { class: "video-meta" },
+          h("span", { text: "官方播放器" }),
+          h("span", {
+            class: `pill${caption ? " pill--success" : ""}`,
+            text: caption ? "已导入字幕" : "未导入字幕",
+          }),
+          isActive ? h("span", { class: "pill pill--accent", text: "正在练习" }) : null,
+        ),
+        h(
+          "div",
+          { class: "video-actions" },
+          h(
+            "button",
+            {
+              class: "button button--small",
+              type: "button",
+              "data-action": "use-video",
+              "data-index": String(index),
+            },
+            icon("headphones"),
+            "精听",
+          ),
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-action": "open-video-captions",
+              "data-index": String(index),
+            },
+            caption ? "更换字幕" : "导入字幕",
+          ),
+          h(
+            "div",
+            { class: "video-actions__icons" },
+            h(
+              "a",
+              {
+                class: "icon-button",
+                href: practice.link,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                "aria-label": "在 YouTube 打开这个视频",
+                title: "在 YouTube 打开",
+              },
+              icon("external"),
+            ),
+            h(
+              "button",
+              {
+                class: "icon-button",
+                type: "button",
+                "data-action": "remove-video",
+                "data-index": String(index),
+                "aria-label": `移除视频 ${video.title || "YouTube 视频"}`,
+                title: "移除视频",
+              },
+              icon("trash"),
+            ),
+          ),
+        ),
+      ),
+    );
+    return card;
+  }
+
+  function buildVideoSection() {
+    return h(
+      "section",
+      { class: "library-section", "aria-labelledby": "video-library-title" },
+      h(
+        "div",
+        { class: "section-head" },
+        h(
+          "div",
+          { class: "section-head__main" },
+          h("h2", { id: "video-library-title", text: "视频精听" }),
+          h("span", {
+            class: "section-head__count",
+            text: `${state.videos.length} 个`,
+          }),
+        ),
+        h(
+          "div",
+          { class: "section-head__actions" },
+          h(
+            "button",
+            {
+              class: "button button--ghost button--small",
+              type: "button",
+              "data-action": "add-video",
+            },
+            icon("plus"),
+            "添加视频",
+          ),
+        ),
+      ),
+      h("p", {
+        class: "section-intro",
+        text: "粘贴 YouTube 链接，使用官方嵌入播放器。字幕不会从 YouTube 自动抓取；导入你自己的 .vtt、.srt 字幕后，就能逐句回放。",
+      }),
+      state.videos.length
+        ? h(
+            "div",
+            { class: "video-grid" },
+            state.videos.map((video, index) => buildVideoCard(video, index)),
+          )
+        : h(
+            "div",
+            { class: "empty-state empty-state--compact" },
+            h("span", { class: "empty-state__icon" }, icon("video")),
+            h("h3", { text: "还没有添加视频" }),
+            h("p", { text: "粘贴一个 YouTube 链接，开始视频精听。" }),
+            h(
+              "div",
+              { class: "empty-state__actions" },
+              h(
+                "button",
+                {
+                  class: "button button--small",
+                  type: "button",
+                  "data-action": "add-video",
+                },
+                icon("plus"),
+                "添加视频",
+              ),
+            ),
+          ),
+    );
+  }
+
+  function buildEpisodeRow(subscription, episode, index) {
+    const record = state.feeds.get(subscription.id);
+    const practice = practiceFromEpisode(subscription, record.data, episode);
+    const isActive = state.active.key === practice.key;
+    const actions = h("div", { class: "episode-actions" });
+    if (episode.audioUrl) {
+      actions.appendChild(
+        h(
+          "button",
+          {
+            class: `button button--small${isActive ? "" : " button--primary"}`,
+            type: "button",
+            "data-action": "use-episode",
+            "data-index": String(index),
+            disabled: isActive,
+          },
+          isActive ? icon("check") : icon("play"),
+          isActive ? "正在练习" : "精听",
+        ),
+      );
+    } else {
+      actions.appendChild(
+        h(
+          "button",
+          {
+            class: "button button--small",
+            type: "button",
+            disabled: true,
+            title: "这条节目没有提供音频",
+          },
+          "无音频",
+        ),
+      );
+    }
+    if (episode.link) {
+      actions.appendChild(
+        h(
+          "a",
+          {
+            class: "text-button",
+            href: episode.link,
+            target: "_blank",
+            rel: "noopener noreferrer",
+          },
+          "原始页面",
+          icon("external"),
+        ),
+      );
+    }
+    const meta = h("div", { class: "episode-meta" });
+    const published = parseDate(episode.publishedAt);
+    if (published) meta.appendChild(h("span", { text: formatShortDate(published) }));
+    if (episode.durationSeconds) {
+      meta.appendChild(h("span", { text: formatDuration(episode.durationSeconds) }));
+    }
+    if (episode.transcripts.length) {
+      meta.appendChild(
+        h("span", { class: "pill pill--success" }, icon("captions"), "节目提供字幕"),
+      );
+    }
+    return h(
+      "article",
+      { class: `episode-row${isActive ? " is-active" : ""}` },
+      h("span", {
+        class: "episode-number",
+        "aria-hidden": "true",
+        text: String(index + 1).padStart(2, "0"),
+      }),
+      h(
+        "div",
+        { class: "episode-body" },
+        h("h3", { class: "episode-title", lang: "fr", text: episode.title }),
+        meta.childNodes.length ? meta : null,
+        episode.description
+          ? h("p", { class: "episode-desc", text: episode.description })
+          : null,
+      ),
+      actions,
+    );
+  }
+
+  function buildFeedDetail(subscription, record) {
+    const wrapper = h("div", { class: "feed-detail" });
+    wrapper.appendChild(
+      h(
+        "button",
+        { class: "back-link", type: "button", "data-action": "back-feeds" },
+        icon("arrow-left"),
+        "全部订阅",
+      ),
+    );
+
+    if (record.status === "error") {
+      wrapper.appendChild(
+        h(
+          "div",
+          { class: "detail-head" },
+          buildFeedArt(null, displayNameOfSubscription(subscription)),
+          h(
+            "div",
+            {},
+            h("h2", { class: "detail-title", text: displayNameOfSubscription(subscription) }),
+            h("div", {
+              class: "feed-error",
+              role: "alert",
+              text: record.error || "这个订阅暂时无法读取。",
+            }),
+            h(
+              "div",
+              { class: "feed-meta" },
+              h("span", {
+                class: "feed-meta__url",
+                title: subscription.url,
+                text: subscription.url,
+              }),
+            ),
+            h(
+              "div",
+              { class: "detail-actions" },
+              h(
+                "button",
+                {
+                  class: "button button--small",
+                  type: "button",
+                  "data-action": "retry-feed",
+                  "data-id": subscription.id,
+                },
+                icon("refresh"),
+                "重试",
+              ),
+              h(
+                "button",
+                {
+                  class: "icon-button",
+                  type: "button",
+                  "data-action": "edit-subscription",
+                  "data-id": subscription.id,
+                  "aria-label": "编辑订阅",
+                  title: "编辑订阅",
+                },
+                icon("edit"),
+              ),
+              h(
+                "button",
+                {
+                  class: "icon-button",
+                  type: "button",
+                  "data-action": "remove-subscription",
+                  "data-id": subscription.id,
+                  "aria-label": "移除订阅",
+                  title: "移除订阅",
+                },
+                icon("trash"),
+              ),
+            ),
+          ),
+        ),
+      );
+      return wrapper;
+    }
+
+    if (record.status === "loading" || record.status === "idle") {
+      wrapper.appendChild(
+        h(
+          "div",
+          { class: "detail-head", "aria-busy": "true" },
+          h("div", { class: "detail-art-wrap is-skeleton", "aria-hidden": "true" }),
+          h(
+            "div",
+            {},
+            h("h2", {
+              class: "detail-title",
+              text: displayNameOfSubscription(subscription),
+            }),
+            h(
+              "div",
+              { class: "skeleton-text", "aria-hidden": "true" },
+              h("span", { class: "skeleton-line", style: "width: 75%" }),
+              h("span", { class: "skeleton-line skeleton-line--short", style: "width: 50%" }),
+              h("span", { class: "skeleton-line", style: "width: 86%" }),
+            ),
+            h(
+              "p",
+              { class: "feed-slow", role: "status" },
+              h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+              h("span", {
+                "data-feed-loading-note": subscription.id,
+                text: record.slow ? "网络较慢，仍在读取节目…" : "正在读取节目…",
+              }),
+            ),
+          ),
+        ),
+      );
+      return wrapper;
+    }
+
+    const feed = record.data;
+    const episodes = sortedEpisodesFor(subscription.id);
+    const latest = episodes.reduce((current, episode) => {
+      const date = parseDate(episode.publishedAt);
+      return date && (!current || date > current) ? date : current;
+    }, null);
+    wrapper.appendChild(
+      h(
+        "div",
+        { class: "detail-head" },
+        buildFeedArt(feed.image, feed.title),
+        h(
+          "div",
+          {},
+          h("h2", { class: "detail-title", text: feed.title }),
+          h(
+            "div",
+            { class: "detail-meta" },
+            h("span", { text: `${episodes.length} 条节目` }),
+            latest ? h("span", { text: `更新至 ${formatShortDate(latest)}` }) : null,
+            h("span", {
+              class: "feed-meta__url",
+              title: subscription.url,
+              text: hostOf(subscription.url),
+            }),
+          ),
+          feed.description
+            ? h("p", { class: "detail-desc", text: feed.description })
+            : null,
+          h(
+            "div",
+            { class: "detail-actions" },
+            h(
+              "button",
+              {
+                class: "button button--small",
+                type: "button",
+                "data-action": "refresh-feed",
+                "data-id": subscription.id,
+              },
+              icon("refresh"),
+              "刷新",
+            ),
+            h(
+              "button",
+              {
+                class: "icon-button",
+                type: "button",
+                "data-action": "edit-subscription",
+                "data-id": subscription.id,
+                "aria-label": "编辑订阅",
+                title: "编辑订阅",
+              },
+              icon("edit"),
+            ),
+            h(
+              "button",
+              {
+                class: "icon-button",
+                type: "button",
+                "data-action": "remove-subscription",
+                "data-id": subscription.id,
+                "aria-label": "移除订阅",
+                title: "移除订阅",
+              },
+              icon("trash"),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    wrapper.appendChild(
+      h(
+        "section",
+        { class: "episode-section", "aria-labelledby": "episode-list-title" },
+        h(
+          "div",
+          { class: "section-head" },
+          h(
+            "div",
+            { class: "section-head__main" },
+            h("h2", { id: "episode-list-title", tabindex: "-1", text: "节目" }),
+            h("span", { class: "section-head__count", text: `${episodes.length} 条` }),
+          ),
+        ),
+        episodes.length
+          ? (() => {
+              const limit = state.episodeLimits.get(subscription.id) || EPISODE_BATCH;
+              const visible = episodes.slice(0, limit);
+              const list = h(
+                "div",
+                { class: "episode-list" },
+                visible.map((episode, index) => buildEpisodeRow(subscription, episode, index)),
+              );
+              if (episodes.length > visible.length) {
+                list.appendChild(
+                  h(
+                    "button",
+                    {
+                      class: "show-more",
+                      type: "button",
+                      "data-action": "show-more-episodes",
+                    },
+                    `显示更多节目（剩余 ${episodes.length - visible.length} 条）`,
+                  ),
+                );
+              }
+              return list;
+            })()
+          : h(
+              "div",
+              { class: "empty-state empty-state--compact" },
+              h("span", { class: "empty-state__icon" }, icon("headphones")),
+              h("h3", { text: "这个订阅暂时没有节目" }),
+              h("p", { text: "RSS 地址已经读取成功，但列表里还没有可播放的单集。" }),
+            ),
+      ),
+    );
+    return wrapper;
+  }
+
+  function buildSubscriptionsView() {
+    if (state.activeFeedId) {
+      const subscription = state.subscriptions.find((item) => item.id === state.activeFeedId);
+      if (!subscription) {
+        state.activeFeedId = null;
+      } else {
+        const record = feedRecordFor(subscription.id);
+        return h(
+          "div",
+          {},
+          buildPageHead({
+            eyebrow: "节目库 · RSS 与视频",
+            title: "订阅节目",
+            subtitle:
+              "添加任意公开的 RSS 播客，或粘贴 YouTube 视频。节目和视频都可以在这里开始精听。",
+            side: h(
+              "button",
+              {
+                class: "button button--primary js-add-subscription",
+                type: "button",
+                "data-action": "open-add-subscription",
+              },
+              icon("plus"),
+              "添加订阅",
+            ),
+          }),
+          buildFeedDetail(subscription, record),
+        );
+      }
+    }
+
+    const feedSection = h(
+      "section",
+      { class: "library-section", "aria-labelledby": "feed-library-title" },
+      h(
+        "div",
+        { class: "section-head" },
+        h(
+          "div",
+          { class: "section-head__main" },
+          h("h2", { id: "feed-library-title", text: "我的订阅" }),
+          h("span", {
+            class: "section-head__count",
+            text: `${state.subscriptions.length} 个 RSS`,
+          }),
+        ),
+      ),
+      h("p", {
+        class: "section-intro",
+        text: "默认订阅也可以编辑或移除。点开一个节目，查看最新单集并开始精听。",
+      }),
+      state.subscriptions.length
+        ? h(
+            "div",
+            { class: "feed-list" },
+            state.subscriptions.map((subscription, index) =>
+              buildFeedRow(subscription, index),
+            ),
+          )
+        : buildEmptySubscriptions(),
+    );
+
+    return h(
+      "div",
+      {},
+      buildPageHead({
+        eyebrow: "节目库 · RSS 与视频",
+        title: "订阅节目",
+        subtitle:
+          "添加任意公开的 RSS 播客，或粘贴 YouTube 视频。节目和视频都可以在这里开始精听。",
+        side: h(
+          "button",
+          {
+            class: "button button--primary js-add-subscription",
+            type: "button",
+            "data-action": "open-add-subscription",
+          },
+          icon("plus"),
+          "添加订阅",
+        ),
+      }),
+      feedSection,
+      buildVideoSection(),
+      h(
+        "p",
+        { class: "library-foot" },
+        icon("rss"),
+        h("span", {
+          text: "订阅、视频与导入的字幕保存在当前浏览器。节目和音频由各出版方提供。",
+        }),
+      ),
+    );
+  }
+
+  /* ------------------------------------------------------------------
+     Check-in view
+     ------------------------------------------------------------------ */
+
+  function buildCalendar() {
+    const cursor = state.calendarCursor;
+    const year = cursor.getFullYear();
+    const month = cursor.getMonth();
+    const today = new Date();
+    const todayKey = localDateKey(today);
+    const first = new Date(year, month, 1);
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const mondayOffset = (first.getDay() + 6) % 7;
+    const totalCells = Math.ceil((mondayOffset + daysInMonth) / 7) * 7;
+    const currentMonth = isSameMonth(cursor, today);
+    const weekdayLabels = ["一", "二", "三", "四", "五", "六", "日"];
+    const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const rows = [];
+
+    for (let index = 0; index < totalCells; index += 7) {
+      const cells = [];
+      for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
+        const cellIndex = index + dayOffset;
+        const dayNumber = cellIndex - mondayOffset + 1;
+        if (dayNumber < 1 || dayNumber > daysInMonth) {
+          cells.push(h("td", { "aria-hidden": "true" }));
+          continue;
+        }
+        const date = new Date(year, month, dayNumber);
+        const key = localDateKey(date);
+        const checked = state.checkins.has(key);
+        const isToday = key === todayKey;
+        const isFuture = date > todayMidnight;
+        cells.push(
+          h(
+            "td",
+            {
+              "aria-label": `${month + 1}月${dayNumber}日${checked ? "，已打卡" : ""}${isToday ? "，今天" : ""}`,
+            },
+            h("span", {
+              class: `cal-day${checked ? " is-checked" : ""}${isToday ? " is-today" : ""}${isFuture ? " is-future" : ""}`,
+              "aria-hidden": "true",
+              text: String(dayNumber),
+            }),
+            checked ? h("span", { class: "sr-only", text: "已打卡" }) : null,
+          ),
+        );
+      }
+      rows.push(h("tr", {}, cells));
+    }
+
+    return h(
+      "section",
+      { class: "calendar-card", "aria-labelledby": "calendar-title" },
+      h(
+        "div",
+        { class: "calendar-head" },
+        h("h2", { id: "calendar-title", tabindex: "-1", text: formatMonth(cursor) }),
+        h(
+          "div",
+          { class: "calendar-nav" },
+          h(
+            "button",
+            {
+              class: "icon-button js-calendar-prev",
+              type: "button",
+              "data-action": "calendar-prev",
+              "aria-label": "上一个月",
+              title: "上一个月",
+            },
+            icon("chevron-left"),
+          ),
+          h(
+            "button",
+            {
+              class: "icon-button js-calendar-next",
+              type: "button",
+              "data-action": "calendar-next",
+              "aria-label": "下一个月",
+              title: "下一个月",
+              disabled: currentMonth,
+            },
+            icon("chevron-right"),
+          ),
+        ),
+      ),
+      h(
+        "table",
+        { class: "calendar" },
+        h("caption", { class: "sr-only", text: `${formatMonth(cursor)}打卡日历` }),
+        h(
+          "thead",
+          {},
+          h(
+            "tr",
+            {},
+            weekdayLabels.map((label) => h("th", { scope: "col", text: label })),
+          ),
+        ),
+        h("tbody", {}, rows),
+      ),
+      h(
+        "div",
+        { class: "calendar-legend" },
+        h("span", {}, h("span", { class: "legend-dot", "aria-hidden": "true" }), "已打卡"),
+        h("span", {}, h("span", { class: "legend-ring", "aria-hidden": "true" }), "今天"),
+        h(
+          "span",
+          { class: "muted" },
+          `${formatMonth(cursor)}已打卡 ${monthCheckinCount(cursor)} 天`,
+        ),
+      ),
+    );
+  }
+
+  function buildRecentCheckins() {
+    const recent = Array.from(state.checkins).sort().reverse().slice(0, 7);
+    return h(
+      "section",
+      { class: "recent-card", "aria-labelledby": "recent-title" },
+      h("h2", { id: "recent-title", text: "最近打卡" }),
+      recent.length
+        ? h(
+            "ul",
+            { class: "recent-list" },
+            recent.map((key) => {
+              const date = new Date(`${key}T12:00:00`);
+              return h(
+                "li",
+                {},
+                h("time", {
+                  datetime: key,
+                  text: formatShortDate(date),
+                }),
+                h("span", { text: formatWeekday(date) }),
+              );
+            }),
+          )
+        : h("p", {
+            class: "recent-empty",
+            text: "还没有打卡记录。完成一次练习后，从这里回看。",
+          }),
+      h("p", {
+        class: "recent-note",
+        text: "只记录日期，不会上传。清除当前浏览器的数据会一并清除记录。",
+      }),
+    );
+  }
+
+  function buildCheckinView() {
+    const now = new Date();
+    const cursor = state.calendarCursor;
+    if (
+      cursor.getFullYear() > now.getFullYear() ||
+      (cursor.getFullYear() === now.getFullYear() && cursor.getMonth() > now.getMonth())
+    ) {
+      state.calendarCursor = startOfMonth(now);
+    }
+    const checkedToday = state.checkins.has(localDateKey());
+    const streak = calculateCurrentStreak();
+    const monthCount = monthCheckinCount(now);
+    const totalCount = state.checkins.size;
+
+    return h(
+      "div",
+      {},
+      buildPageHead({
+        eyebrow: "本地日历 · 每日记录",
+        title: "打卡",
+        subtitle:
+          "每次完成练习，就在日历上留下一个标记。这里只保存日期，记录留在当前浏览器。",
+      }),
+      h(
+        "section",
+        { class: "checkin-overview", "aria-label": "打卡概览" },
+        h(
+          "div",
+          { class: "streak-card" },
+          h("p", { class: "streak-card__label", text: "当前连续" }),
+          h(
+            "div",
+            { class: "streak-value" },
+            h("strong", {
+              "data-streak-count": true,
+              text: String(streak),
+            }),
+            h("span", { text: "天" }),
+          ),
+          h(
+            "div",
+            { class: "streak-card__status" },
+            h("span", {
+              class: `pill${checkedToday ? " pill--success" : ""}`,
+              text: checkedToday ? "今天已打卡" : "今天还没有打卡",
+            }),
+            h("span", {
+              text: checkedToday
+                ? "练习已经留在日历上。"
+                : "哪怕只听一遍，也算今天的练习。",
+            }),
+          ),
+          h(
+            "div",
+            { class: "streak-card__actions" },
+            checkedToday
+              ? h(
+                  "button",
+                  {
+                    class: "button button--cream button--small",
+                    type: "button",
+                    disabled: true,
+                  },
+                  icon("check"),
+                  "今日已打卡",
+                )
+              : h(
+                  "button",
+                  {
+                    class: "button button--cream button--small",
+                    type: "button",
+                    "data-action": "checkin-today",
+                  },
+                  "标记今天已练习",
+                ),
+            checkedToday
+              ? h(
+                  "button",
+                  {
+                    class: "text-button",
+                    type: "button",
+                    "data-action": "undo-checkin",
+                  },
+                  "撤销今天的打卡",
+                )
+              : h("a", { class: "text-button", href: "#/today" }, "去今日练习"),
+          ),
+        ),
+        h(
+          "div",
+          { class: "checkin-side" },
+          h(
+            "div",
+            {},
+            h("p", { class: "checkin-side__label", text: "练习记录" }),
+            h(
+              "div",
+              { class: "stat-row" },
+              h(
+                "div",
+                { class: "stat" },
+                h("strong", { text: String(monthCount) }),
+                h("span", { text: "本月打卡（天）" }),
+              ),
+              h(
+                "div",
+                { class: "stat" },
+                h("strong", { text: String(totalCount) }),
+                h("span", { text: "累计打卡（天）" }),
+              ),
+            ),
+          ),
+          h(
+            "p",
+            { class: "checkin-side__note" },
+            "记录只保存在当前浏览器，不会同步到其他设备。",
+          ),
+        ),
+      ),
+      h("div", { class: "checkin-grid" }, buildCalendar(), buildRecentCheckins()),
+    );
+  }
+
+  /* ------------------------------------------------------------------
+     Dialogs and forms
+     ------------------------------------------------------------------ */
+
+  let captionRequestToken = 0;
+
+  function syncDialogBodyState() {
+    const anyOpen = Boolean(document.querySelector("dialog[open]"));
+    document.body.classList.toggle("is-dialog-open", anyOpen);
+  }
+
+  function openModal(dialog) {
+    if (!dialog || dialog.open) return;
+    dialog.showModal();
+    document.body.classList.add("is-dialog-open");
+  }
+
+  function closeModal(dialog) {
+    if (dialog && dialog.open) dialog.close();
+  }
+
+  function focusFormField(field) {
+    if (!field) return;
+    window.requestAnimationFrame(() => {
+      try {
+        field.focus({ preventScroll: true });
+      } catch {
+        field.focus();
+      }
+    });
+  }
+
+  function clearFormError(errorNode, fields = []) {
+    if (errorNode) {
+      errorNode.hidden = true;
+      errorNode.textContent = "";
+    }
+    for (const field of fields) field.removeAttribute("aria-invalid");
+  }
+
+  function showFormError(errorNode, message, field = null) {
+    if (!errorNode) return;
+    errorNode.textContent = message;
+    errorNode.hidden = false;
+    if (field) {
+      field.setAttribute("aria-invalid", "true");
+      focusFormField(field);
+    }
+  }
+
+  function setButtonBusy(button, busy, busyLabel) {
+    if (!button) return;
+    if (busy) {
+      if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent;
+      button.disabled = true;
+      button.textContent = busyLabel || "请稍候…";
+    } else {
+      button.disabled = false;
+      if (button.dataset.idleLabel) {
+        button.textContent = button.dataset.idleLabel;
+        delete button.dataset.idleLabel;
+      }
+    }
+  }
+
+  function setDialogStatus(node, message) {
+    if (!node) return;
+    if (!message) {
+      node.hidden = true;
+      node.replaceChildren();
+      return;
+    }
+    node.hidden = false;
+    node.replaceChildren(
+      h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+      h("span", { text: message }),
+    );
+  }
+
+  function openSubscriptionDialog(subscriptionId = null) {
+    const subscription = subscriptionId
+      ? state.subscriptions.find((item) => item.id === subscriptionId)
+      : null;
+    if (subscriptionId && !subscription) return;
+    state.editingSubscriptionId = subscription ? subscription.id : null;
+    dom.subscriptionForm.reset();
+    dom.subscriptionName.value = subscription ? subscription.name || "" : "";
+    dom.subscriptionUrl.value = subscription ? subscription.url : "";
+    clearFormError(dom.subscriptionError, [dom.subscriptionName, dom.subscriptionUrl]);
+    dom.subscriptionDialogTitle.textContent = subscription ? "编辑订阅" : "添加订阅";
+    dom.subscriptionSubmit.textContent = subscription ? "保存修改" : "添加订阅";
+    dom.subscriptionDialogIntro.textContent = subscription
+      ? "修改显示名称或 RSS 地址。更换地址后会重新读取节目。"
+      : "填入播客的公开订阅地址。你可以随时编辑或移除它。";
+    openModal(dom.subscriptionDialog);
+    focusFormField(subscription ? dom.subscriptionName : dom.subscriptionUrl);
+  }
+
+  function handleSubscriptionSubmit(event) {
+    event.preventDefault();
+    const editingId = state.editingSubscriptionId;
+    const editing = editingId
+      ? state.subscriptions.find((subscription) => subscription.id === editingId)
+      : null;
+    clearFormError(dom.subscriptionError, [dom.subscriptionName, dom.subscriptionUrl]);
+
+    const name = dom.subscriptionName.value.trim().slice(0, 120);
+    let url;
+    try {
+      url = normalizeFeedUrl(dom.subscriptionUrl.value);
+    } catch {
+      showFormError(
+        dom.subscriptionError,
+        dom.subscriptionUrl.value.trim()
+          ? "请输入完整的 HTTP 或 HTTPS 地址。"
+          : "请填写 RSS 地址。",
+        dom.subscriptionUrl,
+      );
+      return;
+    }
+
+    const duplicate = state.subscriptions.some(
+      (subscription) => subscription.id !== editingId && subscription.url === url,
+    );
+    if (duplicate) {
+      showFormError(dom.subscriptionError, "这个 RSS 地址已经订阅过了。", dom.subscriptionUrl);
+      return;
+    }
+
+    if (editing) {
+      const originalName = editing.name;
+      const originalUrl = editing.url;
+      const urlChanged = originalUrl !== url;
+      editing.name = name;
+      editing.url = url;
+      if (!saveSubscriptions()) {
+        editing.name = originalName;
+        editing.url = originalUrl;
+        showFormError(dom.subscriptionError, "浏览器本地存储不可用，订阅没有保存。");
+        return;
+      }
+      closeModal(dom.subscriptionDialog);
+      if (urlChanged) {
+        abortFeed(editing.id);
+        state.feeds.set(editing.id, {
+          status: "loading",
+          data: null,
+          error: "",
+          slow: false,
+          controller: null,
+          requestToken: 0,
+          slowTimer: null,
+          timeoutTimer: null,
+          loadedAt: null,
+        });
+        if (state.active.feedId === editing.id) {
+          pauseAudio();
+          state.active = demo;
+          state.activeOrigin = "demo";
+        }
+      }
+      recomputeRecommendation();
+      if (state.view === "subscriptions") {
+        renderView({ preserveScroll: true, focusSelector: ".js-add-subscription" });
+      }
+      if (urlChanged) {
+        loadFeed(editing);
+      } else {
+        refreshDailyPickSlot();
+      }
+      showToast("订阅已更新。");
+      return;
+    }
+
+    const subscription = {
+      id: uid("sub"),
+      name,
+      url,
+      addedAt: new Date().toISOString(),
+    };
+    state.subscriptions.unshift(subscription);
+    if (!saveSubscriptions()) {
+      state.subscriptions.shift();
+      showFormError(dom.subscriptionError, "浏览器本地存储不可用，订阅没有保存。");
+      return;
+    }
+    state.feeds.set(subscription.id, {
+      status: "loading",
+      data: null,
+      error: "",
+      slow: false,
+      controller: null,
+      requestToken: 0,
+      slowTimer: null,
+      timeoutTimer: null,
+      loadedAt: null,
+    });
+    closeModal(dom.subscriptionDialog);
+    if (state.view === "subscriptions") {
+      renderView({ preserveScroll: true, focusSelector: ".js-add-subscription" });
+    }
+    showToast("订阅已添加，正在读取节目…");
+    loadFeed(subscription);
+  }
+
+  function openVideoDialog() {
+    dom.videoForm.reset();
+    clearFormError(dom.videoError, [dom.videoUrl, dom.videoTitle, dom.videoCaptions]);
+    openModal(dom.videoDialog);
+    focusFormField(dom.videoUrl);
+  }
+
+  async function readCaptionFile(file) {
+    if (!file) return null;
+    if (file.size > MAX_CAPTION_BYTES) {
+      throw new Error("file-too-large");
+    }
+    const text = await file.text();
+    const parsed = parseCaptionText(text, typeHintFromUrl(file.name));
+    if (!parsed.cues.length && !parsed.paragraphs.length) {
+      throw new Error("empty-captions");
+    }
+    return {
+      format: parsed.format,
+      cues: parsed.cues,
+      paragraphs: parsed.paragraphs,
+      name: file.name || "字幕文件",
+    };
+  }
+
+  async function handleVideoSubmit(event) {
+    event.preventDefault();
+    clearFormError(dom.videoError, [dom.videoUrl, dom.videoTitle, dom.videoCaptions]);
+    const youtube = parseYouTubeUrl(dom.videoUrl.value);
+    if (!youtube) {
+      showFormError(dom.videoError, "请输入有效的 YouTube 视频链接。", dom.videoUrl);
+      return;
+    }
+    if (state.videos.some((video) => video.videoId === youtube.id)) {
+      showFormError(dom.videoError, "这个视频已经添加过了。", dom.videoUrl);
+      return;
+    }
+
+    const file = dom.videoCaptions.files[0];
+    const title = dom.videoTitle.value.trim().slice(0, 160);
+    setButtonBusy(dom.videoSubmit, true, file ? "正在读取字幕…" : "正在添加…");
+
+    try {
+      let caption = null;
+      if (file) {
+        caption = await readCaptionFile(file);
+      }
+      const video = {
+        id: `video-${youtube.id}`,
+        videoId: youtube.id,
+        url: youtube.url,
+        title,
+        addedAt: new Date().toISOString(),
+      };
+      const key = `video:${youtube.id}`;
+      const previousCaption = state.captions[key];
+      state.videos.unshift(video);
+      let captionSaved = true;
+      if (caption) {
+        state.captions[key] = {
+          ...caption,
+          importedAt: new Date().toISOString(),
+        };
+        captionSaved = saveCaptions();
+      }
+      const videoSaved = saveVideos();
+      if (!videoSaved || !captionSaved) {
+        state.videos = state.videos.filter((entry) => entry.id !== video.id);
+        if (caption) {
+          if (previousCaption) state.captions[key] = previousCaption;
+          else delete state.captions[key];
+          saveCaptions();
+          saveVideos();
+        }
+        showFormError(
+          dom.videoError,
+          "浏览器本地存储不可用，视频没有保存。",
+        );
+        return;
+      }
+      closeModal(dom.videoDialog);
+      if (state.view === "subscriptions") {
+        renderView({ preserveScroll: true, focusSelector: '[data-action="add-video"]' });
+      }
+      showToast(caption ? "视频已添加，字幕也保存好了。" : "视频已添加。");
+    } catch (error) {
+      let message = "字幕文件读取失败，请换一个文件后重试。";
+      if (error && error.message === "file-too-large") {
+        message = "字幕文件太大了，请使用 4 MB 以内的文件。";
+      } else if (error && /empty-captions|unreadable/.test(String(error.message))) {
+        message = "没有识别到字幕内容，请确认文件格式。";
+      }
+      showFormError(dom.videoError, message);
+    } finally {
+      setButtonBusy(dom.videoSubmit, false);
+    }
+  }
+
+  function normalizeCaptionUrl(value) {
+    let raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) return null;
+    if (raw.startsWith("/") && !raw.startsWith("//")) {
+      return new URL(raw, window.location.href).href;
+    }
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = `https://${raw}`;
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchTextUrl(url) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: "text/vtt,text/plain,application/x-subrip,*/*" },
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error(`http-${response.status}`);
+      const contentType = (response.headers.get("content-type") || "").toLowerCase();
+      const text = await response.text();
+      if (contentType.includes("text/html") || /^\s*<!doctype html/i.test(text)) {
+        throw new Error("not-captions");
+      }
+      if (!text.trim()) throw new Error("empty-captions");
+      return { text, type: typeHintFromUrl(url) };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  async function fetchUserCaption(url) {
+    const localOrigin = new URL(url).origin === window.location.origin;
+    if (localOrigin) return fetchTextUrl(url);
+
+    let lastError = null;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 20000);
+    try {
+      const payload = await fetchJson(`/api/transcript?url=${encodeURIComponent(url)}`, {
+        signal: controller.signal,
+      });
+      if (typeof payload.text !== "string" || !payload.text.trim()) {
+        throw new Error("empty-captions");
+      }
+      return { text: payload.text, type: payload.type || typeHintFromUrl(url) };
+    } catch (error) {
+      lastError = error;
+    } finally {
+      window.clearTimeout(timer);
+    }
+
+    try {
+      return await fetchTextUrl(url);
+    } catch (error) {
+      throw lastError || error;
+    }
+  }
+
+  function openCaptionDialog(practice) {
+    if (!practice || !practice.key) return;
+    state.captionTarget = practice;
+    captionRequestToken += 1;
+    dom.captionsForm.reset();
+    clearFormError(dom.captionsError, [dom.captionsFile, dom.captionsUrl]);
+    setDialogStatus(dom.captionsStatus, "");
+    dom.captionsContext.textContent = `为「${practice.title}」导入字幕。文件与地址二选一即可。`;
+    const existing = state.captions[practice.key];
+    dom.captionsExisting.hidden = !existing;
+    dom.captionsExisting.textContent = existing
+      ? "这条内容已经有一份导入字幕。保存新字幕后会替换原来的文件。"
+      : "";
+    dom.captionsSubmit.textContent = "保存字幕";
+    openModal(dom.captionsDialog);
+    focusFormField(dom.captionsFile);
+  }
+
+  async function handleCaptionsSubmit(event) {
+    event.preventDefault();
+    const practice = state.captionTarget;
+    if (!practice) {
+      closeModal(dom.captionsDialog);
+      return;
+    }
+    const token = captionRequestToken;
+    clearFormError(dom.captionsError, [dom.captionsFile, dom.captionsUrl]);
+    const file = dom.captionsFile.files[0];
+    const rawUrl = dom.captionsUrl.value.trim();
+
+    if (!file && !rawUrl) {
+      showFormError(dom.captionsError, "请选择一个字幕文件，或填写字幕地址。");
+      return;
+    }
+
+    setButtonBusy(dom.captionsSubmit, true, "正在读取字幕…");
+    setDialogStatus(dom.captionsStatus, "正在读取字幕…");
+
+    try {
+      let parsed;
+      let name;
+      if (file) {
+        if (file.size > MAX_CAPTION_BYTES) throw new Error("file-too-large");
+        const text = await file.text();
+        parsed = parseCaptionText(text, typeHintFromUrl(file.name));
+        name = file.name || "字幕文件";
+      } else {
+        const url = normalizeCaptionUrl(rawUrl);
+        if (!url) throw new Error("invalid-url");
+        const payload = await fetchUserCaption(url);
+        if (token !== captionRequestToken || !dom.captionsDialog.open) return;
+        parsed = parseCaptionText(payload.text, payload.type);
+        name = file && file.name ? file.name : hostOf(url) || "字幕地址";
+      }
+      if (token !== captionRequestToken || !dom.captionsDialog.open) return;
+      if (!parsed.cues.length && !parsed.paragraphs.length) {
+        throw new Error("empty-captions");
+      }
+
+      const previous = state.captions[practice.key];
+      const imported = {
+        format: parsed.format,
+        cues: parsed.cues,
+        paragraphs: parsed.paragraphs,
+        name,
+        importedAt: new Date().toISOString(),
+      };
+      state.captions[practice.key] = imported;
+      if (!saveCaptions()) {
+        if (previous) state.captions[practice.key] = previous;
+        else delete state.captions[practice.key];
+        throw new Error("storage");
+      }
+      state.transcriptRecords.delete(practice.key);
+      if (state.active.key === practice.key) {
+        const record = transcriptRecordFor(practice);
+        applyImportedCaptionToRecord(record, imported);
+      }
+      closeModal(dom.captionsDialog);
+      if (state.view === "today" && state.active.key === practice.key) {
+        refreshTranscriptPanel();
+      } else if (state.view === "subscriptions") {
+        renderView({ preserveScroll: true });
+      }
+      showToast("字幕已导入。");
+    } catch (error) {
+      let message = "字幕没有读取成功，请稍后重试。";
+      if (error && error.message === "file-too-large") {
+        message = "字幕文件太大了，请使用 4 MB 以内的文件。";
+      } else if (error && error.message === "invalid-url") {
+        message = "请输入完整的 HTTP 或 HTTPS 地址。";
+      } else if (error && error.message === "storage") {
+        message = "浏览器没有足够的空间保存这份字幕。请尝试更短的字幕文件。";
+      } else if (error && /empty-captions|unreadable/.test(String(error.message))) {
+        message = "没有识别到字幕内容。请确认这是 .vtt、.srt 或 .txt 字幕。";
+      } else if (
+        error &&
+        (error.name === "AbortError" || error.message === "network" || error instanceof TypeError)
+      ) {
+        message = "字幕地址暂时无法读取，请检查网络、地址，或改用本地文件。";
+      }
+      showFormError(dom.captionsError, message);
+      setDialogStatus(dom.captionsStatus, "");
+    } finally {
+      setButtonBusy(dom.captionsSubmit, false);
+      if (dom.captionsDialog.open) {
+        setDialogStatus(dom.captionsStatus, "");
+      }
+    }
+  }
+
+  function askConfirm({ title, message, confirmLabel = "确认移除" }) {
+    return new Promise((resolve) => {
+      if (confirmResolver) {
+        confirmResolver(false);
+        confirmResolver = null;
+      }
+      confirmResolver = resolve;
+      dom.confirmTitle.textContent = title;
+      dom.confirmMessage.textContent = message;
+      dom.confirmSubmit.textContent = confirmLabel;
+      openModal(dom.confirmDialog);
+      window.requestAnimationFrame(() => {
+        const cancel = dom.confirmDialog.querySelector("[data-close-dialog]");
+        if (cancel) focusWithoutScroll(cancel);
+      });
+    });
+  }
+
+  async function removeSubscription(subscriptionId) {
+    const subscription = state.subscriptions.find((item) => item.id === subscriptionId);
+    if (!subscription) return;
+    const name = displayNameOfSubscription(subscription);
+    const confirmed = await askConfirm({
+      title: "移除这个订阅？",
+      message: `「${name}」会从当前浏览器的订阅列表移除；已经导入的字幕和打卡记录不会受影响。`,
+      confirmLabel: "移除订阅",
+    });
+    if (!confirmed) return;
+
+    abortFeed(subscription.id);
+    const previousSubscriptions = [...state.subscriptions];
+    const previousFeed = state.feeds.get(subscriptionId);
+    state.subscriptions = state.subscriptions.filter((item) => item.id !== subscriptionId);
+    state.feeds.delete(subscriptionId);
+    if (state.activeFeedId === subscriptionId) state.activeFeedId = null;
+    const activeRemoved = state.active.feedId === subscriptionId;
+    if (activeRemoved) {
+      pauseAudio();
+      state.active = demo;
+      state.activeOrigin = "demo";
+      lastActiveCueIndex = -1;
+    }
+    if (!saveSubscriptions()) {
+      state.subscriptions = previousSubscriptions;
+      if (previousFeed) state.feeds.set(subscriptionId, previousFeed);
+      showToast("订阅没有移除，请稍后再试。", { tone: "error" });
+      return;
+    }
+    recomputeRecommendation();
+    if (state.view === "subscriptions") {
+      renderView({ preserveScroll: true, focusSelector: ".js-add-subscription" });
+    }
+    showToast("订阅已移除。");
+  }
+
+  async function removeVideo(videoIndex) {
+    const video = state.videos[videoIndex];
+    if (!video) return;
+    const practice = practiceFromVideo(video);
+    const confirmed = await askConfirm({
+      title: "移除这个视频？",
+      message: `「${video.title || "YouTube 视频"}」会从当前浏览器移除。已导入的字幕会保留，重新添加同一视频时可以继续使用。`,
+      confirmLabel: "移除视频",
+    });
+    if (!confirmed) return;
+    const previousVideos = [...state.videos];
+    state.videos = state.videos.filter((item) => item.id !== video.id);
+    const activeRemoved = state.active.key === practice.key;
+    if (activeRemoved) {
+      pauseAudio();
+      state.active = demo;
+      state.activeOrigin = "demo";
+      lastActiveCueIndex = -1;
+    }
+    if (!saveVideos()) {
+      state.videos = previousVideos;
+      showToast("视频没有移除，请稍后再试。", { tone: "error" });
+      return;
+    }
+    if (state.view === "subscriptions") {
+      renderView({ preserveScroll: true, focusSelector: '[data-action="add-video"]' });
+    }
+    showToast("视频已移除。");
+  }
+
+  function removeImportedCaptions() {
+    const practice = state.active;
+    if (!practice || !state.captions[practice.key]) return;
+    const previous = state.captions[practice.key];
+    delete state.captions[practice.key];
+    if (!saveCaptions()) {
+      state.captions[practice.key] = previous;
+      showToast("没有移除字幕，请稍后再试。", { tone: "error" });
+      return;
+    }
+    state.transcriptRecords.delete(practice.key);
+    state.desktop.ignoredSaved.delete(desktopIdForPractice(practice));
+    ensureTranscript(practice);
+    if (state.desktop.available) void ensureDesktopSavedTranscript(practice, { force: true });
+    refreshTranscriptPanel();
+    showToast("已移除导入的字幕。");
+  }
+
+  function handleDesktopActionClick(event) {
+    const trigger = event.target.closest("[data-desktop-action]");
+    if (!trigger || trigger.disabled || trigger.getAttribute("aria-disabled") === "true") return;
+    const action = trigger.dataset.desktopAction;
+    if (!action) return;
+    event.preventDefault();
+    switch (action) {
+      case "open-settings":
+        openDesktopSettings();
+        break;
+      case "retry-models":
+        void loadDesktopModels();
+        break;
+      case "download-model":
+        void downloadDesktopModel(trigger.dataset.id);
+        break;
+      case "generate":
+        void generateDesktopTranscript(state.active);
+        break;
+      case "cancel-generation":
+        cancelDesktopGeneration();
+        break;
+      case "preview-draft": {
+        const draft = desktopDraftFor(state.active);
+        if (draft) openDesktopPreview(draft);
+        break;
+      }
+      case "use-official":
+        useOfficialTranscriptForActive();
+        break;
+      default:
+        break;
+    }
+  }
+
+  function handleDesktopChange(event) {
+    const target = event.target;
+    if (!target) return;
+    if (target.matches("[data-desktop-model-select]") || target.matches("[data-desktop-model-radio]")) {
+      selectDesktopModel(target.value);
+    }
+  }
+
+  function bindDialogInfrastructure() {
+    const dialogs = $all("dialog");
+    for (const dialog of dialogs) {
+      dialog.addEventListener("close", () => {
+        syncDialogBodyState();
+      });
+      dialog.addEventListener("click", (event) => {
+        if (event.target === dialog) closeModal(dialog);
+      });
+    }
+
+    document.addEventListener("click", (event) => {
+      const closeButton = event.target.closest("[data-close-dialog]");
+      if (!closeButton) return;
+      const dialog = document.getElementById(closeButton.dataset.closeDialog);
+      if (dialog) closeModal(dialog);
+    });
+
+    dom.subscriptionForm.addEventListener("submit", handleSubscriptionSubmit);
+    dom.videoForm.addEventListener("submit", handleVideoSubmit);
+    dom.captionsForm.addEventListener("submit", handleCaptionsSubmit);
+
+    dom.subscriptionDialog.addEventListener("close", () => {
+      state.editingSubscriptionId = null;
+    });
+
+    dom.captionsDialog.addEventListener("close", () => {
+      captionRequestToken += 1;
+      state.captionTarget = null;
+      setDialogStatus(dom.captionsStatus, "");
+    });
+
+    dom.confirmSubmit.addEventListener("click", () => {
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      closeModal(dom.confirmDialog);
+      if (resolve) resolve(true);
+    });
+
+    dom.confirmDialog.addEventListener("close", () => {
+      if (confirmResolver) {
+        const resolve = confirmResolver;
+        confirmResolver = null;
+        resolve(false);
+      }
+    });
+
+    dom.captionsDialog.addEventListener("cancel", () => {
+      captionRequestToken += 1;
+    });
+
+    if (dom.desktopSettingsDialog) {
+      dom.webdavSave?.addEventListener("click", () => {
+        void saveWebdavSettings();
+      });
+      dom.webdavTest?.addEventListener("click", () => {
+        void testWebdavConnection();
+      });
+      dom.webdavSync?.addEventListener("click", () => {
+        void syncWebdavTranscripts();
+      });
+      for (const field of [dom.webdavUrl, dom.webdavUsername, dom.webdavPassword]) {
+        field?.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          void saveWebdavSettings();
+        });
+      }
+    }
+
+    if (dom.desktopPreviewDialog) {
+      dom.previewSave?.addEventListener("click", () => {
+        void saveDesktopPreview();
+      });
+      dom.previewList?.addEventListener("click", (event) => {
+        const cue = event.target.closest("[data-preview-time]");
+        if (!cue) return;
+        seekDesktopPreviewCue(cue.dataset.previewTime);
+      });
+      dom.desktopPreviewDialog.addEventListener("close", () => {
+        const preview = state.desktop.preview;
+        state.desktop.preview = null;
+        if (preview && !preview.saved) {
+          state.desktop.drafts.delete(preview.draft.id);
+          refreshDesktopSurfaces();
+          showToast("已取消，生成的字幕没有保存。");
+        }
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------
+     Toast and view events
+     ------------------------------------------------------------------ */
+
+  function showToast(message, options = {}) {
+    if (!dom.toast) return;
+    const duration = Number.isFinite(options.duration) ? options.duration : 3600;
+    dom.toast.textContent = message;
+    dom.toast.classList.toggle("is-error", options.tone === "error");
+    dom.toast.hidden = false;
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      dom.toast.hidden = true;
+    }, duration);
+  }
+
+  function refreshAfterFeedListChange() {
+    if (state.view !== "subscriptions") return;
+    renderView({ preserveScroll: true });
+  }
+
+  function handleViewInput(event) {
+    if (event.target.matches('[data-player-progress]')) {
+      seekFromRange(event.target.value);
+    }
+  }
+
+  function handleCalendarMove(direction) {
+    if (!Number.isInteger(direction) || direction === 0) return;
+    const now = new Date();
+    let next = addMonths(state.calendarCursor, direction);
+    if (next > startOfMonth(now)) next = startOfMonth(now);
+    if (isSameMonth(next, state.calendarCursor)) return;
+    state.calendarCursor = next;
+    renderView({ preserveScroll: true, focusSelector: ".calendar-head h2" });
+  }
+
+  function showMoreEpisodesForActiveFeed() {
+    const subscription = state.subscriptions.find((item) => item.id === state.activeFeedId);
+    if (!subscription) return;
+    const current = state.episodeLimits.get(subscription.id) || EPISODE_BATCH;
+    state.episodeLimits.set(subscription.id, current + EPISODE_BATCH);
+    renderView({ preserveScroll: true });
+    window.requestAnimationFrame(() => {
+      const more = $(".show-more");
+      if (more) {
+        focusWithoutScroll(more);
+        return;
+      }
+      const heading = $("#episode-list-title");
+      if (heading) {
+        heading.tabIndex = -1;
+        focusWithoutScroll(heading);
+      }
+    });
+  }
+
+  function handleViewClick(event) {
+    const trigger = event.target.closest("[data-action]");
+    if (!trigger || !dom.view.contains(trigger)) return;
+    if (trigger.disabled || trigger.getAttribute("aria-disabled") === "true") return;
+    const action = trigger.dataset.action;
+    if (!action) return;
+    event.preventDefault();
+
+    switch (action) {
+      case "open-add-subscription":
+        openSubscriptionDialog();
+        break;
+      case "edit-subscription": {
+        const subscription = state.subscriptions.find(
+          (item) => item.id === trigger.dataset.id,
+        );
+        if (subscription) openSubscriptionDialog(subscription.id);
+        break;
+      }
+      case "remove-subscription":
+        void removeSubscription(trigger.dataset.id);
+        break;
+      case "retry-feed":
+        retryFeed(trigger.dataset.id);
+        break;
+      case "refresh-feed":
+        retryFeed(trigger.dataset.id);
+        break;
+      case "open-feed":
+        state.activeFeedId = trigger.dataset.id;
+        renderView({ preserveScroll: false });
+        window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+        window.requestAnimationFrame(() => {
+          const heading = $(".feed-detail .detail-title") || $(".page-head h1");
+          if (heading) {
+            if (!heading.hasAttribute("tabindex")) heading.tabIndex = -1;
+            focusWithoutScroll(heading);
+          }
+        });
+        break;
+      case "back-feeds":
+        state.activeFeedId = null;
+        renderView({ preserveScroll: false });
+        window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+        window.requestAnimationFrame(() => {
+          const heading = $(".page-head h1");
+          if (heading) focusWithoutScroll(heading);
+        });
+        break;
+      case "show-more-episodes":
+        showMoreEpisodesForActiveFeed();
+        break;
+      case "use-episode": {
+        const subscription = state.subscriptions.find(
+          (item) => item.id === state.activeFeedId,
+        );
+        if (!subscription) break;
+        const episodes = sortedEpisodesFor(subscription.id);
+        const episode = episodes[Number(trigger.dataset.index)];
+        const record = state.feeds.get(subscription.id);
+        if (!episode || !record || record.status !== "ready") break;
+        const practice = practiceFromEpisode(subscription, record.data, episode);
+        activatePractice(practice, "library");
+        showToast("已载入今日练习。");
+        break;
+      }
+      case "use-video": {
+        const video = state.videos[Number(trigger.dataset.index)];
+        if (!video) break;
+        activatePractice(practiceFromVideo(video), "library");
+        showToast("已载入视频精听。");
+        break;
+      }
+      case "add-video":
+        openVideoDialog();
+        break;
+      case "open-video-captions": {
+        const video = state.videos[Number(trigger.dataset.index)];
+        if (video) openCaptionDialog(practiceFromVideo(video));
+        break;
+      }
+      case "remove-video":
+        void removeVideo(Number(trigger.dataset.index));
+        break;
+      case "use-recommendation":
+        if (state.recommendation) {
+          activatePractice(state.recommendation.practice, "recommendation");
+          showToast("已载入今日推荐。");
+        }
+        break;
+      case "use-demo":
+        activateDemo();
+        break;
+      case "open-captions":
+        openCaptionDialog(state.active);
+        break;
+      case "remove-imported-captions":
+        removeImportedCaptions();
+        break;
+      case "retry-transcript":
+        retryTranscriptForActive();
+        break;
+      case "toggle-captions":
+        toggleCaptionsVisibility(trigger);
+        break;
+      case "toggle-follow":
+        toggleFollowTranscript();
+        break;
+      case "seek-cue":
+        seekToCueIndex(Number(trigger.dataset.index));
+        break;
+      case "toggle-play":
+        toggleAudioPlayback();
+        break;
+      case "skip-back":
+        skipAudioBy(-10);
+        break;
+      case "skip-forward":
+        skipAudioBy(10);
+        break;
+      case "replay-cue":
+        replayCue();
+        break;
+      case "set-speed":
+        setPlaybackRate(Number(trigger.dataset.rate));
+        break;
+      case "checkin-today":
+        toggleTodayCheckin(true);
+        break;
+      case "undo-checkin":
+        toggleTodayCheckin(false);
+        break;
+      case "calendar-prev":
+        handleCalendarMove(-1);
+        break;
+      case "calendar-next":
+        handleCalendarMove(1);
+        break;
+      default:
+        break;
+    }
+  }
+
+  /* ------------------------------------------------------------------
+     DOM cache, listeners and boot
+     ------------------------------------------------------------------ */
+
+  function cacheDom() {
+    dom = {
+      view: document.getElementById("view"),
+      main: document.getElementById("main"),
+      audio: document.getElementById("audio"),
+      toast: document.getElementById("toast"),
+      mini: document.getElementById("mini-player"),
+      miniCover: document.getElementById("mini-cover"),
+      miniFallback: $(".mini-player__fallback"),
+      miniTitle: document.getElementById("mini-title"),
+      miniProgress: document.getElementById("mini-progress"),
+      miniToggle: document.getElementById("mini-toggle"),
+      subscriptionDialog: document.getElementById("subscription-dialog"),
+      subscriptionForm: document.getElementById("subscription-form"),
+      subscriptionDialogTitle: document.getElementById("subscription-dialog-title"),
+      subscriptionDialogIntro: document.getElementById("subscription-dialog-intro"),
+      subscriptionName: document.getElementById("subscription-name"),
+      subscriptionUrl: document.getElementById("subscription-url"),
+      subscriptionError: document.getElementById("subscription-error"),
+      subscriptionSubmit: document.getElementById("subscription-submit"),
+      videoDialog: document.getElementById("video-dialog"),
+      videoForm: document.getElementById("video-form"),
+      videoUrl: document.getElementById("video-url"),
+      videoTitle: document.getElementById("video-title"),
+      videoCaptions: document.getElementById("video-captions"),
+      videoError: document.getElementById("video-error"),
+      videoSubmit: document.getElementById("video-submit"),
+      captionsDialog: document.getElementById("captions-dialog"),
+      captionsForm: document.getElementById("captions-form"),
+      captionsContext: document.getElementById("captions-context"),
+      captionsFile: document.getElementById("captions-file"),
+      captionsUrl: document.getElementById("captions-url"),
+      captionsExisting: document.getElementById("captions-existing"),
+      captionsError: document.getElementById("captions-error"),
+      captionsStatus: document.getElementById("captions-status"),
+      captionsSubmit: document.getElementById("captions-submit"),
+      confirmDialog: document.getElementById("confirm-dialog"),
+      confirmTitle: document.getElementById("confirm-title"),
+      confirmMessage: document.getElementById("confirm-message"),
+      confirmSubmit: document.getElementById("confirm-submit"),
+      desktopSettingsDialog: document.getElementById("desktop-settings-dialog"),
+      desktopSettingsForm: document.getElementById("desktop-settings-form"),
+      desktopModelList: document.getElementById("desktop-model-list"),
+      desktopModelSummary: document.getElementById("desktop-model-summary"),
+      webdavUrl: document.getElementById("desktop-webdav-url"),
+      webdavUsername: document.getElementById("desktop-webdav-username"),
+      webdavPassword: document.getElementById("desktop-webdav-password"),
+      webdavEnabled: document.getElementById("desktop-webdav-enabled"),
+      webdavSave: document.getElementById("desktop-webdav-save"),
+      webdavTest: document.getElementById("desktop-webdav-test"),
+      webdavSync: document.getElementById("desktop-webdav-sync"),
+      webdavFeedback: document.getElementById("desktop-webdav-feedback"),
+      webdavSummary: document.getElementById("desktop-webdav-summary"),
+      desktopPreviewDialog: document.getElementById("desktop-preview-dialog"),
+      previewTitle: document.getElementById("desktop-preview-title"),
+      previewMeta: document.getElementById("desktop-preview-meta"),
+      previewNote: document.getElementById("desktop-preview-note"),
+      previewList: document.getElementById("desktop-preview-list"),
+      previewError: document.getElementById("desktop-preview-error"),
+      previewStatus: document.getElementById("desktop-preview-status"),
+      previewSave: document.getElementById("desktop-preview-save"),
+    };
+    audio = dom.audio;
+  }
+
+  function bindAppEvents() {
+    window.addEventListener("hashchange", () => handleRouteChange());
+    dom.view.addEventListener("click", handleViewClick);
+    dom.view.addEventListener("input", handleViewInput);
+    document.addEventListener("click", handleDesktopActionClick);
+    document.addEventListener("change", handleDesktopChange);
+
+    dom.miniToggle.addEventListener("click", () => {
+      if (!audioMatchesActive()) return;
+      toggleAudioPlayback();
+    });
+
+    bindDialogInfrastructure();
+  }
+
+  function initApp() {
+    cacheDom();
+    initStorage();
+    state.active = demo;
+    state.activeOrigin = "demo";
+    setupAudioEvents();
+    bindAppEvents();
+    initDesktop();
+
+    const rawRoute = window.location.hash.replace(/^#\/?/, "").trim();
+    if (!ROUTES.includes(rawRoute)) {
+      window.history.replaceState(null, "", "#/today");
+    }
+    state.view = ROUTES.includes(rawRoute) ? rawRoute : "today";
+    if (state.view === "checkin") {
+      state.calendarCursor = startOfMonth(new Date());
+    }
+
+    updateNavigation();
+    updateAllStreakLabels();
+    renderView({ preserveScroll: false });
+    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+    loadAllFeeds();
+
+    if (!state.storageOk) {
+      showToast("当前浏览器不能保存本地记录，刷新后更改可能丢失。", {
+        tone: "error",
+        duration: 6000,
+      });
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initApp, { once: true });
+  } else {
+    initApp();
+  }
+})();

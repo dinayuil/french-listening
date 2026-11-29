@@ -1,0 +1,55 @@
+{
+  "name": "french-listening",
+  "version": "0.1.0",
+  "description": "French listening practice with local transcription and WebDAV subtitle sync",
+  "author": "écoute contributors",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.mjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "desktop:prepare": "node desktop/prepare-vibe.mjs",
+    "desktop": "npm run desktop:prepare && node node_modules/electron/install.js && electron .",
+    "desktop:build": "npm run desktop:prepare && electron-builder --win nsis --x64 --publish never"
+  },
+  "dependencies": {
+    "fast-xml-parser": "5.12.1",
+    "ipaddr.js": "2.5.0"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "app.ecoute.frenchlistening",
+    "productName": "Ecoute",
+    "artifactName": "Ecoute-${version}-Windows-${arch}-Setup.${ext}",
+    "files": [
+      "desktop/*.mjs",
+      "desktop/preload.cjs",
+      "desktop/ecoute.ico",
+      "lib/**",
+      "public/**",
+      "server.mjs",
+      "package.json",
+      "!desktop/prepare-vibe.mjs",
+      "!desktop/*.test.mjs"
+    ],
+    "extraResources": [
+      { "from": "build/vibe", "to": "vibe" },
+      { "from": "public/demo-fr.mp3", "to": "demo-fr.mp3" }
+    ],
+    "win": {
+      "icon": "desktop/ecoute.ico",
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "installerIcon": "desktop/ecoute.ico"
+    }
+  }
+}

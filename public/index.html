@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f2ecdf">
+  <meta name="description" content="écoute. 是一个法语听力练习网页：收听法语播客与视频，配合字幕逐句精听，每天打卡。">
+  <title>今日练习 · écoute.</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%231d1a16'/%3E%3Ctext x='32' y='45' font-family='Georgia,serif' font-style='italic' font-size='38' fill='%23f2ecdf' text-anchor='middle'%3E%C3%A9%3C/text%3E%3Ccircle cx='51' cy='18' r='4' fill='%23a8422c'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..600&family=Manrope:wght@400;500;600;700&family=Noto+Serif+SC:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.8 5.3a.8.8 0 0 1 1.2-.7l11 6.7a.8.8 0 0 1 0 1.4l-11 6.7a.8.8 0 0 1-1.2-.7z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6.5 5h3.2v14H6.5zM14.3 5h3.2v14h-3.2z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-rewind" viewBox="0 0 24 24"><path d="M4.7 9.2A8.1 8.1 0 1 1 4 14"/><path d="M4.7 4.8v4.4h4.4"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="M19.3 9.2A8.1 8.1 0 1 0 20 14"/><path d="M19.3 4.8v4.4h-4.4"/></symbol>
+    <symbol id="i-captions" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.2"/><path d="M10.2 10.2a2.2 2.2 0 1 0 0 3.6M17.2 10.2a2.2 2.2 0 1 0 0 3.6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8.6 8.6"/><path d="M18 14.5V19a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.8h6V7M6.5 7l.8 12.2a1 1 0 0 0 1 .8h7.4a1 1 0 0 0 1-.8L17.5 7M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 20 4.2-1 10.6-10.6a2.1 2.1 0 0 0-3-3L5.2 16zM13.9 6.3l3 3M4 20h5"/></symbol>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9.5 5 7 7-7 7"/></symbol>
+    <symbol id="i-rss" viewBox="0 0 24 24"><circle cx="6.2" cy="17.8" r="1.5" fill="currentColor" stroke="none"/><path d="M5 11a8 8 0 0 1 8 8M5 4.8a14.2 14.2 0 0 1 14.2 14.2"/></symbol>
+    <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M4.2 13.2v-1.4a7.8 7.8 0 0 1 15.6 0v1.4"/><path d="M4.2 13.2h2.9v6H5.7a1.5 1.5 0 0 1-1.5-1.5zM19.8 13.2h-2.9v6h1.4a1.5 1.5 0 0 0 1.5-1.5z"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="15" rx="1.5"/><path d="M8 3.5v4M16 3.5v4M3.5 10.5h17"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 10.5A7.7 7.7 0 1 0 20 15"/><path d="M19.5 4.5v6h-6"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.2v6M12 16.6v.2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M9.5 14.5 14.5 9.5"/><path d="M7.3 16.7 5.6 18.4a3.1 3.1 0 0 1-4.3-4.3l2.8-2.8a3.1 3.1 0 0 1 4.4 0M16.7 7.3l1.7-1.7a3.1 3.1 0 0 1 4.3 4.3l-2.8 2.8a3.1 3.1 0 0 1-4.4 0" transform="translate(0.2)"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-follow" viewBox="0 0 24 24"><path d="M4 6h9M4 12h6M4 18h9"/><path d="m16 10 4 3-4 3z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M17 3.8 20.3 7 17 10.2"/><path d="M4 12V9.2a2.2 2.2 0 0 1 2.2-2.2H19"/><path d="M7 20.2 3.7 17 7 13.8"/><path d="M20 12v2.8a2.2 2.2 0 0 1-2.2 2.2H5"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12.5" rx="1.6"/><path d="M9 20.5h6M12 17v3.5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10.5M8 11l4 4 4-4"/><path d="M4.5 17.5v1a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-1"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.2 18.5a4.2 4.2 0 0 1-.5-8.4 5.6 5.6 0 0 1 10.7-1.3 3.9 3.9 0 0 1 .3 9.7"/><path d="M12 12v6M9.3 15.3 12 18l2.7-2.7"/></symbol>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#/today" aria-label="écoute. 今日练习">
+        <span class="brand__word">écoute<span class="brand__dot">.</span></span>
+        <span class="brand__sub">法语听力日课</span>
+      </a>
+
+      <nav class="side-nav" aria-label="主导航">
+        <a class="side-nav__link" href="#/today" data-nav="today">
+          <span class="side-nav__label">今日练习</span>
+          <span class="side-nav__line" aria-hidden="true"></span>
+        </a>
+        <a class="side-nav__link" href="#/subscriptions" data-nav="subscriptions">
+          <span class="side-nav__label">订阅节目</span>
+          <span class="side-nav__line" aria-hidden="true"></span>
+        </a>
+        <a class="side-nav__link" href="#/checkin" data-nav="checkin">
+          <span class="side-nav__label">打卡</span>
+          <span class="side-nav__line" aria-hidden="true"></span>
+        </a>
+      </nav>
+
+      <div class="sidebar__foot">
+        <a class="sidebar-streak" href="#/checkin">
+          <span class="sidebar-streak__label">连续打卡</span>
+          <span class="sidebar-streak__value"><strong data-streak-count>0</strong> 天</span>
+        </a>
+        <div class="desktop-sidebar" data-desktop-sidebar hidden>
+          <div class="desktop-sidebar__status">
+            <span class="desktop-sidebar__dot" aria-hidden="true"></span>
+            <span class="desktop-sidebar__text">
+              <span class="desktop-sidebar__label" data-desktop-sidebar-model>本机转录</span>
+              <span class="desktop-sidebar__detail" data-desktop-sidebar-status>正在读取…</span>
+            </span>
+          </div>
+          <button
+            class="desktop-sidebar__settings"
+            type="button"
+            data-desktop-action="open-settings"
+            aria-label="打开本机转录与同步设置"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+            <span>设置</span>
+          </button>
+        </div>
+        <p class="sidebar__note" data-sidebar-note>订阅与打卡记录<br>只保存在当前浏览器上。</p>
+      </div>
+    </aside>
+
+    <div class="app-column">
+      <header class="mobile-header">
+        <a class="brand brand--mobile" href="#/today" aria-label="écoute. 今日练习">
+          <span class="brand__word">écoute<span class="brand__dot">.</span></span>
+          <span class="brand__sub">法语听力日课</span>
+        </a>
+        <a class="mobile-streak" href="#/checkin">
+          <strong data-streak-count>0</strong>
+          <span>天</span>
+        </a>
+      </header>
+
+      <main id="main" class="page" tabindex="-1">
+        <div id="view" class="view"></div>
+      </main>
+    </div>
+  </div>
+
+  <nav class="mobile-nav" aria-label="移动导航">
+    <a href="#/today" data-nav="today">
+      <svg class="icon" aria-hidden="true"><use href="#i-headphones"></use></svg>
+      <span>今日</span>
+    </a>
+    <a href="#/subscriptions" data-nav="subscriptions">
+      <svg class="icon" aria-hidden="true"><use href="#i-rss"></use></svg>
+      <span>订阅</span>
+    </a>
+    <a href="#/checkin" data-nav="checkin">
+      <svg class="icon" aria-hidden="true"><use href="#i-calendar"></use></svg>
+      <span>打卡</span>
+    </a>
+  </nav>
+
+  <div class="mini-player" id="mini-player" hidden aria-label="正在播放">
+    <div class="mini-player__art">
+      <img id="mini-cover" alt="" width="48" height="48">
+      <span class="mini-player__fallback" aria-hidden="true">é</span>
+    </div>
+    <div class="mini-player__body">
+      <p class="mini-player__eyebrow">正在听</p>
+      <p class="mini-player__title" id="mini-title"></p>
+      <div class="mini-player__track" aria-hidden="true"><span id="mini-progress"></span></div>
+    </div>
+    <button class="mini-player__toggle" id="mini-toggle" type="button" aria-label="播放">
+      <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>
+    </button>
+    <a class="mini-player__return" href="#/today" aria-label="回到今日练习">
+      <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+    </a>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <audio id="audio" preload="metadata"></audio>
+
+  <dialog class="dialog" id="subscription-dialog" aria-labelledby="subscription-dialog-title">
+    <form id="subscription-form" class="dialog__form" novalidate>
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">RSS</p>
+          <h2 id="subscription-dialog-title">添加订阅</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="subscription-dialog" aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="dialog__intro" id="subscription-dialog-intro">填入播客的公开订阅地址。你可以随时编辑或移除它。</p>
+
+      <div class="field">
+        <label for="subscription-name">显示名称 <span class="field__optional">可选</span></label>
+        <input id="subscription-name" name="name" type="text" maxlength="120" autocomplete="off" placeholder="例如：InnerFrench">
+      </div>
+
+      <div class="field">
+        <label for="subscription-url">RSS 地址</label>
+        <input id="subscription-url" name="url" type="text" inputmode="url" autocomplete="url" spellcheck="false" required aria-describedby="subscription-help">
+        <p class="field__help" id="subscription-help">公开的 RSS 播客订阅地址。添加后可以随时编辑或移除。</p>
+      </div>
+
+      <p class="form-error" id="subscription-error" role="alert" hidden></p>
+
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="subscription-dialog">取消</button>
+        <button class="button button--primary" type="submit" id="subscription-submit">添加订阅</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="video-dialog" aria-labelledby="video-dialog-title">
+    <form id="video-form" class="dialog__form" novalidate>
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">YouTube</p>
+          <h2 id="video-dialog-title">添加视频精听</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="video-dialog" aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="dialog__intro">粘贴 YouTube 链接。视频使用官方嵌入播放器，字幕需要手动导入。</p>
+
+      <div class="field">
+        <label for="video-url">YouTube 链接</label>
+        <input id="video-url" name="url" type="text" inputmode="url" autocomplete="url" spellcheck="false" required placeholder="https://www.youtube.com/watch?v=…">
+      </div>
+
+      <div class="field">
+        <label for="video-title">标题 <span class="field__optional">可选</span></label>
+        <input id="video-title" name="title" type="text" maxlength="160" autocomplete="off" placeholder="方便你以后找到它">
+      </div>
+
+      <div class="field">
+        <label for="video-captions">字幕文件 <span class="field__optional">可选</span></label>
+        <input id="video-captions" name="captions" type="file" accept=".vtt,.srt,.txt,text/vtt,application/x-subrip,text/plain">
+        <p class="field__help">支持 .vtt、.srt 和 .txt。YouTube 的字幕受登录与版权限制，不能直接读取；保存好字幕文件后在这里导入即可。</p>
+      </div>
+
+      <p class="form-error" id="video-error" role="alert" hidden></p>
+
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="video-dialog">取消</button>
+        <button class="button button--primary" type="submit" id="video-submit">添加视频</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog class="dialog" id="captions-dialog" aria-labelledby="captions-dialog-title">
+    <form id="captions-form" class="dialog__form" novalidate>
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">字幕</p>
+          <h2 id="captions-dialog-title">导入字幕</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="captions-dialog" aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="dialog__intro" id="captions-context"></p>
+
+      <div class="field">
+        <label for="captions-file">字幕文件</label>
+        <input id="captions-file" name="file" type="file" accept=".vtt,.srt,.txt,text/vtt,application/x-subrip,text/plain">
+        <p class="field__help">选择本地的 .vtt、.srt 或 .txt 文件。</p>
+      </div>
+
+      <div class="dialog__or"><span>或</span></div>
+
+      <div class="field">
+        <label for="captions-url">字幕地址 <span class="field__optional">可选</span></label>
+        <input id="captions-url" name="url" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="https://example.com/transcript.vtt">
+        <p class="field__help">公开的字幕文件地址。文件与地址二选一即可。</p>
+      </div>
+
+      <p class="dialog__note" id="captions-existing" hidden></p>
+      <p class="form-error" id="captions-error" role="alert" hidden></p>
+      <p class="dialog__status" id="captions-status" role="status" hidden></p>
+
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="captions-dialog">取消</button>
+        <button class="button button--primary" type="submit" id="captions-submit">保存字幕</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog class="dialog dialog--small" id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="dialog__form">
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">确认</p>
+          <h2 id="confirm-title">移除？</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="confirm-dialog" aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="dialog__intro" id="confirm-message"></p>
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="confirm-dialog">取消</button>
+        <button class="button button--danger" type="button" id="confirm-submit">确认移除</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="dialog dialog--wide" id="desktop-settings-dialog" aria-labelledby="desktop-settings-title">
+    <div class="dialog__form desktop-settings" id="desktop-settings-form">
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">PC · 本机</p>
+          <h2 id="desktop-settings-title">转录与同步设置</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="desktop-settings-dialog" aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="dialog__intro">
+        在这台电脑上生成带时间轴的字幕。生成结果先预览，只有点「确认保存」才会写入本机；已确认的字幕可以同步到 WebDAV。
+      </p>
+
+      <section class="desktop-settings__section" aria-labelledby="desktop-model-title">
+        <div class="desktop-settings__head">
+          <h3 id="desktop-model-title">转录模型</h3>
+          <span class="desktop-settings__count" id="desktop-model-summary">正在读取…</span>
+        </div>
+        <p class="field__help">
+          模型在这台电脑上运行。第一次使用某个模型时，需要等待它下载完成；下载期间可以继续浏览和播放。
+        </p>
+        <div class="desktop-model-list" id="desktop-model-list" role="radiogroup" aria-label="转录模型"></div>
+      </section>
+
+      <section class="desktop-settings__section" aria-labelledby="desktop-webdav-title">
+        <div class="desktop-settings__head">
+          <h3 id="desktop-webdav-title">WebDAV 同步</h3>
+          <span class="desktop-settings__count" id="desktop-webdav-summary">同步只包含你确认保存的字幕。</span>
+        </div>
+        <p class="desktop-settings__note">
+          只同步你确认保存的转录字幕，不包含订阅、打卡或未确认的生成结果。换到另一台设备时，填写同一资料库地址即可恢复已经确认的转录记录。
+        </p>
+
+        <div class="field">
+          <label for="desktop-webdav-url">WebDAV 地址</label>
+          <input
+            id="desktop-webdav-url"
+            name="webdav-url"
+            type="text"
+            inputmode="url"
+            autocomplete="url"
+            spellcheck="false"
+            placeholder="https://example.com/remote.php/dav/files/me/ecoute/"
+          >
+          <p class="field__help">指向存放 écoute 转录资料的文件夹地址。留空则不会启用同步。</p>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="desktop-webdav-username">用户名</label>
+            <input
+              id="desktop-webdav-username"
+              name="webdav-username"
+              type="text"
+              autocomplete="username"
+              spellcheck="false"
+              placeholder="WebDAV 账号"
+            >
+          </div>
+          <div class="field">
+            <label for="desktop-webdav-password">密码</label>
+            <input
+              id="desktop-webdav-password"
+              name="webdav-password"
+              type="password"
+              autocomplete="new-password"
+              placeholder="WebDAV 密码"
+            >
+          </div>
+        </div>
+
+        <label class="checkbox-field" for="desktop-webdav-enabled">
+          <input id="desktop-webdav-enabled" name="webdav-enabled" type="checkbox">
+          <span>
+            启用 WebDAV 同步
+            <span class="field__help">开启后，每次确认保存字幕都会在后台同步一次；失败会保留本机副本，可在这里重试。</span>
+          </span>
+        </label>
+        <p class="field__help">
+          密码由桌面应用保存，这里不会显示已保存的密码；留空表示保持现有密码不变。
+        </p>
+
+        <div class="webdav-actions">
+          <button class="button button--small" type="button" id="desktop-webdav-save">保存设置</button>
+          <button class="button button--small" type="button" id="desktop-webdav-test">测试连接</button>
+          <button class="button button--primary button--small" type="button" id="desktop-webdav-sync">立即同步</button>
+        </div>
+        <p class="desktop-settings__feedback" id="desktop-webdav-feedback" role="status" aria-live="polite"></p>
+        <p class="field__help">
+          「立即同步」会拉取其他设备已经确认的字幕，也可用来重试失败的上传；同步不会切换当前播放的节目。
+        </p>
+      </section>
+
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="desktop-settings-dialog">关闭</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="dialog dialog--preview" id="desktop-preview-dialog" aria-labelledby="desktop-preview-title" aria-describedby="desktop-preview-note">
+    <div class="dialog__form">
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">本机转录 · 预览</p>
+          <h2 id="desktop-preview-title" tabindex="-1">确认生成的字幕</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="desktop-preview-dialog" aria-label="取消并关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="desktop-preview__meta" id="desktop-preview-meta"></p>
+      <p class="desktop-preview__note" id="desktop-preview-note"></p>
+      <div class="desktop-preview__list" id="desktop-preview-list"></div>
+      <p class="form-error" id="desktop-preview-error" role="alert" hidden></p>
+      <p class="dialog__status" id="desktop-preview-status" role="status" hidden></p>
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="desktop-preview-dialog">取消，不保存</button>
+        <button class="button button--primary" type="button" id="desktop-preview-save">确认保存</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <noscript>
+    <div class="noscript">这个练习页面需要启用 JavaScript 才能播放音频和管理字幕。</div>
+  </noscript>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
