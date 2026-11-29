@@ -46,6 +46,14 @@
   const LISTENING_HISTORY_MIN_SECONDS = 1;
   const LISTENING_HISTORY_WRITE_MS = 5000;
   const LISTENING_HISTORY_MAX_STEP_SECONDS = 2.5;
+  const HISTORY_URL_MAX_LENGTH = 8192;
+  const HISTORY_TRANSCRIPT_LIMIT = 12;
+  const HISTORY_EPISODE_ID_MAX = 300;
+  const HISTORY_PRACTICE_KEY_MAX = 16384;
+  const HISTORY_REVISION_LIMIT = 8640000000000000;
+  const HISTORY_SYNC_INTERVAL_MS = 60000;
+  const HISTORY_SYNC_FIRST_MS = 1200;
+  const WEBDAV_STARTUP_SYNC_MS = 600;
   const ROUTES = ["today", "history", "subscriptions", "checkin"];
 
   const demo = Object.freeze({
@@ -160,6 +168,9 @@
         status: "",
         busy: "",
         pendingAutoSync: false,
+        historySyncTimer: null,
+        historyLastSyncedAt: 0,
+        initialSyncScheduled: false,
         lastSync: null,
       },
     },
@@ -383,6 +394,23 @@
     return `${text.slice(0, Math.max(1, limit - 1)).trimEnd()}…`;
   }
 
+  function wellFormedText(value) {
+    const text = String(value ?? "");
+    if (typeof text.toWellFormed === "function") return text.toWellFormed();
+    return text
+      .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "\uFFFD")
+      .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+  }
+
+  function clipText(value, limit) {
+    const text = wellFormedText(value);
+    if (text.length <= limit) return text;
+    let end = limit;
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    return text.slice(0, Math.max(0, end));
+  }
+
   function asHttpUrl(value, options = {}) {
     if (typeof value !== "string") return null;
     let raw = value.trim();
@@ -396,6 +424,25 @@
     } catch {
       return null;
     }
+  }
+
+  function shareableHttpUrl(value, options = {}) {
+    if (typeof value !== "string") return null;
+    const raw = value.trim();
+    if (!/^https?:\/\//i.test(raw)) return null;
+    let url;
+    try {
+      url = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    url.username = "";
+    url.password = "";
+    url.hash = "";
+    if (options.image && url.protocol === "http:") url.protocol = "https:";
+    if (url.href.length > HISTORY_URL_MAX_LENGTH) return null;
+    return url.href;
   }
 
   function asResourceUrl(value) {
@@ -859,11 +906,11 @@
   function historyEntryFromPractice(practice, position, duration) {
     if (!isPodcastPractice(practice)) return null;
     const feedUrl = canonicalActivityFeedUrl(practice.feedUrl);
-    const episodeId = practice.episodeId.trim();
+    const episodeId = clipText(practice.episodeId.trim(), HISTORY_EPISODE_ID_MAX);
     const key = listeningHistoryKey(feedUrl, episodeId);
     if (!key) return null;
     const transcripts = Array.isArray(practice.transcripts)
-      ? practice.transcripts.map(normalizeTranscriptCandidate).filter(Boolean).slice(0, 12)
+      ? practice.transcripts.map(normalizeTranscriptCandidate).filter(Boolean).slice(0, HISTORY_TRANSCRIPT_LIMIT)
       : [];
     const published = parseDate(practice.publishedAt);
     const total = Number(duration || practice.durationSeconds);
@@ -874,9 +921,9 @@
       feedId: typeof practice.feedId === "string" ? practice.feedId : "",
       feedUrl,
       episodeId,
-      title: ninthOr(practice.title, "未命名节目").slice(0, 300),
-      source: ninthOr(practice.source, hostOf(feedUrl) || "播客").slice(0, 160),
-      description: cleanText(practice.description).slice(0, 600),
+      title: clipText(ninthOr(practice.title, "未命名节目"), 300),
+      source: clipText(ninthOr(practice.source, hostOf(feedUrl) || "播客"), 160),
+      description: clipText(cleanText(practice.description), 600),
       cover: asHttpUrl(practice.cover, { image: true }),
       audioUrl: asHttpUrl(practice.audioUrl),
       link: asHttpUrl(practice.link),
@@ -888,6 +935,8 @@
         Number.isFinite(total) && total > 0
           ? Math.min(lastPosition, total)
           : lastPosition,
+      updatedAt: 0,
+      pendingSync: true,
     };
   }
 
@@ -895,7 +944,9 @@
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const feedUrl = canonicalActivityFeedUrl(raw.feedUrl);
     const episodeId =
-      typeof raw.episodeId === "string" ? raw.episodeId.trim().slice(0, 300) : "";
+      typeof raw.episodeId === "string"
+        ? clipText(raw.episodeId.trim(), HISTORY_EPISODE_ID_MAX)
+        : "";
     const key = listeningHistoryKey(feedUrl, episodeId);
     const audioUrl = asHttpUrl(raw.audioUrl);
     const lastPlayed = parseDate(raw.lastPlayedAt);
@@ -903,27 +954,36 @@
     const duration = Number(raw.durationSeconds);
     const position = Number(raw.lastPosition);
     const published = parseDate(raw.publishedAt);
+    const rawUpdatedAt = Number(raw.updatedAt);
+    const hasRevision = Number.isSafeInteger(rawUpdatedAt) && rawUpdatedAt >= 0;
     const feedId = typeof raw.feedId === "string" ? raw.feedId.trim().slice(0, 120) : "";
-    const practiceKey =
+    const fallbackPracticeKey = `history:${key}`;
+    const rawPracticeKey =
       typeof raw.practiceKey === "string" && raw.practiceKey.trim()
-        ? raw.practiceKey.trim().slice(0, 500)
-        : episodePracticeKey(feedId || "history", episodeId);
+        ? raw.practiceKey.trim()
+        : feedId
+          ? episodePracticeKey(feedId, episodeId)
+          : fallbackPracticeKey;
+    const practiceKey = clipText(rawPracticeKey, HISTORY_PRACTICE_KEY_MAX);
     return {
       key,
       practiceKey,
       feedId,
       feedUrl,
       episodeId,
-      title: ninthOr(raw.title, "未命名节目").slice(0, 300),
-      source: ninthOr(raw.source, hostOf(feedUrl) || "播客").slice(0, 160),
-      description: cleanText(raw.description).slice(0, 600),
+      title: clipText(ninthOr(raw.title, "未命名节目"), 300),
+      source: clipText(ninthOr(raw.source, hostOf(feedUrl) || "播客"), 160),
+      description: clipText(cleanText(raw.description), 600),
       cover: asHttpUrl(raw.cover, { image: true }),
       audioUrl,
       link: asHttpUrl(raw.link),
       durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
       publishedAt: published ? published.toISOString() : null,
       transcripts: Array.isArray(raw.transcripts)
-        ? raw.transcripts.map(normalizeTranscriptCandidate).filter(Boolean).slice(0, 12)
+        ? raw.transcripts
+            .map(normalizeTranscriptCandidate)
+            .filter(Boolean)
+            .slice(0, HISTORY_TRANSCRIPT_LIMIT)
         : [],
       lastPlayedAt: lastPlayed.toISOString(),
       lastPosition:
@@ -932,6 +992,10 @@
             ? Math.min(position, duration)
             : position
           : 0,
+      updatedAt: hasRevision
+        ? Math.min(rawUpdatedAt, HISTORY_REVISION_LIMIT)
+        : Math.max(0, lastPlayed.getTime()),
+      pendingSync: raw.pendingSync === true || !hasRevision,
     };
   }
 
@@ -952,9 +1016,11 @@
     state.listeningHistory = [];
     if (!Array.isArray(stored)) return;
     const seen = new Map();
+    let migrated = false;
     for (const raw of stored) {
       const entry = sanitizeListeningHistoryEntry(raw);
       if (!entry) continue;
+      if (!Number.isSafeInteger(raw.updatedAt) || raw.updatedAt < 0) migrated = true;
       const current = seen.get(entry.key);
       if (!current || Date.parse(entry.lastPlayedAt) > Date.parse(current.lastPlayedAt)) {
         seen.set(entry.key, entry);
@@ -962,6 +1028,7 @@
     }
     state.listeningHistory = Array.from(seen.values());
     sortListeningHistory();
+    if (migrated) saveListeningHistory();
   }
 
   function saveListeningHistory() {
@@ -969,16 +1036,39 @@
     return writeJson(STORAGE.listeningHistory, state.listeningHistory);
   }
 
+  function historyRevision(value) {
+    const numeric = Number(value);
+    if (!Number.isSafeInteger(numeric) || numeric < 0) return 0;
+    return Math.min(numeric, HISTORY_REVISION_LIMIT);
+  }
+
+  function nextHistoryRevision(current) {
+    const currentRevision = current ? historyRevision(current.updatedAt) : 0;
+    const now = Math.min(Date.now(), HISTORY_REVISION_LIMIT);
+    if (now > currentRevision) return now;
+    return currentRevision >= HISTORY_REVISION_LIMIT
+      ? HISTORY_REVISION_LIMIT
+      : currentRevision + 1;
+  }
+
   function recordListeningHistory(practice, position, duration) {
     const entry = historyEntryFromPractice(practice, position, duration);
     if (!entry) return false;
     const previous = state.listeningHistory.find((item) => item.key === entry.key);
-    const merged = previous ? { ...previous, ...entry } : entry;
+    const updatedAt = nextHistoryRevision(previous || null);
+    const merged = {
+      ...(previous || {}),
+      ...entry,
+      updatedAt,
+      pendingSync: true,
+    };
     state.listeningHistory = [
       merged,
       ...state.listeningHistory.filter((item) => item.key !== entry.key),
     ];
-    return saveListeningHistory();
+    const saved = saveListeningHistory();
+    if (saved) queueListeningHistorySync();
+    return saved;
   }
 
   function resetListeningSession(practice) {
@@ -1009,6 +1099,7 @@
     if (recordListeningHistory(session.practice, position, session.duration)) {
       session.recordedAt = Date.now();
       session.lastSaveEvidence = session.evidence;
+      flushHistoryWebdavSync();
     }
   }
 
@@ -1041,6 +1132,292 @@
         session.recordedAt = now;
         session.lastSaveEvidence = session.evidence;
       }
+    }
+  }
+
+  /* ------------------------------------------------------------------
+     Listening history WebDAV transport
+     ------------------------------------------------------------------ */
+
+  function shareableTranscripts(raw) {
+    const list = [];
+    for (const candidate of Array.isArray(raw) ? raw : []) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const url = shareableHttpUrl(candidate.url);
+      if (!url) continue;
+      const type = ["vtt", "srt", "text"].includes(
+        typeof candidate.type === "string" ? candidate.type.toLowerCase() : "",
+      )
+        ? candidate.type.toLowerCase()
+        : "text";
+      const language =
+        typeof candidate.language === "string"
+          ? clipText(candidate.language.trim(), 24)
+          : "";
+      list.push({ url, type, language });
+      if (list.length >= HISTORY_TRANSCRIPT_LIMIT) break;
+    }
+    return list;
+  }
+
+  function syncedHistoryValue(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const rawFeedUrl =
+      typeof raw.feedUrl === "string" ? raw.feedUrl.trim() : "";
+    if (!/^https?:\/\//i.test(rawFeedUrl)) return null;
+    const feedUrl = canonicalActivityFeedUrl(rawFeedUrl);
+    if (!feedUrl || feedUrl.length > HISTORY_URL_MAX_LENGTH) return null;
+    const episodeId =
+      typeof raw.episodeId === "string"
+        ? clipText(raw.episodeId.trim(), HISTORY_EPISODE_ID_MAX)
+        : "";
+    if (!episodeId) return null;
+    const audioUrl = shareableHttpUrl(raw.audioUrl);
+    if (!audioUrl) return null;
+    const lastPlayed = parseDate(raw.lastPlayedAt);
+    if (!lastPlayed) return null;
+    const duration = Number(raw.durationSeconds);
+    const position = Number(raw.lastPosition);
+    const published = parseDate(raw.publishedAt);
+    const total = Number.isFinite(duration) && duration > 0 ? duration : null;
+    const lastPosition =
+      Number.isFinite(position) && position > 0
+        ? total
+          ? Math.min(position, total)
+          : position
+        : 0;
+    return {
+      feedUrl,
+      episodeId,
+      title: clipText(ninthOr(raw.title, "未命名节目"), 300),
+      source: clipText(ninthOr(raw.source, hostOf(feedUrl) || "播客"), 160),
+      description: clipText(cleanText(raw.description), 600),
+      cover: shareableHttpUrl(raw.cover),
+      audioUrl,
+      link: shareableHttpUrl(raw.link),
+      durationSeconds: total,
+      publishedAt: published ? published.toISOString() : null,
+      transcripts: shareableTranscripts(raw.transcripts),
+      lastPlayedAt: lastPlayed.toISOString(),
+      lastPosition,
+    };
+  }
+
+  function portableListeningHistoryValue(entry) {
+    const value = syncedHistoryValue(entry);
+    if (!value) return null;
+    const key = listeningHistoryKey(value.feedUrl, value.episodeId);
+    if (!key || key !== entry.key) return null;
+    return value;
+  }
+
+  function buildListeningHistoryActivity() {
+    const list = [];
+    for (const entry of state.listeningHistory) {
+      try {
+        const value = portableListeningHistoryValue(entry);
+        if (!value) continue;
+        list.push({
+          key: entry.key,
+          updatedAt: historyRevision(
+            Number.isSafeInteger(entry.updatedAt)
+              ? entry.updatedAt
+              : Date.parse(entry.lastPlayedAt) || 0,
+          ),
+          value,
+        });
+      } catch (error) {
+        console.warn("écoute: skip history entry for WebDAV", error);
+      }
+    }
+    list.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return list;
+  }
+
+  function sanitizeSyncedListeningHistoryEntry(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const value = syncedHistoryValue(raw.value);
+    if (!value) return null;
+    const key = listeningHistoryKey(value.feedUrl, value.episodeId);
+    if (!key) return null;
+    if (typeof raw.key === "string" && raw.key !== key) return null;
+    const updatedAt = Number(raw.updatedAt);
+    if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) return null;
+    return { key, updatedAt: Math.min(updatedAt, HISTORY_REVISION_LIMIT), value };
+  }
+
+  function historyLocalEntryFromSynced(remote, existing) {
+    const value = remote.value;
+    let subscription = null;
+    if (existing && existing.feedId) {
+      subscription = state.subscriptions.find((item) => item.id === existing.feedId) || null;
+    }
+    if (!subscription) {
+      subscription =
+        state.subscriptions.find(
+          (item) => canonicalActivityFeedUrl(item.url) === value.feedUrl,
+        ) || null;
+    }
+    const feedId = existing?.feedId || subscription?.id || "";
+    const practiceKey =
+      existing?.practiceKey ||
+      (subscription
+        ? episodePracticeKey(subscription.id, value.episodeId)
+        : `history:${remote.key}`);
+    return sanitizeListeningHistoryEntry({
+      ...value,
+      feedId,
+      practiceKey,
+      updatedAt: remote.updatedAt,
+      pendingSync: false,
+    });
+  }
+
+  function historyPayloadJson(value) {
+    return JSON.stringify(value);
+  }
+
+  function compareHistoryPayloadValues(a, b) {
+    const left = historyPayloadJson(a);
+    const right = historyPayloadJson(b);
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  }
+
+  function applyListeningHistorySyncResult(rawEntries, sentEntries) {
+    // No history in the response means the remote category was unavailable;
+    // keep local pending flags so a later online/startup/manual sync retries.
+    if (!Array.isArray(rawEntries)) return false;
+    const sent = new Map();
+    for (const entry of Array.isArray(sentEntries) ? sentEntries : []) {
+      if (entry && typeof entry.key === "string") sent.set(entry.key, entry);
+    }
+    const remoteMap = new Map();
+    for (const raw of rawEntries) {
+      const entry = sanitizeSyncedListeningHistoryEntry(raw);
+      if (!entry) continue;
+      const current = remoteMap.get(entry.key);
+      if (
+        !current ||
+        entry.updatedAt > current.updatedAt ||
+        (entry.updatedAt === current.updatedAt &&
+          compareHistoryPayloadValues(entry.value, current.value) > 0)
+      ) {
+        remoteMap.set(entry.key, entry);
+      }
+    }
+    const previous = state.listeningHistory.slice();
+    const map = new Map(state.listeningHistory.map((entry) => [entry.key, entry]));
+    let changed = false;
+    let pendingChanged = false;
+
+    for (const remoteEntry of remoteMap.values()) {
+      const current = map.get(remoteEntry.key) || null;
+      const sentEntry = sent.get(remoteEntry.key) || null;
+      if (!current) {
+        const candidate = historyLocalEntryFromSynced(remoteEntry, null);
+        if (candidate) {
+          map.set(candidate.key, candidate);
+          changed = true;
+        }
+        continue;
+      }
+
+      const changedInFlight =
+        !sentEntry || current.updatedAt !== sentEntry.updatedAt;
+      if (changedInFlight) {
+        if (remoteEntry.updatedAt >= current.updatedAt) {
+          const bumped = nextHistoryRevision({ updatedAt: remoteEntry.updatedAt });
+          if (bumped !== current.updatedAt || current.pendingSync !== true) {
+            map.set(current.key, {
+              ...current,
+              updatedAt: bumped,
+              pendingSync: true,
+            });
+            changed = true;
+          }
+        } else if (current.pendingSync !== true) {
+          map.set(current.key, { ...current, pendingSync: true });
+          pendingChanged = true;
+        }
+        continue;
+      }
+
+      const candidate = historyLocalEntryFromSynced(remoteEntry, current);
+      if (!candidate) continue;
+      const mergedCandidate = {
+        ...candidate,
+        feedId: current.feedId,
+        practiceKey: current.practiceKey || candidate.practiceKey,
+        link: candidate.link || current.link || null,
+        cover: candidate.cover || current.cover || null,
+      };
+
+      if (remoteEntry.updatedAt > current.updatedAt) {
+        map.set(current.key, mergedCandidate);
+        changed = true;
+        continue;
+      }
+
+      if (remoteEntry.updatedAt === current.updatedAt) {
+        const localValue = portableListeningHistoryValue(current);
+        if (historyPayloadJson(remoteEntry.value) === historyPayloadJson(localValue)) {
+          if (current.pendingSync) {
+            map.set(current.key, { ...current, pendingSync: false });
+            pendingChanged = true;
+          }
+        } else {
+          // The backend resolved the equal-revision tie and returned its
+          // winner; accept it and preserve local-only fields.
+          map.set(current.key, mergedCandidate);
+          changed = true;
+        }
+        continue;
+      }
+
+      // The response is older than the local revision, so it did not confirm
+      // this upload. Keep the local entry pending for the next sync.
+      if (current.pendingSync !== true) {
+        map.set(current.key, { ...current, pendingSync: true });
+        pendingChanged = true;
+      }
+    }
+
+    if (!changed && !pendingChanged) return false;
+    state.listeningHistory = Array.from(map.values());
+    sortListeningHistory();
+    if (!saveListeningHistory()) {
+      state.listeningHistory = previous;
+      return false;
+    }
+    if (changed) refreshHistoryAfterSync();
+    return true;
+  }
+
+  function historyHasPendingSync() {
+    return state.listeningHistory.some((entry) => entry.pendingSync === true);
+  }
+
+  function refreshHistoryAfterSync() {
+    if (state.view !== "history") return;
+    const filter = $("[data-history-filter]");
+    const filterValue = filter ? filter.value : "";
+    const filterFocused = Boolean(filter && document.activeElement === filter);
+    const row = document.activeElement?.closest?.("[data-history-key]");
+    const focusedKey = row ? row.dataset.historyKey || "" : "";
+    renderView({ preserveScroll: true });
+    const nextFilter = $("[data-history-filter]");
+    if (nextFilter) {
+      nextFilter.value = filterValue;
+      if (filterValue) filterListeningHistory(filterValue);
+      if (filterFocused) focusWithoutScroll(nextFilter);
+    }
+    if (focusedKey) {
+      const nextRow = $(
+        `[data-history-key="${escapeSelectorValue(focusedKey)}"]`,
+      );
+      const nextButton = nextRow?.querySelector('[data-action="use-history"]');
+      if (nextButton) focusWithoutScroll(nextButton);
     }
   }
 
@@ -1774,11 +2151,16 @@
     return {
       checkins: activityEntriesArray(activity.checkins),
       subscriptions: activityEntriesArray(activity.subscriptions),
+      listeningHistory: buildListeningHistoryActivity(),
     };
   }
 
   function persistDesktopActivity() {
-    return writeJson(STORAGE.webdavActivity, buildWebdavActivity());
+    const activity = state.desktop.activity;
+    return writeJson(STORAGE.webdavActivity, {
+      checkins: activityEntriesArray(activity.checkins),
+      subscriptions: activityEntriesArray(activity.subscriptions),
+    });
   }
 
   function nextActivityTimestamp(current) {
@@ -4999,10 +5381,10 @@
     const webdav = state.desktop.webdav;
     if (webdav.error) return `WebDAV：${truncateText(webdav.error, 68)}`;
     if (webdav.lastSync) {
-      const counts = `字幕：上传 ${webdav.lastSync.uploaded} 条 · 下载 ${webdav.lastSync.downloaded} 条 · 冲突 ${webdav.lastSync.conflicts} 条`;
+      const counts = `字幕：上传 ${webdav.lastSync.uploaded} 条 · 下载 ${webdav.lastSync.downloaded} 条 · 冲突 ${webdav.lastSync.conflicts} 条（含收听历史）`;
       return `最近同步：${counts}（${formatShortDate(webdav.lastSync.at)}）`;
     }
-    return webdav.status || "同步确认的字幕、打卡记录和 RSS 订阅。";
+    return webdav.status || "同步确认的字幕、打卡记录、RSS 订阅和收听历史。";
   }
 
   function setWebdavFeedback(message, tone = "") {
@@ -5056,6 +5438,9 @@
         webdav.loading = false;
         webdav.loadPromise = null;
         refreshWebdavControls();
+        if (webdav.loaded && webdav.settings && webdav.settings.enabled) {
+          scheduleStartupWebdavSync();
+        }
       }
     })();
 
@@ -5123,6 +5508,12 @@
       webdav.error = "";
       webdav.status = "WebDAV 设置已保存。";
       populateWebdavForm(settings);
+      if (!settings.enabled) {
+        webdav.initialSyncScheduled = false;
+        clearHistorySyncTimer();
+      } else if (!options.deferDrain) {
+        scheduleStartupWebdavSync();
+      }
       if (!options.quiet) setWebdavFeedback("WebDAV 设置已保存。", "success");
       return true;
     } catch (error) {
@@ -5184,9 +5575,10 @@
 
     ensureDesktopActivity();
     webdav.pendingAutoSync = false;
+    clearHistorySyncTimer();
     webdav.busy = "sync";
     refreshWebdavControls();
-    setWebdavFeedback("正在同步字幕、打卡和订阅…");
+    setWebdavFeedback("正在同步字幕、打卡、订阅和收听历史…");
     try {
       const sentActivity = buildWebdavActivity();
       const result = await api.syncWebdav(sentActivity);
@@ -5217,15 +5609,74 @@
     const downloaded = Math.max(0, Number(result && result.downloaded) || 0);
     const conflicts = Math.max(0, Number(result && result.conflicts) || 0);
     applyActivitySyncResult(result && result.activity, sentActivity);
+    applyListeningHistorySyncResult(
+      result && result.activity ? result.activity.listeningHistory : undefined,
+      sentActivity ? sentActivity.listeningHistory : undefined,
+    );
+    webdav.historyLastSyncedAt = Date.now();
+    if (!historyHasPendingSync() && webdav.historySyncTimer) {
+      window.clearTimeout(webdav.historySyncTimer);
+      webdav.historySyncTimer = null;
+    }
     webdav.lastSync = {
       at: new Date().toISOString(),
       uploaded,
       downloaded,
       conflicts,
     };
-    webdav.status = `${prefix}：字幕 上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条。`;
+    webdav.status = `${prefix}：字幕 上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条；收听历史已一起同步。`;
     webdav.error = "";
     return { uploaded, downloaded, conflicts };
+  }
+
+  function clearHistorySyncTimer() {
+    const webdav = state.desktop.webdav;
+    if (!webdav.historySyncTimer) return;
+    window.clearTimeout(webdav.historySyncTimer);
+    webdav.historySyncTimer = null;
+  }
+
+  function queueListeningHistorySync() {
+    const desktop = state.desktop;
+    if (!desktop.available) return;
+    const webdav = desktop.webdav;
+    if (!webdav.settings || !webdav.settings.enabled) return;
+    if (!historyHasPendingSync()) return;
+    if (webdav.historySyncTimer) return;
+    const delay = webdav.historyLastSyncedAt
+      ? Math.max(
+          1000,
+          HISTORY_SYNC_INTERVAL_MS - (Date.now() - webdav.historyLastSyncedAt),
+        )
+      : HISTORY_SYNC_FIRST_MS;
+    webdav.historySyncTimer = window.setTimeout(() => {
+      webdav.historySyncTimer = null;
+      if (historyHasPendingSync()) void requestWebdavAutoSync();
+    }, delay);
+  }
+
+  function flushHistoryWebdavSync() {
+    const desktop = state.desktop;
+    if (!desktop.available) return;
+    const webdav = desktop.webdav;
+    if (!webdav.settings || !webdav.settings.enabled) return;
+    if (!webdav.historySyncTimer) return;
+    clearHistorySyncTimer();
+    void requestWebdavAutoSync();
+  }
+
+  function scheduleStartupWebdavSync() {
+    const desktop = state.desktop;
+    if (!desktop.available) return;
+    const webdav = desktop.webdav;
+    if (!webdav.settings || !webdav.settings.enabled) return;
+    if (webdav.initialSyncScheduled) return;
+    webdav.initialSyncScheduled = true;
+    window.setTimeout(() => {
+      if (!desktop.available) return;
+      if (!webdav.settings || !webdav.settings.enabled) return;
+      void requestWebdavAutoSync();
+    }, WEBDAV_STARTUP_SYNC_MS);
   }
 
   async function requestWebdavAutoSync() {
@@ -5258,6 +5709,7 @@
 
     ensureDesktopActivity();
     webdav.pendingAutoSync = false;
+    clearHistorySyncTimer();
     webdav.busy = "background-sync";
     webdav.status = "正在后台同步最新记录…";
     refreshWebdavControls();
@@ -5305,7 +5757,7 @@
     const note = document.querySelector("[data-sidebar-note]");
     if (note) {
       note.replaceChildren(
-        "订阅、打卡和确认保存的字幕保存在本机；开启 WebDAV 后可同步到其他设备。",
+        "订阅、打卡、收听历史和确认保存的字幕保存在本机；开启 WebDAV 后可同步到其他设备。",
       );
     }
 
@@ -9075,7 +9527,9 @@
       fragment.append(
         h("p", {
           class: "history-note",
-          text: "只保存在这台设备上，不随 WebDAV 同步；即使节目已从订阅里消失，也能从这里重新打开。",
+          text: state.desktop.available
+            ? "开启 WebDAV 后，收听历史会和打卡、订阅一起同步；即使节目已从订阅里消失，也能从这里重新打开。"
+            : "即使节目已从订阅里消失，也能从这里重新打开。",
         }),
       );
     }
@@ -11335,6 +11789,13 @@
     });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") flushListeningHistory();
+    });
+    window.addEventListener("online", () => {
+      if (!state.desktop.available) return;
+      const webdav = state.desktop.webdav;
+      if (!webdav.settings || !webdav.settings.enabled) return;
+      clearHistorySyncTimer();
+      void requestWebdavAutoSync();
     });
 
     bindDialogInfrastructure();

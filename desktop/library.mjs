@@ -14,6 +14,7 @@
  *   french-listening/transcripts/<digest>.json
  *   french-listening/checkins/<batch-digest>.json
  *   french-listening/subscriptions/<batch-digest>.json
+ *   french-listening/listening-history/<batch-digest>.json
  *
  * The `french-listening/` application collection and each applicable subcollection are
  * created on demand, application first. The legacy `ecoute-transcripts-v1/`
@@ -48,6 +49,19 @@
  * bounded batches; a category whose remote history cannot be read within the
  * size budget fails the sync instead of merging a partial view.
  *
+ * Listening history is an optional third category (`activity.listeningHistory`)
+ * using the same immutable batch protocol in its own folder. Omitting it keeps
+ * the historical protocol and result shape. The portable value is feed URL,
+ * episode id, text, cover/audio/link, duration, dates, position and subtitle
+ * links; local `feedId`/`practiceKey` never leave the device. Keys are the
+ * exact JSON of `['rss', feedUrl, episodeId]` and a value must agree with its
+ * key. History batches are chunked by bytes with a separate download budget,
+ * because a pause can publish a new position revision. To stay under the
+ * remote file cap, a sync best-effort deletes a whole history batch only when
+ * every record in it is strictly older than a winner that was verified in
+ * another batch or uploaded by this sync; DELETE failures are ignored and no
+ * other folder is compacted.
+ *
  * Password rules for setWebdavSettings:
  *   - omitted/undefined password keeps the old password only while URL and
  *     username stay the same; changing either always drops the old password;
@@ -71,6 +85,7 @@ const APP_FOLDER = 'french-listening/';
 const TRANSCRIPTS_FOLDER = 'transcripts/';
 const CHECKINS_FOLDER = 'checkins/';
 const SUBSCRIPTIONS_FOLDER = 'subscriptions/';
+const LISTENING_HISTORY_FOLDER = 'listening-history/';
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 5 * 1024 * 1024;
 const MAX_TITLE_BYTES = 4096;
@@ -90,6 +105,31 @@ const MAX_ACTIVITY_BATCH_BYTES = 2 * 1024 * 1024;
 const MAX_ACTIVITY_CACHE_ENTRIES = 200;
 const MAX_ACTIVITY_TOTAL_DOWNLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_SUBSCRIPTION_NAME_CHARS = 120;
+
+// Listening-history limits are separate from the check-in/subscription limits
+// so tuning this metadata category cannot change the existing sync behaviour.
+// The renderer retains at most 2000 snapshots; its browser storage bounds the
+// real payload well below the remote budget. Text ceilings leave room for
+// multibyte UTF-8, and RSS/media URLs follow the server's 8192-byte limit.
+const MAX_LISTENING_HISTORY_RECORDS = 2000;
+const MAX_LISTENING_HISTORY_TOTAL_RECORDS = 20000;
+const MAX_LISTENING_HISTORY_BATCH_RECORDS = 64;
+const MAX_LISTENING_HISTORY_BATCH_BYTES = 1024 * 1024;
+const MAX_LISTENING_HISTORY_TOTAL_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_LISTENING_HISTORY_COMPACTIONS = 64;
+const HISTORY_COMPACTION_CONCURRENCY = 6;
+const HISTORY_COMPACTION_TIMEOUT_MS = 10000;
+const HISTORY_COMPACTION_BUDGET_MS = 15000;
+const MAX_LISTENING_HISTORY_KEY_BYTES = 16 * 1024;
+const MAX_LISTENING_HISTORY_URL_BYTES = 8192;
+const MAX_LISTENING_HISTORY_EPISODE_CHARS = 300;
+const MAX_LISTENING_HISTORY_TITLE_BYTES = 4096;
+const MAX_LISTENING_HISTORY_SOURCE_BYTES = 2048;
+const MAX_LISTENING_HISTORY_DESCRIPTION_BYTES = 8192;
+const MAX_LISTENING_HISTORY_TRANSCRIPTS = 12;
+const MAX_LISTENING_HISTORY_LANGUAGE_CHARS = 64;
+const MAX_LISTENING_HISTORY_LANGUAGE_BYTES = 256;
+const MAX_LISTENING_HISTORY_VALUE_BYTES = 256 * 1024;
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 3;
 const DIGEST_NAME = /^([0-9a-f]{64})\.json$/;
@@ -442,10 +482,240 @@ function canonicalSubscriptionValue(value) {
   return { name, addedAt };
 }
 
+/* --------------------------------------------------------------------------
+   Listening-history activity
+   -------------------------------------------------------------------------- */
+
+// Absolute http(s), no credentials, no fragment. Required fields throw; the
+// optional cover/link/transcript helpers strip a bad value instead, so a feed
+// that carries a relative subtitle link still syncs the rest of its metadata.
+function canonicalHistoryUrl(value, field) {
+  if (typeof value !== 'string') throw new TypeError(`${field} must be a string.`);
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error(`${field} must not be empty.`);
+  if (byteLength(trimmed) > MAX_LISTENING_HISTORY_URL_BYTES) {
+    throw new Error(`${field} is too long.`);
+  }
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error(`${field} is not a valid URL.`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`${field} must use http or https.`);
+  }
+  if (url.username || url.password) {
+    throw new Error(`${field} must not contain credentials.`);
+  }
+  if (!url.hostname) throw new Error(`${field} is not a valid URL.`);
+  url.hash = '';
+  if (byteLength(url.href) > MAX_LISTENING_HISTORY_URL_BYTES) {
+    throw new Error(`${field} is too long.`);
+  }
+  return url.href;
+}
+
+function optionalHistoryUrl(value, field) {
+  if (value === undefined || value === null) return null;
+  try {
+    return canonicalHistoryUrl(value, field);
+  } catch {
+    return null;
+  }
+}
+
+// Descriptive history text is repaired instead of rejected: an older renderer
+// may have stored a lone surrogate, and refusing it would block the whole
+// history sync. Ids and URLs stay exact.
+function wellFormedHistoryText(value) {
+  const parts = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        parts.push(value[index], value[index + 1]);
+        index += 1;
+      } else {
+        parts.push('\uFFFD');
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      parts.push('\uFFFD');
+    } else {
+      parts.push(value[index]);
+    }
+  }
+  return parts.join('');
+}
+
+function canonicalHistoryText(value, field, maxBytes) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw new TypeError(`${field} must be a string.`);
+  const text = wellFormedHistoryText(value);
+  if (byteLength(text) > maxBytes) throw new Error(`${field} is too long.`);
+  return text;
+}
+
+// Episode ids are opaque and must survive exactly, so a lone surrogate is an
+// error rather than something silently rewritten. The 300 UTF-16 bound mirrors
+// the renderer's `normalizeEpisode`, so both sides derive the same key.
+function canonicalHistoryEpisodeId(value) {
+  if (typeof value !== 'string') {
+    throw new TypeError('A listening-history episode id must be a string.');
+  }
+  if (!isWellFormedText(value)) {
+    throw new Error('A listening-history episode id contains an unpaired surrogate.');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error('A listening-history episode id must not be empty.');
+  if (trimmed.length > MAX_LISTENING_HISTORY_EPISODE_CHARS) {
+    throw new Error('A listening-history episode id is too long.');
+  }
+  return trimmed;
+}
+
+// The renderer's key is exactly JSON.stringify(['rss', feedUrl, episodeId]).
+// Parsing it here proves the key is canonical and gives the value the feed and
+// episode it must agree with, so a path-like id stays inert data in a hashed
+// batch file instead of ever becoming a path.
+function parseListeningHistoryKey(value) {
+  if (typeof value !== 'string') {
+    throw new TypeError('A listening-history key must be a string.');
+  }
+  if (byteLength(value) > MAX_LISTENING_HISTORY_KEY_BYTES) {
+    throw new Error('A listening-history key is too long.');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error('A listening-history key must be valid JSON.');
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 3 || parsed[0] !== 'rss') {
+    throw new Error('A listening-history key must be ["rss", feedUrl, episodeId].');
+  }
+  const feedUrl = canonicalHistoryUrl(parsed[1], 'A listening-history feed URL');
+  const episodeId = canonicalHistoryEpisodeId(parsed[2]);
+  const key = JSON.stringify(['rss', feedUrl, episodeId]);
+  if (key !== value) throw new Error('A listening-history key must be canonical.');
+  return { key, feedUrl, episodeId };
+}
+
+function canonicalHistoryDuration(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number') {
+    throw new TypeError('Listening-history durationSeconds must be a number or null.');
+  }
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return value;
+}
+
+function canonicalHistoryPosition(value, durationSeconds) {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error('Listening-history lastPosition must be finite seconds.');
+  }
+  let position = value > 0 ? value : 0;
+  if (durationSeconds !== null) position = Math.min(position, durationSeconds);
+  return Object.is(position, -0) ? 0 : position;
+}
+
+function canonicalHistoryTranscript(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  let url;
+  try {
+    url = canonicalHistoryUrl(entry.url, 'A listening-history transcript URL');
+  } catch {
+    // A site-relative or unsafe subtitle link is local-only metadata.
+    return null;
+  }
+  const type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+  if (type !== 'vtt' && type !== 'srt' && type !== 'text') return null;
+  let language = '';
+  if (typeof entry.language === 'string') {
+    language = wellFormedHistoryText(entry.language).trim();
+    if (language.length > MAX_LISTENING_HISTORY_LANGUAGE_CHARS ||
+        byteLength(language) > MAX_LISTENING_HISTORY_LANGUAGE_BYTES) {
+      return null;
+    }
+  } else if (entry.language !== undefined && entry.language !== null) {
+    return null;
+  }
+  return { url, type, language };
+}
+
+// Fixed field order: it is the canonical payload and therefore what the batch
+// digest covers. Local-only fields (feedId, practiceKey) are simply not read.
+function canonicalListeningHistoryValue(value, decodedKey) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('A listening-history value must be an object.');
+  }
+  const feedUrl = canonicalHistoryUrl(value.feedUrl, 'Listening-history feed URL');
+  if (feedUrl !== decodedKey.feedUrl) {
+    throw new Error('A listening-history value must use the feed URL in its key.');
+  }
+  const episodeId = canonicalHistoryEpisodeId(value.episodeId);
+  if (episodeId !== decodedKey.episodeId) {
+    throw new Error('A listening-history value must use the episode id in its key.');
+  }
+  const title = canonicalHistoryText(
+    value.title, 'Listening-history title', MAX_LISTENING_HISTORY_TITLE_BYTES,
+  );
+  const source = canonicalHistoryText(
+    value.source, 'Listening-history source', MAX_LISTENING_HISTORY_SOURCE_BYTES,
+  );
+  const description = canonicalHistoryText(
+    value.description, 'Listening-history description', MAX_LISTENING_HISTORY_DESCRIPTION_BYTES,
+  );
+  const cover = optionalHistoryUrl(value.cover, 'Listening-history cover URL');
+  const audioUrl = canonicalHistoryUrl(value.audioUrl, 'Listening-history audio URL');
+  const link = optionalHistoryUrl(value.link, 'Listening-history link URL');
+  const durationSeconds = canonicalHistoryDuration(value.durationSeconds);
+  const publishedAt = value.publishedAt === undefined || value.publishedAt === null
+    ? null
+    : validateIsoTimestamp(value.publishedAt, 'Listening-history publishedAt');
+  const transcripts = Array.isArray(value.transcripts)
+    ? value.transcripts.map(canonicalHistoryTranscript).filter(Boolean)
+      .slice(0, MAX_LISTENING_HISTORY_TRANSCRIPTS)
+    : [];
+  const lastPlayedAt = validateIsoTimestamp(value.lastPlayedAt, 'Listening-history lastPlayedAt');
+  const lastPosition = canonicalHistoryPosition(value.lastPosition, durationSeconds);
+  const canonical = {
+    feedUrl,
+    episodeId,
+    title,
+    source,
+    description,
+    cover,
+    audioUrl,
+    link,
+    durationSeconds,
+    publishedAt,
+    transcripts,
+    lastPlayedAt,
+    lastPosition,
+  };
+  if (byteLength(JSON.stringify(canonical)) > MAX_LISTENING_HISTORY_VALUE_BYTES) {
+    throw new Error('A listening-history value is too large.');
+  }
+  return canonical;
+}
+
+function canonicalListeningHistoryRecord(input) {
+  const decodedKey = parseListeningHistoryKey(input.key);
+  return {
+    key: decodedKey.key,
+    updatedAt: validateUpdatedAt(input.updatedAt),
+    value: canonicalListeningHistoryValue(input.value, decodedKey),
+  };
+}
+
 function canonicalActivityRecord(kind, input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new TypeError(`A ${kind} activity record must be an object.`);
   }
+  if (kind === 'listeningHistory') return canonicalListeningHistoryRecord(input);
   return {
     key: kind === 'checkins' ? canonicalCheckinKey(input.key) : canonicalSubscriptionKey(input.key),
     updatedAt: validateUpdatedAt(input.updatedAt),
@@ -459,15 +729,27 @@ function normalizeActivity(activity) {
   if (!activity || typeof activity !== 'object' || Array.isArray(activity)) {
     throw new TypeError('syncTranscripts activity must be an object.');
   }
-  const readCategory = kind => {
+  const readCategory = (kind, maxRecords) => {
     const list = activity[kind] === undefined ? [] : activity[kind];
     if (!Array.isArray(list)) throw new TypeError(`activity.${kind} must be an array.`);
-    if (list.length > MAX_ACTIVITY_RECORDS) {
+    if (list.length > maxRecords) {
       throw new Error(`activity.${kind} contains too many records.`);
     }
     return list.map(record => canonicalActivityRecord(kind, record));
   };
-  return { checkins: readCategory('checkins'), subscriptions: readCategory('subscriptions') };
+  // Omitting the category (or passing null) keeps the legacy protocol: the
+  // folder is neither created nor listed. An explicit array, including [],
+  // opts into a pull.
+  const hasListeningHistory = activity.listeningHistory !== undefined &&
+    activity.listeningHistory !== null;
+  return {
+    checkins: readCategory('checkins', MAX_ACTIVITY_RECORDS),
+    subscriptions: readCategory('subscriptions', MAX_ACTIVITY_RECORDS),
+    hasListeningHistory,
+    listeningHistory: hasListeningHistory
+      ? readCategory('listeningHistory', MAX_LISTENING_HISTORY_RECORDS)
+      : [],
+  };
 }
 
 function activityValueString(record) {
@@ -499,21 +781,67 @@ function activityBatchPayload(kind, records) {
   };
 }
 
+// Per-category caps keep listening history on its own byte/budget line without
+// changing the historical check-in and subscription behaviour.
+function activityCategoryLimits(kind) {
+  if (kind === 'listeningHistory') {
+    return {
+      maxRecords: MAX_LISTENING_HISTORY_RECORDS,
+      maxBatchRecords: MAX_LISTENING_HISTORY_BATCH_RECORDS,
+      maxBatchBytes: MAX_LISTENING_HISTORY_BATCH_BYTES,
+      maxTotalRecords: MAX_LISTENING_HISTORY_TOTAL_RECORDS,
+    };
+  }
+  return {
+    maxRecords: MAX_ACTIVITY_RECORDS,
+    maxBatchRecords: MAX_ACTIVITY_BATCH_RECORDS,
+    maxBatchBytes: MAX_ACTIVITY_BATCH_BYTES,
+    maxTotalRecords: MAX_ACTIVITY_TOTAL_RECORDS,
+  };
+}
+
 function buildActivityBatch(kind, records) {
   const unique = [...new Map(records.map(record => [activityRecordId(record), record])).values()];
   unique.sort(compareActivityRecords);
   const payload = activityBatchPayload(kind, unique);
   const digest = sha256(JSON.stringify(payload));
-  return { digest, body: JSON.stringify({ ...payload, digest }) };
+  return { digest, records: unique, body: JSON.stringify({ ...payload, digest }) };
 }
 
+function activityBatchOverheadBytes(kind) {
+  // Envelope plus the digest member, with room for the closing braces.
+  return byteLength(JSON.stringify(activityBatchPayload(kind, []))) + 96;
+}
+
+// Chunk by both record count and serialized bytes. History values carry long
+// text and subtitle links, so a count-only batch could exceed the per-file cap.
 function buildActivityBatches(kind, records) {
+  const limits = activityCategoryLimits(kind);
   const unique = [...new Map(records.map(record => [activityRecordId(record), record])).values()];
   unique.sort(compareActivityRecords);
+  const overhead = activityBatchOverheadBytes(kind);
   const batches = [];
-  for (let index = 0; index < unique.length; index += MAX_ACTIVITY_BATCH_RECORDS) {
-    batches.push(buildActivityBatch(kind, unique.slice(index, index + MAX_ACTIVITY_BATCH_RECORDS)));
+  let chunk = [];
+  let bytes = overhead;
+  const flush = () => {
+    if (!chunk.length) return;
+    batches.push(buildActivityBatch(kind, chunk));
+    chunk = [];
+    bytes = overhead;
+  };
+  for (const record of unique) {
+    const recordBytes = byteLength(JSON.stringify(publicActivityRecord(record))) + 1;
+    if (overhead + recordBytes > limits.maxBatchBytes) {
+      throw new Error(`A ${kind} record is too large to sync.`);
+    }
+    if (chunk.length >= limits.maxBatchRecords ||
+        (chunk.length > 0 && bytes + recordBytes > limits.maxBatchBytes)) {
+      flush();
+    }
+    chunk.push(record);
+    bytes += recordBytes;
   }
+  flush();
   return batches;
 }
 
@@ -532,7 +860,8 @@ function parseActivityBatch(raw, expectedKind) {
   if (typeof data.digest !== 'string' || !/^[0-9a-f]{64}$/.test(data.digest)) {
     throw new Error('The activity batch has an invalid digest.');
   }
-  if (!Array.isArray(data.records) || data.records.length > MAX_ACTIVITY_RECORDS) {
+  const limits = activityCategoryLimits(expectedKind);
+  if (!Array.isArray(data.records) || data.records.length > limits.maxRecords) {
     throw new Error('The activity batch has invalid records.');
   }
   const records = data.records.map(record => canonicalActivityRecord(expectedKind, record));
@@ -840,7 +1169,9 @@ async function readLimited(response, limit) {
   return Buffer.concat(chunks, total);
 }
 
-async function davFetch(origin, inputUrl, { method = 'GET', headers = {}, body, auth }) {
+async function davFetch(origin, inputUrl, {
+  method = 'GET', headers = {}, body, auth, timeoutMs = REQUEST_TIMEOUT_MS,
+}) {
   let current = new URL(inputUrl);
   if (current.origin !== origin) throw new Error('Refusing a WebDAV request outside its origin.');
 
@@ -855,7 +1186,7 @@ async function davFetch(origin, inputUrl, { method = 'GET', headers = {}, body, 
         headers: requestHeaders,
         body,
         redirect: 'manual',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
@@ -1077,7 +1408,8 @@ async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget) {
 }
 
 async function getRemoteActivityBatch(folderUrl, origin, auth, digest, size, budget, kind) {
-  if (size > MAX_ACTIVITY_BATCH_BYTES) return null;
+  const limits = activityCategoryLimits(kind);
+  if (size > limits.maxBatchBytes) return null;
   if (size > budget.remaining) throw activityHistoryError();
   const buffer = await getContent(
     folderUrl,
@@ -1086,7 +1418,7 @@ async function getRemoteActivityBatch(folderUrl, origin, auth, digest, size, bud
     digest,
     size,
     budget,
-    MAX_ACTIVITY_BATCH_BYTES,
+    limits.maxBatchBytes,
     true,
   );
   if (!buffer) return null;
@@ -1097,6 +1429,93 @@ async function getRemoteActivityBatch(folderUrl, origin, auth, digest, size, bud
     // A malformed remote batch is ignored; valid batches still merge.
     return null;
   }
+}
+
+// Re-read a batch whose listed name already exists (PUT 412) and only trust
+// it when the bytes parse, digest-check and match the requested digest.
+async function readVerifiedActivityBatch(folderUrl, origin, auth, digest, budget, kind) {
+  const limits = activityCategoryLimits(kind);
+  const buffer = await getContent(
+    folderUrl,
+    origin,
+    auth,
+    digest,
+    limits.maxBatchBytes,
+    budget,
+    limits.maxBatchBytes,
+    true,
+  );
+  if (!buffer) return null;
+  try {
+    const batch = parseActivityBatch(buffer.toString('utf8'), kind);
+    return batch.digest === digest ? batch : null;
+  } catch {
+    return null;
+  }
+}
+
+// Best-effort compaction for the listening-history folder only. A whole batch
+// is removed only when every record in it is strictly older (by updatedAt)
+// than a winner that this sync verified or uploaded. Equal revisions
+// (including duplicates) are always kept, and a batch that contains its own
+// winning row can never qualify, so a deterministic tie destroys nothing.
+// DELETE failures, unsupported servers and 404s are ignored; uploads have
+// already succeeded and must not be undone.
+async function compactListeningHistory(folderUrl, origin, auth, batches, winners, confirmedIds) {
+  const winnersByKey = new Map(winners.map(record => [record.key, record]));
+  const obsolete = [...batches]
+    .sort((a, b) => (a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0))
+    .filter(batch => batch.records.every(record => {
+      const winner = winnersByKey.get(record.key);
+      if (!winner || winner.updatedAt <= record.updatedAt) return false;
+      return confirmedIds.has(activityRecordId(winner));
+    }))
+    .slice(0, MAX_LISTENING_HISTORY_COMPACTIONS);
+  if (!obsolete.length) return 0;
+
+  // Attempts run concurrently and share one short deadline, so a server that
+  // hangs on DELETE cannot multiply the request timeout by the batch count.
+  const deadline = Date.now() + HISTORY_COMPACTION_BUDGET_MS;
+  let deleted = 0;
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      if (Date.now() >= deadline) return;
+      const index = next;
+      next += 1;
+      if (index >= obsolete.length) return;
+      try {
+        const target = new URL(`${obsolete[index].digest}.json`, folderUrl);
+        const response = await davFetch(origin, target, {
+          method: 'DELETE',
+          auth,
+          timeoutMs: HISTORY_COMPACTION_TIMEOUT_MS,
+        });
+        const status = response.status;
+        await discard(response);
+        if (status === 200 || status === 202 || status === 204 || status === 404) deleted += 1;
+      } catch {
+        // Servers without DELETE still sync; compaction is an optimisation.
+      }
+    }
+  };
+  await Promise.all(Array.from(
+    { length: Math.min(HISTORY_COMPACTION_CONCURRENCY, obsolete.length) },
+    worker,
+  ));
+  return deleted;
+}
+
+// The renderer keeps the 2000 most recent snapshots, so returning more would
+// only bloat the IPC/merge result. Merge still considered every key above.
+function recentListeningHistory(winners) {
+  const sorted = [...winners].sort((a, b) => {
+    const left = Date.parse(a.value?.lastPlayedAt) || 0;
+    const right = Date.parse(b.value?.lastPlayedAt) || 0;
+    if (left !== right) return right - left;
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
+  return sorted.slice(0, MAX_LISTENING_HISTORY_RECORDS);
 }
 
 export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
@@ -1268,6 +1687,8 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
   }
 
   async function syncActivityCategory(kind, folderName, appUrl, origin, auth, localRecords, budget, cachePrefix) {
+    const limits = activityCategoryLimits(kind);
+    const isHistory = kind === 'listeningHistory';
     const folderUrl = new URL(folderName, appUrl);
     await ensureCollection(folderUrl, origin, auth);
     const listing = await listCollection(
@@ -1278,6 +1699,8 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     );
 
     const batches = [];
+    const verifiedDigests = new Set();
+    const confirmedIds = new Set();
     let remoteRecordCount = 0;
     for (const [digest, meta] of listing) {
       const cacheKey = `${cachePrefix}\u0000${kind}\u0000${digest}`;
@@ -1290,22 +1713,54 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       }
       if (!batch) continue;
       remoteRecordCount += batch.records.length;
-      if (remoteRecordCount > MAX_ACTIVITY_TOTAL_RECORDS) throw activityHistoryError();
+      if (remoteRecordCount > limits.maxTotalRecords) throw activityHistoryError();
       batches.push(batch);
+      verifiedDigests.add(batch.digest);
+      for (const record of batch.records) confirmedIds.add(activityRecordId(record));
     }
 
     const { winners, outgoing } = mergeActivity(localRecords, batches);
+    // History must never acknowledge a winner whose batch was only assumed
+    // from the listing. A listed digest is uploaded over unless it was parsed
+    // in full; a 412 then requires a validated GET of the existing bytes.
+    // A digest match proves that GET returned exactly the outgoing batch.
     for (const batch of buildActivityBatches(kind, outgoing)) {
-      if (listing.has(batch.digest)) continue;
-      await putContent(
+      const listed = listing.has(batch.digest);
+      if (isHistory ? verifiedDigests.has(batch.digest) : listed) continue;
+      const uploaded = await putContent(
         folderUrl,
         origin,
         auth,
         batch.digest,
         batch.body,
-        MAX_ACTIVITY_BATCH_BYTES,
+        limits.maxBatchBytes,
         `The ${kind} change batch is too large to sync.`,
       );
+      if (uploaded) {
+        for (const record of batch.records) confirmedIds.add(activityRecordId(record));
+        continue;
+      }
+      // 412 means the immutable name already existed. For the legacy
+      // categories its content is authoritative; history proves it first.
+      if (!isHistory) continue;
+      const confirmed = await readVerifiedActivityBatch(
+        folderUrl, origin, auth, batch.digest, budget, kind,
+      );
+      if (!confirmed) {
+        throw new Error(
+          'The WebDAV listening-history batch could not be verified; the sync was not completed.',
+        );
+      }
+      for (const record of batch.records) confirmedIds.add(activityRecordId(record));
+    }
+
+    if (isHistory) {
+      // Only reached when every upload above succeeded. A failed upload
+      // throws first, so nothing is ever deleted after a failed write.
+      await compactListeningHistory(
+        folderUrl, origin, auth, batches, winners, confirmedIds,
+      );
+      return recentListeningHistory(winners);
     }
     return winners;
   }
@@ -1443,6 +1898,21 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
             cachePrefix,
           ),
         };
+        if (localActivity.hasListeningHistory) {
+          // Separate budget: history metadata can be much larger than the
+          // check-in/subscription ledger and must not starve it.
+          const historyBudget = { remaining: MAX_LISTENING_HISTORY_TOTAL_DOWNLOAD_BYTES };
+          result.activity.listeningHistory = await syncActivityCategory(
+            'listeningHistory',
+            LISTENING_HISTORY_FOLDER,
+            appUrl,
+            origin,
+            auth,
+            localActivity.listeningHistory,
+            historyBudget,
+            cachePrefix,
+          );
+        }
       }
       return result;
     });

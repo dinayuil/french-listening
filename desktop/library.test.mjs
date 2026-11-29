@@ -58,12 +58,14 @@ async function readRequest(request) {
   return Buffer.concat(chunks);
 }
 
-async function startFakeDav({ requireAuth = false } = {}) {
+async function startFakeDav({ requireAuth = false, supportsDelete = true, deleteStatus = null } = {}) {
   const files = new Map();
   const collections = new Set(['/dav/']);
   const faults = { PUT: 0, MKCOL: 0, PROPFIND: 0 };
   const requests = [];
   const mkcols = [];
+  const deletes = [];
+  const sizeOverrides = new Map();
   let puts = 0;
   let unauthorized = 0;
   const server = createServer(async (request, response) => {
@@ -100,7 +102,11 @@ async function startFakeDav({ requireAuth = false } = {}) {
         }
         for (const [file, contents] of files) {
           if (file.startsWith(path) && !file.slice(path.length).includes('/')) {
-            entries.push({ href: file, collection: false, size: contents.length });
+            entries.push({
+              href: file,
+              collection: false,
+              size: sizeOverrides.has(file) ? sizeOverrides.get(file) : contents.length,
+            });
           }
         }
       }
@@ -148,6 +154,24 @@ async function startFakeDav({ requireAuth = false } = {}) {
       return;
     }
 
+    if (request.method === 'DELETE') {
+      deletes.push(path);
+      if (!supportsDelete) {
+        response.writeHead(405).end();
+        return;
+      }
+      if (deleteStatus) {
+        response.writeHead(deleteStatus).end();
+        return;
+      }
+      if (!files.delete(path)) {
+        response.writeHead(404).end();
+        return;
+      }
+      response.writeHead(204).end();
+      return;
+    }
+
     response.writeHead(405).end();
   });
 
@@ -160,6 +184,8 @@ async function startFakeDav({ requireAuth = false } = {}) {
     faults,
     requests,
     mkcols,
+    deletes,
+    sizeOverrides,
     get puts() { return puts; },
     get unauthorized() { return unauthorized; },
     close: () => new Promise(resolve => server.close(resolve)),
@@ -716,6 +742,452 @@ test('activity payloads are validated before any network access', async t => {
     }),
     /credentials/,
   );
+});
+
+/* --------------------------------------------------------------------------
+   Listening-history activity
+   -------------------------------------------------------------------------- */
+
+const HISTORY_FEED = 'https://example.test/feed.xml';
+const HISTORY_FOLDER = '/dav/french-listening/listening-history/';
+
+function historyValue(overrides = {}) {
+  const feedUrl = overrides.feedUrl ?? HISTORY_FEED;
+  const episodeId = overrides.episodeId ?? 'ep-1';
+  const path = encodeURIComponent(episodeId);
+  return {
+    feedUrl,
+    episodeId,
+    title: 'Premier épisode',
+    source: 'example.test',
+    description: 'Une description.',
+    cover: 'https://example.test/cover.jpg',
+    audioUrl: `https://example.test/${path}.mp3`,
+    link: `https://example.test/${path}`,
+    durationSeconds: 1800,
+    publishedAt: '2026-01-01T00:00:00.000Z',
+    transcripts: [
+      { url: `https://example.test/${path}.vtt`, type: 'vtt', language: 'fr' },
+    ],
+    lastPlayedAt: '2026-01-02T00:00:00.000Z',
+    lastPosition: 120,
+    ...overrides,
+  };
+}
+
+function historyRecord(overrides = {}) {
+  const { updatedAt = 1000, ...valueOverrides } = overrides;
+  const value = historyValue(valueOverrides);
+  return {
+    key: JSON.stringify(['rss', value.feedUrl, value.episodeId]),
+    updatedAt,
+    value,
+  };
+}
+
+function compareHistoryRecords(a, b) {
+  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? -1 : 1;
+  const left = JSON.stringify(a.value);
+  const right = JSON.stringify(b.value);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function historyBatch(records) {
+  const unique = [...new Map(records.map(record => [JSON.stringify(record), record])).values()];
+  unique.sort(compareHistoryRecords);
+  const payload = { v: 1, kind: 'listeningHistory', records: unique };
+  const digest = sha256(JSON.stringify(payload));
+  return { digest, body: Buffer.from(JSON.stringify({ ...payload, digest })) };
+}
+
+function seedHistory(server, records) {
+  const { digest, body } = historyBatch(records);
+  server.files.set(`${HISTORY_FOLDER}${digest}.json`, body);
+  return digest;
+}
+
+function historyPayload(listeningHistory) {
+  return { checkins: [], subscriptions: [], listeningHistory };
+}
+
+test('listening history syncs between two devices and a rewind wins by revision', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  await settings(clientA, server);
+  await settings(clientB, server);
+
+  const first = historyRecord({
+    updatedAt: 1000, lastPosition: 900, lastPlayedAt: '2026-01-02T01:00:00.000Z',
+  });
+  const started = await clientA.syncTranscripts(historyPayload([first]));
+  assert.deepEqual(started.activity.listeningHistory, [first]);
+  assert.equal(server.collections.has(HISTORY_FOLDER), true);
+  assert.equal(batchFiles(server, 'listening-history').length, 1);
+
+  const pulled = await clientB.syncTranscripts(historyPayload([]));
+  assert.deepEqual(pulled.activity.listeningHistory, [first]);
+  assert.equal(server.puts, 1, 'only the first history batch was written');
+
+  // A later revision rewinds the position; the newer revision wins even though
+  // its stored position is smaller.
+  const rewound = historyRecord({
+    updatedAt: 2000, lastPosition: 300, lastPlayedAt: '2026-01-02T02:00:00.000Z',
+  });
+  const second = await clientB.syncTranscripts(historyPayload([rewound]));
+  assert.deepEqual(second.activity.listeningHistory, [rewound]);
+  assert.equal(batchFiles(server, 'listening-history').length, 1, 'the older batch was compacted');
+
+  const third = await clientA.syncTranscripts(historyPayload([first]));
+  assert.deepEqual(third.activity.listeningHistory, [rewound]);
+  assert.equal(third.activity.listeningHistory[0].value.lastPosition, 300);
+
+  // The settled revision is not written again.
+  const puts = server.puts;
+  const again = await clientA.syncTranscripts(historyPayload([rewound]));
+  assert.deepEqual(again.activity.listeningHistory, [rewound]);
+  assert.equal(server.puts, puts);
+});
+
+test('listening-history payloads are validated before any network access', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  const base = historyRecord();
+  const send = history => client.syncTranscripts(historyPayload([history]));
+
+  await assert.rejects(
+    send({ ...base, key: JSON.stringify(['rss', base.value.feedUrl, 'other']) }),
+    /episode id/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, feedUrl: 'https://other.test/feed.xml' } }),
+    /feed URL/,
+  );
+  await assert.rejects(
+    send(historyRecord({ feedUrl: 'https://alice:pw@example.test/feed.xml' })),
+    /credentials/,
+  );
+  await assert.rejects(
+    send({ ...base, key: `["rss", "${base.value.feedUrl}", "${base.value.episodeId}"]` }),
+    /canonical/,
+  );
+  await assert.rejects(send({ ...base, updatedAt: 1.5 }), /updatedAt/);
+  await assert.rejects(send({ ...base, updatedAt: -1 }), /updatedAt/);
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, audioUrl: '/audio.mp3' } }),
+    /not a valid URL/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, audioUrl: null } }),
+    /must be a string/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, lastPlayedAt: 'yesterday' } }),
+    /ISO-8601/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, publishedAt: '2026-13-01T00:00:00.000Z' } }),
+    /timestamp/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, episodeId: 'x'.repeat(301) } }),
+    /too long/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, episodeId: 'bad\uD800' } }),
+    /unpaired/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, title: 'x'.repeat(5000) } }),
+    /too long/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, durationSeconds: 'long' } }),
+    /durationSeconds/,
+  );
+  await assert.rejects(
+    send({ ...base, value: { ...base.value, lastPosition: Number.NaN } }),
+    /finite/,
+  );
+  assert.equal(await client.getTranscript('anything'), null, 'nothing was written');
+});
+
+test('listening-history values are canonicalized, clamped and bounded', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const messy = historyRecord({
+    updatedAt: 1000,
+    cover: 'javascript:alert(1)',
+    link: '/relative/link',
+    durationSeconds: 100,
+    lastPosition: 500,
+    publishedAt: null,
+    transcripts: [
+      { url: '/relative.vtt', type: 'vtt', language: 'fr' },
+      { url: 'https://example.test/a.vtt', type: 'VTT', language: ' fr ' },
+      { url: 'https://example.test/b.srt', type: 'srt', language: 'en' },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        url: `https://example.test/t${index}.vtt`, type: 'vtt', language: '',
+      })),
+    ],
+  });
+  const synced = await client.syncTranscripts(historyPayload([messy]));
+  const value = synced.activity.listeningHistory[0].value;
+  assert.deepEqual(Object.keys(value), [
+    'feedUrl', 'episodeId', 'title', 'source', 'description', 'cover', 'audioUrl', 'link',
+    'durationSeconds', 'publishedAt', 'transcripts', 'lastPlayedAt', 'lastPosition',
+  ]);
+  assert.equal(value.cover, null, 'an unsafe cover is dropped, not fatal');
+  assert.equal(value.link, null, 'a site-relative link is dropped, not fatal');
+  assert.equal(value.durationSeconds, 100);
+  assert.equal(value.lastPosition, 100, 'position is clamped to the duration');
+  assert.equal(value.publishedAt, null);
+  assert.equal(value.transcripts.length, 12);
+  assert.deepEqual(value.transcripts[0],
+    { url: 'https://example.test/a.vtt', type: 'vtt', language: 'fr' });
+  assert.deepEqual(value.transcripts[1],
+    { url: 'https://example.test/b.srt', type: 'srt', language: 'en' });
+
+  const clamped = await client.syncTranscripts(historyPayload([
+    historyRecord({ episodeId: 'ep-2', updatedAt: 1100, durationSeconds: -5, lastPosition: -30 }),
+  ]));
+  const second = clamped.activity.listeningHistory.find(item => item.value.episodeId === 'ep-2');
+  assert.equal(second.value.durationSeconds, null);
+  assert.equal(second.value.lastPosition, 0);
+
+  // Descriptive text is repaired; an unpaired surrogate must not block sync.
+  const repaired = await client.syncTranscripts(historyPayload([
+    historyRecord({
+      episodeId: 'ep-3', updatedAt: 1200, title: '\uD800 bad', description: 'ok \uDC00',
+    }),
+  ]));
+  const third = repaired.activity.listeningHistory.find(item => item.value.episodeId === 'ep-3');
+  assert.equal(third.value.title, '\uFFFD bad');
+  assert.equal(third.value.description, 'ok \uFFFD');
+});
+
+test('a path-like episode id stays inert history metadata', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const record = historyRecord({
+    episodeId: '../../outside',
+    audioUrl: 'https://example.test/outside.mp3',
+    lastPlayedAt: '2026-01-03T00:00:00.000Z',
+  });
+  const synced = await client.syncTranscripts(historyPayload([record]));
+  assert.equal(synced.activity.listeningHistory[0].value.episodeId, '../../outside');
+  assert.equal((await listFiles(dataDir)).some(file => file.includes('outside')), false);
+  const remote = [...server.files.keys()].filter(file => file.startsWith(HISTORY_FOLDER));
+  assert.equal(remote.length, 1);
+  assert.match(remote[0].slice(HISTORY_FOLDER.length), /^[0-9a-f]{64}\.json$/);
+});
+
+test('history compaction keeps a whole batch while any record in it is useful', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const dirC = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  const clientC = createTranscriptLibrary({ dataDir: dirC, safeStorage: fakeSafeStorage() });
+  for (const client of [clientA, clientB, clientC]) await settings(client, server);
+
+  const older = historyRecord({
+    episodeId: 'old', updatedAt: 100, lastPlayedAt: '2026-01-02T01:00:00.000Z',
+  });
+  const kept = historyRecord({
+    episodeId: 'keep', updatedAt: 500, lastPlayedAt: '2026-01-02T03:00:00.000Z',
+  });
+  await clientA.syncTranscripts(historyPayload([kept, older]));
+  assert.equal(batchFiles(server, 'listening-history').length, 1);
+
+  // Only 'old' is superseded; the batch also holds the winning 'keep' record,
+  // so the whole batch must stay.
+  const newer = historyRecord({
+    episodeId: 'old', updatedAt: 200, lastPlayedAt: '2026-01-02T02:00:00.000Z',
+  });
+  const second = await clientB.syncTranscripts(historyPayload([newer]));
+  assert.equal(second.activity.listeningHistory.length, 2);
+  assert.equal(batchFiles(server, 'listening-history').length, 2);
+
+  // Now both records in the first batch are superseded, one by an upload and
+  // one by a verified remote record, so the whole batch can go.
+  const keptNewer = historyRecord({
+    episodeId: 'keep', updatedAt: 600, lastPlayedAt: '2026-01-02T04:00:00.000Z',
+  });
+  await clientC.syncTranscripts(historyPayload([keptNewer]));
+  assert.equal(batchFiles(server, 'listening-history').length, 2);
+
+  const freshDir = await temporaryDirectory(t);
+  const fresh = createTranscriptLibrary({ dataDir: freshDir, safeStorage: fakeSafeStorage() });
+  await settings(fresh, server);
+  const pulled = await fresh.syncTranscripts(historyPayload([]));
+  assert.equal(pulled.activity.listeningHistory.length, 2);
+  assert.deepEqual(
+    pulled.activity.listeningHistory.map(item => [item.value.episodeId, item.updatedAt]),
+    [['keep', 600], ['old', 200]],
+  );
+});
+
+test('history compaction never deletes equal revisions or deterministic ties', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+
+  const tieAlpha = historyRecord({ episodeId: 'tie', updatedAt: 100, title: 'Alpha' });
+  const tieBeta = historyRecord({ episodeId: 'tie', updatedAt: 100, title: 'Beta' });
+  seedHistory(server, [tieAlpha]);
+  seedHistory(server, [tieBeta]);
+  const repeated = historyRecord({ episodeId: 'dup', updatedAt: 100, title: 'Same' });
+  const other = historyRecord({ episodeId: 'other', updatedAt: 900, title: 'Other' });
+  seedHistory(server, [repeated]);
+  seedHistory(server, [repeated, other]);
+  assert.equal(batchFiles(server, 'listening-history').length, 4);
+
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const pulled = await client.syncTranscripts(historyPayload([]));
+  const tie = pulled.activity.listeningHistory.find(item => item.value.episodeId === 'tie');
+  assert.equal(tie.value.title, 'Beta', 'the canonical value string breaks the tie');
+  assert.equal(batchFiles(server, 'listening-history').length, 4,
+    'equal revisions and ties justify no deletion');
+
+  // A strictly newer duplicate still compacts only the fully superseded batch;
+  // the batch that also holds the winning 'other' episode stays.
+  const repeatedNewer = historyRecord({ episodeId: 'dup', updatedAt: 200, title: 'Same' });
+  await client.syncTranscripts(historyPayload([repeatedNewer]));
+  assert.equal(batchFiles(server, 'listening-history').length, 4);
+});
+
+test('a failed history upload never deletes and a retry compacts', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const first = historyRecord({ updatedAt: 100 });
+  await client.syncTranscripts(historyPayload([first]));
+  assert.equal(server.deletes.length, 0);
+  assert.equal(batchFiles(server, 'listening-history').length, 1);
+
+  const second = historyRecord({ updatedAt: 200, lastPosition: 240 });
+  server.faults.PUT = 1;
+  await assert.rejects(client.syncTranscripts(historyPayload([second])), /HTTP 500/);
+  assert.equal(server.deletes.length, 0, 'no deletion follows a failed upload');
+  assert.equal(batchFiles(server, 'listening-history').length, 1);
+
+  const retried = await client.syncTranscripts(historyPayload([second]));
+  assert.deepEqual(retried.activity.listeningHistory, [second]);
+  assert.equal(batchFiles(server, 'listening-history').length, 1);
+  assert.equal(server.deletes.length, 1);
+});
+
+test('history sync still succeeds when the server rejects DELETE', async t => {
+  const server = await startFakeDav({ supportsDelete: false });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const first = historyRecord({ updatedAt: 100 });
+  await client.syncTranscripts(historyPayload([first]));
+  const second = historyRecord({ updatedAt: 200 });
+  const synced = await client.syncTranscripts(historyPayload([second]));
+  assert.deepEqual(synced.activity.listeningHistory, [second]);
+  assert.equal(server.deletes.length, 1);
+  assert.equal(batchFiles(server, 'listening-history').length, 2);
+});
+
+test('history batches respect the byte cap', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const bigDescription = 'd'.repeat(8000);
+  const bigUrl = `https://example.test/${'t'.repeat(8120)}.vtt`;
+  const records = Array.from({ length: 10 }, (_, index) => historyRecord({
+    episodeId: `ep-${index}`,
+    updatedAt: 1000 + index,
+    lastPlayedAt: new Date(Date.UTC(2026, 0, 2, 0, index)).toISOString(),
+    description: bigDescription,
+    transcripts: Array.from({ length: 12 }, () => ({ url: bigUrl, type: 'vtt', language: 'fr' })),
+  }));
+  const synced = await client.syncTranscripts(historyPayload(records));
+  assert.equal(synced.activity.listeningHistory.length, 10);
+  const files = batchFiles(server, 'listening-history');
+  assert.ok(files.length >= 2, 'the metadata was split into multiple batches');
+  for (const file of files) {
+    assert.ok(server.files.get(file).length <= 1024 * 1024);
+  }
+
+  const freshDir = await temporaryDirectory(t);
+  const fresh = createTranscriptLibrary({ dataDir: freshDir, safeStorage: fakeSafeStorage() });
+  await settings(fresh, server);
+  const pulled = await fresh.syncTranscripts(historyPayload([]));
+  assert.equal(pulled.activity.listeningHistory.length, 10);
+});
+
+test('an unverified listed history batch is not acknowledged and fails the sync', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const record = historyRecord({ updatedAt: 100 });
+  const { digest } = historyBatch([record]);
+  const remotePath = `${HISTORY_FOLDER}${digest}.json`;
+  server.files.set(remotePath, Buffer.from('{}'));
+
+  await assert.rejects(
+    client.syncTranscripts(historyPayload([record])),
+    /could not be verified/,
+  );
+  assert.equal(server.deletes.length, 0);
+
+  // The caller keeps the pending revision; once the corrupt bytes are gone a
+  // retry uploads it and settles the winner.
+  server.files.delete(remotePath);
+  const retried = await client.syncTranscripts(historyPayload([record]));
+  assert.deepEqual(retried.activity.listeningHistory, [record]);
+  assert.equal(server.files.get(remotePath).toString('utf8').includes(digest), true);
+});
+
+test('a 412 history upload settles only after a validated GET', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const record = historyRecord({ updatedAt: 100 });
+  const { digest, body } = historyBatch([record]);
+  const remotePath = `${HISTORY_FOLDER}${digest}.json`;
+  server.files.set(remotePath, body);
+  // A misleading listing size makes the normal read skip the batch, so the
+  // sync must fall back to the 412 + validated GET path.
+  server.sizeOverrides.set(remotePath, 2 * 1024 * 1024);
+
+  const synced = await client.syncTranscripts(historyPayload([record]));
+  assert.deepEqual(synced.activity.listeningHistory, [record]);
+  assert.equal(server.puts, 0, 'the existing immutable batch was reused');
+  assert.equal(server.deletes.length, 0);
 });
 
 /* --------------------------------------------------------------------------
