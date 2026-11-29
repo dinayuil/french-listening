@@ -980,6 +980,38 @@ async function readCurrentRecord(dataDir, id) {
   return raw === null ? null : parseRecord(raw);
 }
 
+// Lists only the current confirmed records, never the archive, so associating
+// retained audio with a transcript stays proportional to what the user has
+// now. Damaged or misnamed files are ignored, exactly like the sync scan.
+async function readCurrentTranscripts(dataDir) {
+  const transcriptsDir = join(dataDir, 'transcripts');
+  let entries;
+  try {
+    entries = await readdir(transcriptsDir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !LOCAL_HASH.test(entry.name)) continue;
+    try {
+      const record = parseRecord(await readFile(join(transcriptsDir, entry.name), 'utf8'));
+      if (`${sha256(record.id)}.json` !== entry.name) continue;
+      records.push({
+        id: record.id,
+        title: record.title,
+        source: record.source,
+        text: record.text,
+        savedAt: record.savedAt,
+      });
+    } catch {
+      // A damaged local file cannot be associated with retained audio.
+    }
+  }
+  return records;
+}
+
 function addRevision(byId, record) {
   let revisions = byId.get(record.id);
   if (!revisions) {
@@ -1624,6 +1656,10 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     });
   }
 
+  async function listCurrentTranscripts() {
+    return readCurrentTranscripts(root);
+  }
+
   async function getWebdavSettings() {
     return publicSettings(await readSettings(root));
   }
@@ -1922,6 +1958,7 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     getTranscript,
     saveTranscript,
     updateTranscript,
+    listCurrentTranscripts,
     getWebdavSettings,
     setWebdavSettings,
     testWebdav,

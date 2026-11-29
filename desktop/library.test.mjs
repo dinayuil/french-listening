@@ -229,7 +229,7 @@ test('confirmed records persist locally and settings never expose the password',
   const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
 
   assert.deepEqual(Object.keys(client).sort(), [
-    'getTranscript', 'getWebdavSettings', 'saveTranscript',
+    'getTranscript', 'getWebdavSettings', 'listCurrentTranscripts', 'saveTranscript',
     'setWebdavSettings', 'syncTranscripts', 'testWebdav', 'updateTranscript',
   ]);
   assert.equal('saveDraft' in client, false);

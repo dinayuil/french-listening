@@ -4,7 +4,7 @@
 
 将 Windows x64 便携版 `Ecoute-*-Portable.exe` 放在可写文件夹中，双击即可打开。首次运行会在 EXE 旁创建 `Ecoute-data` 保存订阅、打卡和字幕。移动程序时请一并移动这个文件夹。换电脑或 Windows 用户后，需要重新填写 WebDAV 密码。
 
-- 播客音频保存在 `Ecoute-data/episode-audio/`，已确认的转录文件保存在 `Ecoute-data/transcripts/`。下载的音频先用于转录和预览，确认保存字幕后才长期保留。
+- 播客音频保存在 `Ecoute-data/episode-audio/`，已确认的转录文件保存在 `Ecoute-data/transcripts/`。转录预览使用的音频在确认保存字幕后长期保留，也会在「已下载」中出现。
 
 便携版自带 Vibe 转录引擎、FFmpeg 和约 60 MB 的多语 Whisper Base 模型。可在应用内下载并切换到 Small（约 190 MB）或 Large v3 Turbo（约 574 MB）。模型下载完成后，转录在这台电脑上运行。
 
@@ -15,11 +15,19 @@
 - 点「编辑字幕」可再次校对法语原文和中文译文。修改保留时间轴和本机配对的音频。开启 WebDAV 时，保存的法语字幕和中文译文一起同步。
 - Windows 版会用本次下载的同一份播客音频进行转录和回听。保存新字幕后，这份音频也保存在当前设备。旧字幕或从 WebDAV 恢复的字幕可能对应另一版广告，可在当前设备重新生成以对齐时间轴。
 - 在「WebDAV 同步」填写已有的 WebDAV 父目录地址及账号，支持 `http://` 和 `https://`。应用会在其中创建 `french-listening/`，并在里面分类保存字幕、打卡、RSS 订阅和收听历史。收听历史放在 `listening-history/`。
-- WebDAV 双向同步已保存的字幕、打卡、RSS 订阅和收听历史。开启后，这些记录会在后台同步。换设备时配置同一个父目录，再点「立即同步」。打卡按日期合并，订阅按 RSS 地址合并，取消打卡和退订也会同步。
+- WebDAV 双向同步已保存的字幕、打卡、RSS 订阅和收听历史。开启后，客户端启动、恢复联网、保存字幕、打卡或修改订阅时会尝试后台同步。收听进度分批同步，暂停或切换节目时也会尝试同步。换设备时配置同一个父目录，点「立即同步」可马上拉取。关闭自动同步后仍可手动同步。
 - 收听历史按 RSS 地址和单集标识合并，同一单集以最近的收听记录为准，包括续听位置。升级会保留本机已有记录，下次同步时一并上传。
 - 转录草稿是还在预览的生成字幕。关闭预览会丢弃草稿，点「确认保存」后才写入转录文件。播客音频和模型保存在本机。HTTP 连接以明文传输，密码在本机由 Windows 加密保存。
 
 从源码构建需要 Windows x64 和 Node.js 22 或更新版本。在项目目录运行 `npm install`，再运行 `npm run desktop:build`。便携版 EXE 输出到 `dist/`。
+
+## Android 客户端
+
+安装 GitHub Release 中的 `Ecoute-*-Android.apk`。Android 版支持播放播客、订阅、收听历史、打卡、导入和编辑字幕，以及 WebDAV 同步。可以读取 Windows 版同步过来的双语字幕。需要本地转录或自动生成译文时，在 Windows 版操作并保存。
+
+从源码构建需要 Node.js 22 或更新版本、JDK 21、Android SDK 35、NDK `28.2.13676358` 和 CMake `3.22.1`。在项目根目录运行 `npm ci`、`node android/prepare.mjs`，再用 `./android/gradlew -p android :app:assembleRelease` 打包。Windows 上使用 `./android/gradlew.bat`。
+
+本地签名文件保存在 Git 忽略的 `android/.signing/release.p12` 和 `android/.signing/signing.json`。GitHub Actions 使用仓库的 Actions Secrets 给 APK 签名。覆盖安装需要沿用同一签名。
 
 ## 启动网页版
 
@@ -35,7 +43,8 @@ npm start
 ## 使用
 
 - 打开「正在练习」继续收听当前选中的节目或内置示范，从订阅列表点击「精听」也会进入这里。
-- 「收听历史」按最近收听时间排列，可按节目名或单集标题查找。应用保留最近 2,000 个播放过的播客单集。旧单集即使已不在 RSS 列表里，也能从这里重新打开，并定位到上次听到的位置。Windows 客户端可通过 WebDAV 同步这些记录。
+- 「收听历史」按最近收听时间排列，可按节目名或单集标题查找。应用保留最近 2,000 个播放过的播客单集。旧单集即使已不在 RSS 列表里，也能从这里重新打开，并定位到上次听到的位置。Windows 和 Android 客户端可通过 WebDAV 同步这些记录。
+- 在客户端的节目列表或练习页点「下载音频」，然后在「已下载」中打开节目，可离线收听。每台设备单独保存下载文件。WebDAV 同步字幕和续听位置。
 - 在「订阅节目」粘贴播客的公开 RSS 地址添加订阅。Le Crayon 和 HugoDécrypte 已预设，可移除并重新添加。 [Le Crayon RSS](https://feeds.acast.com/public/shows/6929ae46a443330de9a91585) · [HugoDécrypte RSS](https://feeds.acast.com/public/shows/95497e34-ecc2-596a-b910-bb3342918621) · [InnerFrench RSS](https://podcast.innerfrench.com/feed.xml)
 - 节目的 RSS 如果提供了转录文件，网页会尝试读取。也可以从练习页导入 SRT、VTT 或 TXT，或粘贴公开的字幕文件地址。带时间戳的字幕支持点按跳转。
 - 可以添加支持嵌入的 YouTube 视频，然后导入自己已有的字幕文件。

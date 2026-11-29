@@ -79,27 +79,46 @@ async function serveFile(request, response, file, { type, seekable, cacheControl
   await pipeline(createReadStream(file, range ?? undefined), response);
 }
 
-export function createListeningServer({ desktop = false, resolveDesktopAudio } = {}) {
+const appContentSecurityPolicy = [
+  "default-src 'self'", "script-src 'self'", "connect-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: https: http:",
+  "media-src 'self' https: http: blob:", "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
+  "frame-ancestors 'none'", "object-src 'none'", "base-uri 'none'", "form-action 'none'",
+].join('; ');
+
+export function createListeningServer({ desktop = false, resolveDesktopAudio, android = null } = {}) {
   return createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
-    response.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    // Android pages carry a one-time bootstrap token in their first URL, so the
+    // app never emits a referrer; the web and desktop builds keep their policy.
+    response.setHeader('Referrer-Policy', android ? 'no-referrer' : 'strict-origin-when-cross-origin');
 
     try {
-      if (desktop && request.headers.host !== `127.0.0.1:${request.socket.localPort}`) {
+      const url = new URL(request.url, 'http://localhost');
+      if (android) {
+        // The Android WebView is the only allowed client. An exact loopback
+        // Host blocks DNS rebinding, and all privileged routes are handled by
+        // the host module before any static content is served.
+        if (request.headers.host !== `127.0.0.1:${request.socket.localPort}`) {
+          response.writeHead(403).end();
+          return;
+        }
+        response.setHeader('Content-Security-Policy', appContentSecurityPolicy);
+        response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        if (await android.handle(request, response, url)) return;
+        if (!android.allow(request, url)) {
+          response.writeHead(403).end();
+          return;
+        }
+      } else if (desktop && request.headers.host !== `127.0.0.1:${request.socket.localPort}`) {
         response.writeHead(403).end();
         return;
       }
       if (desktop) {
-        response.setHeader('Content-Security-Policy', [
-          "default-src 'self'", "script-src 'self'", "connect-src 'self'",
-          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-          "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: https: http:",
-          "media-src 'self' https: http: blob:", "frame-src https://www.youtube.com https://www.youtube-nocookie.com",
-          "frame-ancestors 'none'", "object-src 'none'", "base-uri 'none'", "form-action 'none'",
-        ].join('; '));
+        response.setHeader('Content-Security-Policy', appContentSecurityPolicy);
       }
-      const url = new URL(request.url, 'http://localhost');
-      if (desktop && resolveDesktopAudio && url.pathname.startsWith('/desktop-audio/')) {
+      if ((desktop || android) && resolveDesktopAudio && url.pathname.startsWith('/desktop-audio/')) {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
           response.writeHead(405, { Allow: 'GET, HEAD' }).end();
           return;

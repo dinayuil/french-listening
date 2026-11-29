@@ -6708,3 +6708,101 @@ span.editor-block__range {
     max-height: none;
   }
 }
+
+/* =========================================================
+   Downloaded podcasts
+   ========================================================= */
+
+.mobile-nav.has-downloads {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+.download-row {
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 13px;
+  padding: 13px 15px;
+}
+
+.download-row .history-cover {
+  width: 64px;
+  height: 64px;
+}
+
+.download-row .history-row__title {
+  font-size: 1.02rem;
+}
+
+.download-row .history-row__desc {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.download-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 38px 22px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-align: center;
+  background: rgba(251, 247, 239, 0.42);
+  border: 1px dashed var(--line-strong);
+}
+
+.download-inline-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px 13px;
+  color: var(--accent-deep);
+  font-size: 0.7rem;
+  line-height: 1.6;
+  background: rgba(168, 66, 42, 0.07);
+  border: 1px solid rgba(168, 66, 42, 0.18);
+}
+
+.download-inline-error .text-button {
+  color: var(--accent-deep);
+}
+
+.is-downloaded {
+  opacity: 0.72;
+}
+
+@media (max-width: 640px) {
+  .download-row {
+    grid-template-columns: 52px minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px 12px;
+  }
+
+  .download-row .history-cover {
+    width: 52px;
+    height: 52px;
+  }
+
+  .download-row .history-cover__fallback {
+    font-size: 1.3rem;
+  }
+
+  .download-row .history-row__title {
+    font-size: 0.95rem;
+  }
+
+  .download-row .history-row__meta {
+    font-size: 0.58rem;
+  }
+
+  .download-row .history-row__desc {
+    -webkit-line-clamp: 1;
+  }
+
+  .download-inline-error {
+    align-items: flex-start;
+  }
+}

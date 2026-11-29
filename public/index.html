@@ -66,6 +66,10 @@
           <span class="side-nav__label">收听历史</span>
           <span class="side-nav__line" aria-hidden="true"></span>
         </a>
+        <a class="side-nav__link" href="#/downloads" data-nav="downloads" data-downloads-nav hidden>
+          <span class="side-nav__label">已下载节目</span>
+          <span class="side-nav__line" aria-hidden="true"></span>
+        </a>
         <a class="side-nav__link" href="#/subscriptions" data-nav="subscriptions">
           <span class="side-nav__label">订阅节目</span>
           <span class="side-nav__line" aria-hidden="true"></span>
@@ -144,6 +148,10 @@
     <a href="#/history" data-nav="history">
       <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
       <span>收听历史</span>
+    </a>
+    <a href="#/downloads" data-nav="downloads" data-downloads-nav hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+      <span>已下载</span>
     </a>
     <a href="#/subscriptions" data-nav="subscriptions">
       <svg class="icon" aria-hidden="true"><use href="#i-rss"></use></svg>
@@ -396,7 +404,7 @@
             <span class="field__help">开启后，确认保存字幕、打卡、修改订阅或收听播客都会在后台同步一次；失败会保留本机数据，可在这里重试。</span>
           </span>
         </label>
-        <p class="field__help">
+        <p class="field__help" id="desktop-webdav-password-note">
           密码由桌面应用保存，这里不会显示已保存的密码；留空表示保持现有密码不变。
         </p>
 

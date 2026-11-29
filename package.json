@@ -1,6 +1,6 @@
 {
   "name": "french-listening",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "description": "French listening practice with local transcription and WebDAV subtitle sync",
   "author": "écoute contributors",
   "private": true,
@@ -38,7 +38,8 @@
       "package.json",
       "!desktop/prepare-vibe.mjs",
       "!desktop/prepare-translation.mjs",
-      "!desktop/*.test.mjs"
+      "!desktop/*.test.mjs",
+      "!lib/*.test.mjs"
     ],
     "extraResources": [
       { "from": "build/vibe", "to": "vibe" },

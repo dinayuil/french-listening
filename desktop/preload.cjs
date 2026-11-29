@@ -10,6 +10,7 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.location
     'translateTranscript', 'cancelTranslation',
     'getWebdavSettings', 'setWebdavSettings', 'testWebdav', 'syncWebdav',
     'discardAudioSnapshot',
+    'listDownloadedPodcasts', 'downloadPodcast',
   ];
   const api = Object.fromEntries(
     methods.map(method => [method, payload => ipcRenderer.invoke(`ecoute:${method}`, payload)]),

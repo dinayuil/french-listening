@@ -54,7 +54,12 @@
   const HISTORY_SYNC_INTERVAL_MS = 60000;
   const HISTORY_SYNC_FIRST_MS = 1200;
   const WEBDAV_STARTUP_SYNC_MS = 600;
-  const ROUTES = ["today", "history", "subscriptions", "checkin"];
+  const ROUTES = ["today", "history", "downloads", "subscriptions", "checkin"];
+  const PLATFORM = Object.freeze({
+    web: "web",
+    desktop: "desktop",
+    android: "android",
+  });
 
   const demo = Object.freeze({
     kind: "audio",
@@ -75,6 +80,7 @@
 
   const state = {
     view: null,
+    platform: PLATFORM.web,
     subscriptions: [],
     feeds: new Map(),
     videos: [],
@@ -98,6 +104,17 @@
     storageOk: true,
     storageWarningShown: false,
     pendingPracticeFocus: false,
+    downloads: {
+      available: false,
+      loaded: false,
+      loading: false,
+      error: "",
+      items: [],
+      byId: new Map(),
+      request: null,
+      busy: new Set(),
+      activationToken: 0,
+    },
     youtube: {
       token: 0,
       player: null,
@@ -899,7 +916,7 @@
         typeof practice.episodeId === "string" &&
         practice.episodeId.trim() &&
         listeningHistoryKey(practice.feedUrl, practice.episodeId) &&
-        asHttpUrl(practice.audioUrl),
+        remoteEpisodeAudioUrl(practice.audioUrl),
     );
   }
 
@@ -925,7 +942,7 @@
       source: clipText(ninthOr(practice.source, hostOf(feedUrl) || "播客"), 160),
       description: clipText(cleanText(practice.description), 600),
       cover: asHttpUrl(practice.cover, { image: true }),
-      audioUrl: asHttpUrl(practice.audioUrl),
+      audioUrl: remoteEpisodeAudioUrl(practice.audioUrl),
       link: asHttpUrl(practice.link),
       durationSeconds: Number.isFinite(total) && total > 0 ? total : null,
       publishedAt: published ? published.toISOString() : null,
@@ -2019,8 +2036,17 @@
   }
 
   /* ------------------------------------------------------------------
-     Desktop bridge: local models, generated transcripts, WebDAV
+     Client bridge: local models on desktop, shared library on Android
      ------------------------------------------------------------------ */
+
+  function hasAndroidBridge() {
+    return Boolean(window.ecouteAndroid && typeof window.ecouteAndroid === "object");
+  }
+
+  function androidApi() {
+    const api = window.ecouteAndroid;
+    return api && typeof api === "object" ? api : null;
+  }
 
   function hasDesktopBridge() {
     return Boolean(window.ecouteDesktop && typeof window.ecouteDesktop === "object");
@@ -2044,6 +2070,51 @@
     return api;
   }
 
+  function isAndroidClient() {
+    return state.platform === PLATFORM.android;
+  }
+
+  function platformFromBridge() {
+    if (hasAndroidBridge()) return PLATFORM.android;
+    if (desktopApi()) return PLATFORM.desktop;
+    return PLATFORM.web;
+  }
+
+  // Shared transcript library and WebDAV surface. Android has no local
+  // models, but it uses the same record shape as the desktop library.
+  function clientApi() {
+    return hasAndroidBridge() ? androidApi() : desktopApi();
+  }
+
+  function clientTranscriptApi() {
+    const api = clientApi();
+    if (!api) return null;
+    const required = ["getTranscript", "saveTranscript"];
+    return required.every((name) => typeof api[name] === "function") ? api : null;
+  }
+
+  function clientEditingApi() {
+    const api = clientApi();
+    return api && typeof api.updateTranscript === "function" ? api : null;
+  }
+
+  function clientWebdavApi() {
+    const api = clientApi();
+    if (!api) return null;
+    const required = [
+      "getWebdavSettings",
+      "setWebdavSettings",
+      "testWebdav",
+      "syncWebdav",
+    ];
+    return required.every((name) => typeof api[name] === "function") ? api : null;
+  }
+
+  function clientTranslationParagraphApi() {
+    const api = clientApi();
+    return api && typeof api.translationParagraphs === "function" ? api : null;
+  }
+
   function desktopIdForPractice(practice) {
     if (!practice) return "";
     if (practice.isDemo) return "demo:une-nouvelle-vie-pour-les-livres";
@@ -2057,6 +2128,208 @@
     }
     if (!feedUrl || !practice.episodeId) return "";
     return JSON.stringify(["rss", feedUrl, String(practice.episodeId)]);
+  }
+
+  /* ------------------------------------------------------------------
+     Downloaded podcast audio
+     ------------------------------------------------------------------ */
+
+  function downloadsApi() {
+    const api = hasAndroidBridge()
+      ? androidApi()
+      : hasDesktopBridge()
+        ? window.ecouteDesktop
+        : null;
+    if (!api || typeof api !== "object") return null;
+    return typeof api.listDownloadedPodcasts === "function" &&
+      typeof api.downloadPodcast === "function"
+      ? api
+      : null;
+  }
+
+  // Local audio is served by the native shell through a same-origin Range
+  // route. Never treat an external URL or a data/blob URL as a local file.
+  function localAudioSourceUrl(value) {
+    if (typeof value !== "string") return "";
+    const raw = value.trim();
+    if (!raw) return "";
+    try {
+      const url = new URL(raw, window.location.href);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+      if (url.origin !== window.location.origin) return "";
+      url.hash = "";
+      return `${url.pathname}${url.search}`;
+    } catch {
+      return "";
+    }
+  }
+
+  // Transcript-linked audio is either the desktop exact-audio snapshot route
+  // or another same-origin Range route provided by a native client.
+  function transcriptAudioSourceUrl(value) {
+    return trustedDesktopAudioUrl(value) || localAudioSourceUrl(value);
+  }
+
+  // Only the public RSS audio URL may be stored in history or sent to WebDAV.
+  function remoteEpisodeAudioUrl(value) {
+    const url = asHttpUrl(value);
+    if (!url) return null;
+    try {
+      if (new URL(url).origin === window.location.origin) return null;
+    } catch {
+      return null;
+    }
+    return url;
+  }
+
+  function downloadFeedUrlForPractice(practice) {
+    if (!practice) return "";
+    let feedUrl = typeof practice.feedUrl === "string" ? practice.feedUrl.trim() : "";
+    if (!feedUrl && practice.feedId) {
+      const subscription = state.subscriptions.find((item) => item.id === practice.feedId);
+      if (subscription) feedUrl = subscription.url;
+    }
+    return canonicalActivityFeedUrl(feedUrl) || feedUrl;
+  }
+
+  function parseDownloadId(value) {
+    if (typeof value !== "string" || value.length > 8192) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 3 || parsed[0] !== "rss") return null;
+    if (typeof parsed[1] !== "string" || typeof parsed[2] !== "string") return null;
+    const feedUrl = canonicalActivityFeedUrl(parsed[1]);
+    const episodeId = parsed[2].trim().slice(0, HISTORY_EPISODE_ID_MAX);
+    if (!feedUrl || !episodeId) return null;
+    return { feedUrl, episodeId };
+  }
+
+  function downloadIdCandidatesForPractice(practice) {
+    if (!practice || practice.kind !== "audio" || practice.isDemo) return [];
+    const ids = [];
+    if (typeof practice.downloadId === "string" && practice.downloadId) {
+      ids.push(practice.downloadId);
+    }
+    const direct = desktopIdForPractice(practice);
+    if (direct) ids.push(direct);
+    const feedUrl = downloadFeedUrlForPractice(practice);
+    if (feedUrl && practice.episodeId) {
+      ids.push(JSON.stringify(["rss", feedUrl, String(practice.episodeId)]));
+    }
+    return [...new Set(ids)];
+  }
+
+  function downloadedRowFor(practice) {
+    const downloads = state.downloads;
+    for (const id of downloadIdCandidatesForPractice(practice)) {
+      const row = downloads.byId.get(id);
+      if (row) return row;
+    }
+    return null;
+  }
+
+  function practiceLocalAudioUrl(practice) {
+    if (!practice || practice.kind !== "audio") return "";
+    const direct = localAudioSourceUrl(practice.localAudioUrl);
+    if (direct) return direct;
+    const row = downloadedRowFor(practice);
+    return row ? localAudioSourceUrl(row.localAudioUrl) : "";
+  }
+
+  function sanitizeDownloadedPodcast(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const idValue =
+      typeof raw.id === "string"
+        ? raw.id.trim().slice(0, 8192)
+        : "";
+    const parsedId = parseDownloadId(idValue);
+    const feedUrl =
+      canonicalActivityFeedUrl(raw.feedUrl) || parsedId?.feedUrl || "";
+    const episodeId =
+      typeof raw.episodeId === "string"
+        ? raw.episodeId.trim().slice(0, HISTORY_EPISODE_ID_MAX)
+        : parsedId?.episodeId || "";
+    const canonicalId =
+      feedUrl && episodeId ? JSON.stringify(["rss", feedUrl, episodeId]) : "";
+    const id = idValue || canonicalId;
+    const localAudioUrl = localAudioSourceUrl(raw.localAudioUrl);
+    if (!id || !localAudioUrl) return null;
+
+    const duration = Number(raw.durationSeconds);
+    const published = parseDate(raw.publishedAt);
+    const downloaded = parseDate(raw.downloadedAt);
+    const size = Number(raw.size);
+    const transcripts = Array.isArray(raw.transcripts)
+      ? raw.transcripts
+          .map(normalizeTranscriptCandidate)
+          .filter(Boolean)
+          .slice(0, HISTORY_TRANSCRIPT_LIMIT)
+      : [];
+    const title = clipText(ninthOr(raw.title, "未命名节目"), 300);
+    return {
+      id,
+      canonicalId,
+      feedUrl,
+      episodeId,
+      title,
+      source: clipText(
+        ninthOr(raw.source, feedUrl ? hostOf(feedUrl) : "播客"),
+        160,
+      ),
+      description: clipText(cleanText(raw.description), 600),
+      cover: asHttpUrl(raw.cover, { image: true }),
+      audioUrl: remoteEpisodeAudioUrl(raw.audioUrl),
+      link: asHttpUrl(raw.link),
+      durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
+      publishedAt: published ? published.toISOString() : null,
+      transcripts,
+      localAudioUrl,
+      downloadedAt: downloaded ? downloaded.toISOString() : null,
+      size: Number.isFinite(size) && size > 0 ? size : 0,
+    };
+  }
+
+  function setDownloadedPodcasts(raw) {
+    const downloads = state.downloads;
+    const rows = (Array.isArray(raw) ? raw : [])
+      .map(sanitizeDownloadedPodcast)
+      .filter(Boolean);
+    const deduped = new Map();
+    for (const row of rows) {
+      const key = row.id;
+      if (!deduped.has(key)) deduped.set(key, row);
+    }
+    const items = [...deduped.values()].sort((a, b) => {
+      const left = parseDate(a.downloadedAt)?.getTime() || 0;
+      const right = parseDate(b.downloadedAt)?.getTime() || 0;
+      if (left !== right) return right - left;
+      return a.title > b.title ? 1 : a.title < b.title ? -1 : 0;
+    });
+    const byId = new Map();
+    for (const row of items) {
+      byId.set(row.id, row);
+      if (row.canonicalId && !byId.has(row.canonicalId)) {
+        byId.set(row.canonicalId, row);
+      }
+    }
+    downloads.items = items;
+    downloads.byId = byId;
+    downloads.loaded = true;
+    downloads.error = "";
+  }
+
+  function addDownloadedPodcast(raw) {
+    const row = sanitizeDownloadedPodcast(raw);
+    if (!row) return null;
+    const downloads = state.downloads;
+    const items = downloads.items.filter((item) => item.id !== row.id);
+    items.push(row);
+    setDownloadedPodcasts(items);
+    return row;
   }
 
   /* ------------------------------------------------------------------
@@ -2566,7 +2839,12 @@
     return desktop.models.find((model) => model.id === desktop.selectedModelId) || null;
   }
 
-  function desktopErrorText(error, fallback = "桌面功能暂时不可用，请稍后再试。") {
+  function desktopErrorText(error, fallback = "") {
+    const resolvedFallback =
+      fallback ||
+      (isAndroidClient()
+        ? "Android 功能暂时不可用，请稍后再试。"
+        : "桌面功能暂时不可用，请稍后再试。");
     let message =
       error && typeof error.message === "string"
         ? error.message
@@ -2578,13 +2856,12 @@
       .replace(/^Error invoking remote method "[^"]*":\s*/i, "")
       .replace(/^(?:Error:\s*)+/i, "")
       .trim();
-    if (!message) return fallback;
+    if (!message) return resolvedFallback;
     return message.length > 280 ? `${message.slice(0, 277).trimEnd()}…` : message;
   }
 
   function desktopCanUpdateTranscript() {
-    const api = desktopApi();
-    return Boolean(api && typeof api.updateTranscript === "function");
+    return Boolean(clientEditingApi());
   }
 
   function sanitizeTranslationBlock(raw) {
@@ -3156,7 +3433,9 @@
           ? raw.title.trim().slice(0, 200)
           : typeof fallback.title === "string" && fallback.title.trim()
             ? fallback.title.trim().slice(0, 200)
-            : "本机生成字幕",
+            : isAndroidClient()
+              ? "已保存字幕"
+              : "本机生成字幕",
       source:
         typeof raw.source === "string"
           ? raw.source.trim().slice(0, 200)
@@ -3164,8 +3443,8 @@
             ? fallback.source.trim().slice(0, 200)
             : "",
       audioUrl:
-        trustedDesktopAudioUrl(raw.audioUrl) ||
-        trustedDesktopAudioUrl(fallback.audioUrl),
+        transcriptAudioSourceUrl(raw.audioUrl) ||
+        transcriptAudioSourceUrl(fallback.audioUrl),
       text,
       translation,
       savedAt:
@@ -3193,17 +3472,17 @@
     cancelTranscriptRecordLoad(record);
     record.status = "ready";
     record.source = "desktop";
-    record.sourceLabel = "本机生成字幕";
+    record.sourceLabel = isAndroidClient() ? "已保存字幕" : "本机生成字幕";
     record.format = parsed.format;
     record.cues = parsed.cues;
     record.paragraphs = parsed.paragraphs;
-    record.name = saved.title || "本机生成字幕";
+    record.name = saved.title || (isAndroidClient() ? "已保存字幕" : "本机生成字幕");
     record.importedAt = saved.savedAt || null;
     record.desktopId = saved.id;
     record.desktopSavedAt = saved.savedAt || null;
     record.desktopRevision = saved.revision || "";
     record.translation = saved.translation || null;
-    record.audioUrl = trustedDesktopAudioUrl(saved.audioUrl);
+    record.audioUrl = transcriptAudioSourceUrl(saved.audioUrl);
     record.transcriptUrl = null;
     record.language = parsed.cues.length ? "fr" : "";
     record.error = "";
@@ -3214,7 +3493,7 @@
   }
 
   function ensureDesktopSavedTranscript(practice, options = {}) {
-    const api = desktopApi();
+    const api = clientTranscriptApi();
     const desktop = state.desktop;
     if (!api || !practice) return Promise.resolve(false);
     const id = desktopIdForPractice(practice);
@@ -3802,9 +4081,13 @@
   }
 
   async function requestTranslationSourceBlocks(editor) {
-    const api = desktopApi();
-    if (!api || typeof api.translationParagraphs !== "function") {
-      throw new Error("当前桌面版本还不能按段落拆分手动中文。请更新桌面应用后再试。");
+    const api = clientTranslationParagraphApi();
+    if (!api) {
+      throw new Error(
+        isAndroidClient()
+          ? "当前 Android 版本还不能按段落拆分手动中文，请更新应用后再试。"
+          : "当前桌面版本还不能按段落拆分手动中文。请更新桌面应用后再试。",
+      );
     }
     const cues = editor.cues.map((cue) => ({
       start: cue.start,
@@ -4133,6 +4416,48 @@
   }
 
   function buildEditorTranslationTools(editor) {
+    if (isAndroidClient()) {
+      const controls = h("div", { class: "editor-model" });
+      controls.appendChild(
+        h(
+          "div",
+          { class: "editor-model__head" },
+          h("span", { class: "editor-model__label", text: "中文译文" }),
+          editor.translation
+            ? h("span", { class: "editor-model__ready" }, icon("check"), "已有译文")
+            : null,
+        ),
+      );
+      controls.appendChild(
+        h("p", {
+          class: "editor-model__status",
+          text: editor.translation
+            ? "可以逐段修改中文；Android 版不会在本机生成新的译文。"
+            : "Android 版不含翻译模型，可以手动填写中文，或使用从电脑同步的译文。",
+        }),
+      );
+      if (!editor.translation) {
+        controls.appendChild(
+          h(
+            "div",
+            { class: "editor-model__actions" },
+            h(
+              "button",
+              {
+                class: "button button--primary button--small",
+                type: "button",
+                "data-editor-action": "manual",
+                disabled: editor.translating || editor.saving || editor.manualBusy,
+              },
+              icon("plus"),
+              editor.manualBusy ? "正在拆分段落…" : "手动填写中文",
+            ),
+          ),
+        );
+      }
+      return controls;
+    }
+
     const translation = state.desktop.translation;
     const model = selectedTranslationModel();
     const downloadingSelected = Boolean(
@@ -4275,17 +4600,19 @@
         h(
           "div",
           { class: "editor-section__aside" },
-          h(
-            "button",
-            {
-              class: "text-button editor-model-settings-link",
-              type: "button",
-              "data-editor-action": "open-model-settings",
-              "aria-haspopup": "dialog",
-              title: "在客户端设置中选择或下载翻译模型",
-            },
-            "客户端设置",
-          ),
+          isAndroidClient()
+            ? null
+            : h(
+                "button",
+                {
+                  class: "text-button editor-model-settings-link",
+                  type: "button",
+                  "data-editor-action": "open-model-settings",
+                  "aria-haspopup": "dialog",
+                  title: "在客户端设置中选择或下载翻译模型",
+                },
+                "客户端设置",
+              ),
           editor.translation
             ? h(
                 "button",
@@ -4307,7 +4634,9 @@
       ),
       h("p", {
         class: "editor-hint",
-        text: "中文按意思完整的法语段落对应。生成只会产生草稿；空白段落不会保存，可以先填一部分。检查后点「保存修改」才写入本机。",
+        text: isAndroidClient()
+          ? "中文按意思完整的法语段落对应。空白段落不会保存，可以先填一部分；检查后点「保存修改」才写入本机。"
+          : "中文按意思完整的法语段落对应。生成只会产生草稿；空白段落不会保存，可以先填一部分。检查后点「保存修改」才写入本机。",
       }),
       buildEditorTranslationTools(editor),
     );
@@ -4384,7 +4713,9 @@
             { class: "editor-review-banner", role: "status" },
             icon("alert"),
             h("p", {
-              text: "法语字幕改过，旧中文仍然保留，但可能已经对不上。重新生成并保存后才会更新译文。",
+              text: isAndroidClient()
+                ? "法语字幕改过，旧中文仍然保留，但可能已经对不上。请对照当前法语手动核对后再保存。"
+                : "法语字幕改过，旧中文仍然保留，但可能已经对不上。重新生成并保存后才会更新译文。",
             }),
           ),
         );
@@ -4485,7 +4816,9 @@
           { class: "editor-empty" },
           h("p", { text: "还没有中文译文。" }),
           h("p", {
-            text: "可以点「生成中文」在本机生成草稿，也可以点「手动填写中文」按段落自己写。两种方式都不需要一次填完，空白段落不会被保存。",
+            text: isAndroidClient()
+              ? "Android 版不含翻译模型。可以点「手动填写中文」按段落自己写，或使用从电脑同步的译文。空白段落不会被保存。"
+              : "可以点「生成中文」在本机生成草稿，也可以点「手动填写中文」按段落自己写。两种方式都不需要一次填完，空白段落不会被保存。",
           }),
         ),
       );
@@ -4507,7 +4840,7 @@
     if (!Array.isArray(editor.paragraphs)) editor.paragraphs = [];
     if (editor.loading) {
       dom.desktopEditorMeta.textContent =
-        state.desktop.translation.modelsStatus === "loading"
+        !isAndroidClient() && state.desktop.translation.modelsStatus === "loading"
           ? "正在读取已保存的字幕和翻译模型…"
           : "正在读取最新保存的字幕…";
       dom.desktopEditorBody.replaceChildren(
@@ -4594,13 +4927,17 @@
         else {
           const generate = $('[data-editor-action="generate"]', dom.desktopEditorBody);
           if (generate) focusWithoutScroll(generate);
+          else {
+            const manual = $('[data-editor-action="manual"]', dom.desktopEditorBody);
+            if (manual) focusWithoutScroll(manual);
+          }
         }
       });
     }
   }
 
   function refreshTranslationModelSurfaces() {
-    if (dom.desktopSettingsDialog && dom.desktopSettingsDialog.open) {
+    if (!isAndroidClient() && dom.desktopSettingsDialog && dom.desktopSettingsDialog.open) {
       renderTranslationModelList();
     }
     refreshEditorModelTools();
@@ -4658,11 +4995,11 @@
       loading: false,
       id: saved.id,
       practiceKey: options.practiceKey || state.active.key,
-      title: saved.title || "本机生成字幕",
+      title: saved.title || (isAndroidClient() ? "已保存字幕" : "本机生成字幕"),
       source: saved.source || "",
       savedAt: saved.savedAt || null,
       revision: saved.revision || "",
-      audioUrl: trustedDesktopAudioUrl(saved.audioUrl) || null,
+      audioUrl: transcriptAudioSourceUrl(saved.audioUrl) || null,
       format: parsed.format,
       cues: parsed.cues.map((cue) => ({ start: cue.start, end: cue.end, text: cue.text })),
       paragraphs: parsed.paragraphs.slice(),
@@ -4690,8 +5027,8 @@
   }
 
   async function fetchLatestDesktopSaved(id, fallback = {}) {
-    const api = desktopApi();
-    if (!api) throw new Error("桌面功能暂时不可用。");
+    const api = clientTranscriptApi();
+    if (!api) throw new Error("客户端功能暂时不可用。");
     const raw = await api.getTranscript(id);
     if (!raw) throw new Error("找不到这条已保存的字幕。");
     const saved = sanitizeSavedDesktopTranscript(raw, fallback);
@@ -4704,7 +5041,7 @@
     const record = transcriptRecordFor(practice);
     const id = desktopIdForPractice(practice);
     if (!desktopCanUpdateTranscript()) {
-      showToast("当前桌面版本还不支持修改已保存的字幕，请更新桌面应用。", {
+      showToast("当前客户端版本还不支持修改已保存的字幕，请更新应用。", {
         tone: "error",
         duration: 6000,
       });
@@ -4717,7 +5054,12 @@
       record.desktopId !== id ||
       state.captions[practice.key]
     ) {
-      showToast("只有本机已经确认保存的字幕才能在这里修改。", { tone: "error" });
+      showToast(
+        isAndroidClient()
+          ? "只有已保存的字幕才能在这里修改。"
+          : "只有本机已经确认保存的字幕才能在这里修改。",
+        { tone: "error" },
+      );
       return;
     }
 
@@ -4728,7 +5070,7 @@
       loading: true,
       id,
       practiceKey: practice.key,
-      title: record.name || practice.title || "本机生成字幕",
+      title: record.name || practice.title || (isAndroidClient() ? "已保存字幕" : "本机生成字幕"),
       focus: options.focus || "",
     };
     dom.desktopEditorError.hidden = true;
@@ -4760,8 +5102,9 @@
       }
       const translation = state.desktop.translation;
       if (
-        translation.modelsStatus === "idle" ||
-        (translation.modelsStatus === "error" && !translation.models.length)
+        !isAndroidClient() &&
+        (translation.modelsStatus === "idle" ||
+          (translation.modelsStatus === "error" && !translation.models.length))
       ) {
         void loadTranslationModels();
       }
@@ -4815,6 +5158,10 @@
   }
 
   async function generateChineseDraft() {
+    if (isAndroidClient()) {
+      showEditorError("Android 版不包含本机翻译模型。可以手动填写中文，或使用从电脑同步的译文。");
+      return;
+    }
     const api = desktopApi();
     const editor = state.desktop.editor;
     if (
@@ -4967,11 +5314,10 @@
   }
 
   async function saveTranscriptEdits() {
-    const api = desktopApi();
+    const api = clientEditingApi();
     const editor = state.desktop.editor;
     if (
       !api ||
-      typeof api.updateTranscript !== "function" ||
       !editor ||
       editor.loading ||
       editor.saving ||
@@ -5352,7 +5698,11 @@
     ensureTranscript(practice);
     syncAudioForActivePractice();
     refreshTranscriptPanel();
-    showToast("已改用节目原字幕。本机生成的字幕仍然保留。");
+    showToast(
+      isAndroidClient()
+        ? "已改用节目原字幕。已保存的字幕仍然保留。"
+        : "已改用节目原字幕。本机生成的字幕仍然保留。",
+    );
   }
 
   function sanitizeWebdavSettings(raw) {
@@ -5405,10 +5755,11 @@
     }
     const summary = dom.webdavSummary;
     if (summary) summary.textContent = webdavStatusLine();
+    if (isAndroidClient()) renderDesktopSidebarStatus();
   }
 
   function loadDesktopWebdavSettings(options = {}) {
-    const api = desktopApi();
+    const api = clientWebdavApi();
     const webdav = state.desktop.webdav;
     if (!api) return Promise.resolve();
     if (webdav.loading) return webdav.loadPromise || Promise.resolve();
@@ -5474,7 +5825,7 @@
   }
 
   async function saveWebdavSettings(options = {}) {
-    const api = desktopApi();
+    const api = clientWebdavApi();
     const webdav = state.desktop.webdav;
     if (!api) return false;
     const values = readWebdavForm();
@@ -5529,7 +5880,7 @@
   }
 
   async function testWebdavConnection() {
-    const api = desktopApi();
+    const api = clientWebdavApi();
     const webdav = state.desktop.webdav;
     if (!api) return;
     const validation = validateWebdavForm(readWebdavForm(), { requireUrl: true });
@@ -5561,7 +5912,7 @@
   }
 
   async function syncWebdavTranscripts() {
-    const api = desktopApi();
+    const api = clientWebdavApi();
     const webdav = state.desktop.webdav;
     if (!api) return;
     const validation = validateWebdavForm(readWebdavForm(), { requireUrl: true });
@@ -5680,7 +6031,7 @@
   }
 
   async function requestWebdavAutoSync() {
-    const api = desktopApi();
+    const api = clientWebdavApi();
     const webdav = state.desktop.webdav;
     if (!api) return;
     if (webdav.busy) {
@@ -5692,7 +6043,7 @@
   }
 
   async function performBackgroundWebdavSync() {
-    const api = desktopApi();
+    const api = clientWebdavApi();
     const webdav = state.desktop.webdav;
     if (!api) return;
     if (!webdav.loaded) await loadDesktopWebdavSettings();
@@ -5757,8 +6108,32 @@
     const note = document.querySelector("[data-sidebar-note]");
     if (note) {
       note.replaceChildren(
-        "订阅、打卡、收听历史和确认保存的字幕保存在本机；开启 WebDAV 后可同步到其他设备。",
+        "订阅、打卡、收听历史和保存的字幕保存在本机；开启 WebDAV 后可同步到其他设备。",
       );
+    }
+
+    if (isAndroidClient()) {
+      const statusNode = node.querySelector("[data-desktop-sidebar-status]");
+      const modelNode = node.querySelector("[data-desktop-sidebar-model]");
+      const webdav = desktop.webdav;
+      let status = "字幕与记录保存在本机";
+      let tone = "ready";
+      if (webdav.busy) {
+        status = "正在同步…";
+        tone = "loading";
+      } else if (!webdav.loaded) {
+        status = "正在读取同步设置…";
+        tone = "loading";
+      } else if (webdav.error) {
+        status = "WebDAV 同步不可用";
+        tone = "error";
+      } else if (webdav.settings && webdav.settings.enabled) {
+        status = "WebDAV 同步已开启";
+      }
+      if (statusNode) statusNode.textContent = status;
+      if (modelNode) modelNode.textContent = "Android 版";
+      node.dataset.tone = tone;
+      return;
     }
 
     const statusNode = node.querySelector("[data-desktop-sidebar-status]");
@@ -5792,6 +6167,7 @@
   function desktopTranscriptStatus(practice, model) {
     const desktop = state.desktop;
     const generation = desktop.generation;
+    if (isAndroidClient()) return "Android 版不包含本机转录，字幕可以从电脑同步。";
     if (desktop.modelsStatus === "loading" && !desktop.models.length) {
       return "正在读取本机模型…";
     }
@@ -5837,7 +6213,7 @@
 
   function buildDesktopTranscriptBar(practice) {
     const desktop = state.desktop;
-    if (!desktop.available || !practice) return null;
+    if (!desktop.available || isAndroidClient() || !practice) return null;
     const model = selectedDesktopModel();
     const id = desktopIdForPractice(practice);
     const draft = id ? desktop.drafts.get(id) : null;
@@ -6247,33 +6623,42 @@
   function openDesktopSettings(options = {}) {
     const desktop = state.desktop;
     if (!desktop.available) {
-      showToast("本机转录只在桌面版可用。", { tone: "error" });
+      showToast(
+        isAndroidClient()
+          ? "设置只在 Android 客户端内可用。"
+          : "本机转录只在桌面版可用。",
+        { tone: "error" },
+      );
       return;
     }
     const section = typeof options.section === "string" ? options.section : "";
     const alreadyOpen = Boolean(dom.desktopSettingsDialog && dom.desktopSettingsDialog.open);
     if (!alreadyOpen) desktopSettingsReturnFocus = document.activeElement;
-    renderDesktopModelList();
-    renderTranslationModelList();
     refreshWebdavControls();
     populateWebdavForm(desktop.webdav.settings || { url: "", username: "", hasPassword: false, enabled: false });
     if (desktop.webdav.error) setWebdavFeedback(desktop.webdav.error, "error");
     else setWebdavFeedback("", "");
     openModal(dom.desktopSettingsDialog);
-    if (desktop.modelsStatus === "idle" || (desktop.modelsStatus === "error" && !desktop.models.length)) {
-      void loadDesktopModels();
-    }
-    if (
-      desktop.translation.modelsStatus === "idle" ||
-      (desktop.translation.modelsStatus === "error" && !desktop.translation.models.length)
-    ) {
-      void loadTranslationModels();
+    if (!isAndroidClient()) {
+      renderDesktopModelList();
+      renderTranslationModelList();
+      if (desktop.modelsStatus === "idle" || (desktop.modelsStatus === "error" && !desktop.models.length)) {
+        void loadDesktopModels();
+      }
+      if (
+        desktop.translation.modelsStatus === "idle" ||
+        (desktop.translation.modelsStatus === "error" && !desktop.translation.models.length)
+      ) {
+        void loadTranslationModels();
+      }
     }
     if (!desktop.webdav.loaded) void loadDesktopWebdavSettings();
-    if (section) focusDesktopSettingsSection(section);
+    const targetSection = isAndroidClient() ? "webdav" : section;
+    if (targetSection) focusDesktopSettingsSection(targetSection);
   }
 
   function refreshDesktopSettingsModels() {
+    if (isAndroidClient()) return;
     if (!dom.desktopSettingsDialog || !dom.desktopSettingsDialog.open) return;
     renderDesktopModelList();
     renderTranslationModelList();
@@ -6286,14 +6671,47 @@
     if (options.webdav) refreshWebdavControls();
   }
 
+  function configurePlatformChrome() {
+    document.documentElement.dataset.platform = state.platform;
+    if (!isAndroidClient()) return;
+
+    const settingsDialog = dom.desktopSettingsDialog;
+    const settingsEyebrow = settingsDialog?.querySelector(".dialog__head .eyebrow");
+    if (settingsEyebrow) settingsEyebrow.textContent = "Android · 同步";
+    const settingsIntro = settingsDialog?.querySelector(".dialog__intro");
+    if (settingsIntro) {
+      settingsIntro.textContent =
+        "在这里配置 WebDAV 同步。Android 版不包含本机转录与翻译模型；在电脑上生成的确认字幕和中文译文可以通过 WebDAV 同步到这里。";
+    }
+    const nativeSections = settingsDialog?.querySelectorAll(
+      '[data-desktop-settings-section="transcription"], [data-desktop-settings-section="translation"]',
+    ) || [];
+    for (const section of nativeSections) section.hidden = true;
+    if (dom.webdavPasswordNote) {
+      dom.webdavPasswordNote.textContent =
+        "密码由 Android 应用保存，这里不会显示已保存的密码；留空表示保持现有密码不变。";
+    }
+
+    const editorDialog = dom.desktopEditorDialog;
+    const editorEyebrow = editorDialog?.querySelector(".dialog__head .eyebrow");
+    if (editorEyebrow) editorEyebrow.textContent = "已保存字幕 · 修改";
+    const editorIntro = editorDialog?.querySelector(".dialog__intro");
+    if (editorIntro) {
+      editorIntro.textContent =
+        "逐句校对法语字幕，或补充和修改中文译文。中文可以从电脑同步，也可以在这里手动填写。时间轴会原样保留，不需要手动填写字幕格式；点「保存修改」才会写入本机。";
+    }
+  }
+
   function initDesktop() {
-    const api = desktopApi();
+    state.platform = platformFromBridge();
+    const api = clientApi();
     state.desktop.available = Boolean(api);
+    configurePlatformChrome();
     if (!api) return;
     setupDesktopTaskProgress(api);
     loadDesktopActivity();
     renderDesktopSidebarStatus();
-    void loadDesktopModels();
+    if (!isAndroidClient()) void loadDesktopModels();
     void loadDesktopWebdavSettings();
   }
 
@@ -6560,6 +6978,7 @@
     const titles = {
       today: "正在练习 · écoute.",
       history: "收听历史 · écoute.",
+      downloads: "已下载节目 · écoute.",
       subscriptions: "订阅节目 · écoute.",
       checkin: "打卡 · écoute.",
     };
@@ -6609,6 +7028,16 @@
       fragment.appendChild(buildTodayView());
     } else if (state.view === "history") {
       fragment.appendChild(buildHistoryView());
+    } else if (state.view === "downloads") {
+      if (
+        state.downloads.available &&
+        !state.downloads.loaded &&
+        !state.downloads.loading &&
+        !state.downloads.error
+      ) {
+        void loadDownloads({ quiet: true });
+      }
+      fragment.appendChild(buildDownloadsView());
     } else if (state.view === "subscriptions") {
       fragment.appendChild(buildSubscriptionsView());
     } else {
@@ -6688,13 +7117,15 @@
     }
     if (
       pendingListeningResume &&
-      (origin !== "history" || pendingListeningResume.key !== practice.key)
+      ((origin !== "history" && origin !== "downloads") ||
+        pendingListeningResume.key !== practice.key)
     ) {
       pendingListeningResume = null;
     }
     state.active = practice;
     state.activeOrigin = origin;
     lastActiveCueIndex = -1;
+    if (!same) void ensurePracticeLocalAudio(practice);
 
     if (state.view !== "today") {
       state.pendingPracticeFocus = true;
@@ -6772,9 +7203,11 @@
       record.source === "desktop" &&
       !state.captions[practice.key]
     ) {
-      const savedAudio = trustedDesktopAudioUrl(record.audioUrl);
+      const savedAudio = transcriptAudioSourceUrl(record.audioUrl);
       if (savedAudio) return savedAudio;
     }
+    const localAudio = practiceLocalAudioUrl(practice);
+    if (localAudio) return localAudio;
     return typeof practice.audioUrl === "string" ? practice.audioUrl : "";
   }
 
@@ -8080,6 +8513,11 @@
         ),
       );
     }
+    const downloadAction = buildDownloadAudioAction(practice, {
+      active: true,
+      className: "text-button",
+    });
+    if (downloadAction) actions.appendChild(downloadAction);
     const externalLink = asHttpUrl(practice.link);
     if (externalLink) {
       actions.appendChild(
@@ -8148,7 +8586,7 @@
 
   function buildAudioPlayer(practice) {
     const duration = formatDuration(getPracticeDuration(practice));
-    const hasAudio = Boolean(practice.audioUrl);
+    const hasAudio = Boolean(activeAudioSourceUrl(practice));
     const initialStatus = hasAudio ? "正在载入音频…" : "这条节目没有可播放的音频。";
     return h(
       "section",
@@ -8364,7 +8802,7 @@
         practice &&
         practice.kind === "audio" &&
         !practice.isDemo &&
-        !trustedDesktopAudioUrl(record.audioUrl),
+        !transcriptAudioSourceUrl(record.audioUrl),
     );
   }
 
@@ -8620,13 +9058,13 @@
           type: "button",
           "data-desktop-action": "open-translation",
         },
-        "重新生成中文",
+        isAndroidClient() ? "手动核对中文" : "重新生成中文",
       ),
     );
   }
 
   function buildDesktopTranscriptNote(record, practice) {
-    const matchedAudio = trustedDesktopAudioUrl(record.audioUrl);
+    const matchedAudio = transcriptAudioSourceUrl(record.audioUrl);
     const unverifiedAudio = desktopAudioIsUnverified(record, practice);
     const translation =
       record.translation && record.translation.blocks.length ? record.translation : null;
@@ -8645,9 +9083,9 @@
       h(
         "span",
         { class: "imported-note__label" },
-        icon("monitor"),
+        icon(isAndroidClient() ? "cloud" : "monitor"),
         h("span", {
-          text: `本机生成${record.desktopSavedAt ? ` · 保存于 ${formatShortDate(record.desktopSavedAt)}` : ""}`,
+          text: `${isAndroidClient() ? "已保存字幕" : "本机生成"}${record.desktopSavedAt ? ` · 保存于 ${formatShortDate(record.desktopSavedAt)}` : ""}`,
         }),
       ),
       h(
@@ -8661,7 +9099,13 @@
         }),
         h("span", {
           class: "desktop-note-tag",
-          text: matchedAudio ? "本机音频已匹配" : unverifiedAudio ? "音频未核对" : "已保存",
+          text: matchedAudio
+            ? isAndroidClient()
+              ? "音频已匹配"
+              : "本机音频已匹配"
+            : unverifiedAudio
+              ? "音频未核对"
+              : "已保存",
         }),
         translation
           ? h(
@@ -8730,7 +9174,9 @@
       unverifiedAudio
         ? h("p", {
             class: "desktop-audio-note",
-            text: "当前音频版本未核对，广告可能导致时间不准。可在这台电脑重新生成。",
+            text: isAndroidClient()
+              ? "当前音频版本未核对，广告可能导致时间不准。可以稍后在电脑上重新生成并同步。"
+              : "当前音频版本未核对，广告可能导致时间不准。可在这台电脑重新生成。",
           })
         : null,
     );
@@ -8759,7 +9205,7 @@
             ? " · 中文待复核"
             : " · 双语"
           : "";
-        return `本机生成 · ${lang}${count}${bilingual} · ${(record.format || "text").toUpperCase()}`;
+        return `${isAndroidClient() ? "已保存字幕" : "本机生成"} · ${lang}${count}${bilingual} · ${(record.format || "text").toUpperCase()}`;
       }
       return `${lang}${count} · ${(record.format || "text").toUpperCase()}`;
     }
@@ -9538,8 +9984,544 @@
 
 
   /* ------------------------------------------------------------------
-     Subscriptions view
+     Downloads view
      ------------------------------------------------------------------ */
+
+  function historyEntryForDownload(row) {
+    if (!row) return null;
+    const keys = new Set(
+      [row.id, row.canonicalId, listeningHistoryKey(row.feedUrl, row.episodeId)].filter(Boolean),
+    );
+    return (
+      state.listeningHistory.find((entry) => keys.has(entry.key)) ||
+      state.listeningHistory.find(
+        (entry) =>
+          row.feedUrl &&
+          row.episodeId &&
+          entry.feedUrl === row.feedUrl &&
+          entry.episodeId === row.episodeId,
+      ) ||
+      null
+    );
+  }
+
+  function practiceFromDownloadedRow(row) {
+    const history = historyEntryForDownload(row);
+    const subscription = row.feedUrl
+      ? state.subscriptions.find(
+          (item) => canonicalActivityFeedUrl(item.url) === row.feedUrl,
+        )
+      : null;
+    let practice = null;
+    if (subscription) {
+      const record = state.feeds.get(subscription.id);
+      const episode =
+        record && record.status === "ready"
+          ? record.data.episodes.find((item) => String(item.id) === row.episodeId)
+          : null;
+      if (episode) practice = practiceFromEpisode(subscription, record.data, episode);
+    }
+    if (!practice && history) practice = practiceFromHistoryEntry(history);
+    if (!practice) {
+      practice = {
+        kind: "audio",
+        key: row.id,
+        id: row.episodeId || row.id,
+        episodeId: row.episodeId || "",
+        feedId: subscription ? subscription.id : "",
+        feedUrl: row.feedUrl || "",
+        isDemo: false,
+        title: row.title,
+        source: row.source,
+        description: row.description,
+        cover: row.cover,
+        audioUrl: row.audioUrl,
+        link: row.link,
+        durationSeconds: row.durationSeconds,
+        publishedAt: row.publishedAt,
+        transcripts: row.transcripts.map((item) => ({ ...item })),
+      };
+    }
+    return {
+      practice: {
+        ...practice,
+        downloadId: row.id,
+        localAudioUrl: row.localAudioUrl,
+      },
+      history,
+    };
+  }
+
+  function loadDownloads(options = {}) {
+    const api = downloadsApi();
+    const downloads = state.downloads;
+    if (!api) {
+      downloads.available = false;
+      return Promise.resolve();
+    }
+    downloads.available = true;
+    if (downloads.loading) return downloads.request || Promise.resolve();
+    if (downloads.loaded && options.force !== true) return Promise.resolve();
+    if (downloads.error && options.force !== true) return Promise.resolve();
+
+    downloads.loading = true;
+    downloads.error = "";
+    const request = (async () => {
+      try {
+        const raw = await api.listDownloadedPodcasts();
+        setDownloadedPodcasts(raw);
+      } catch (error) {
+        downloads.error = desktopErrorText(error, "读取已下载节目失败，请稍后再试。");
+        console.warn("écoute: downloaded podcasts failed", error);
+        if (options.quiet !== true && state.view === "downloads") {
+          showToast(downloads.error, { tone: "error", duration: 6000 });
+        }
+      } finally {
+        downloads.loading = false;
+        downloads.request = null;
+        refreshDownloadButtons();
+        if (state.view === "downloads") renderView({ preserveScroll: true });
+      }
+    })();
+    downloads.request = request;
+    return request;
+  }
+
+  function buildDownloadRow(row) {
+    const { practice, history } = practiceFromDownloadedRow(row);
+    const activeRow = downloadedRowFor(state.active);
+    const active = activeRow ? activeRow.id === row.id : practice.key === state.active.key;
+    const cover = h("div", { class: "history-cover", "aria-hidden": "true" });
+    cover.appendChild(
+      h("span", {
+        class: "history-cover__fallback",
+        text: initialOf(row.source || row.title),
+      }),
+    );
+    const coverUrl = row.cover || artworkForPractice(practice);
+    if (coverUrl) {
+      const img = h("img", {
+        src: coverUrl,
+        alt: "",
+        loading: "lazy",
+        decoding: "async",
+      });
+      img.addEventListener("error", () => img.remove());
+      cover.appendChild(img);
+    }
+
+    const meta = [
+      row.source,
+      row.downloadedAt ? `下载于 ${formatShortDate(row.downloadedAt)}` : "",
+      row.size ? formatBytes(row.size) : "",
+      row.durationSeconds ? formatDuration(row.durationSeconds) : "",
+      history ? historyPlayedLabel(history) : "",
+    ].filter(Boolean);
+
+    return h(
+      "article",
+      {
+        class: `history-row download-row${active ? " is-active" : ""}`,
+        "data-download-row": row.id,
+      },
+      cover,
+      h(
+        "div",
+        { class: "history-row__body" },
+        h("p", { class: "history-row__meta", text: meta.join(" · ") }),
+        h("h2", { class: "history-row__title", lang: "fr", text: row.title }),
+        row.description
+          ? h("p", {
+              class: "history-row__desc",
+              text: truncateText(row.description, 150),
+            })
+          : null,
+        h(
+          "div",
+          { class: "history-row__actions" },
+          h(
+            "button",
+            {
+              class: "button button--small button--primary",
+              type: "button",
+              "data-action": "use-downloaded",
+              "data-download-row-id": row.id,
+              title: active
+                ? "回到正在练习的节目，不会自动播放"
+                : "打开本机下载的音频，不会自动播放",
+            },
+            active ? icon("arrow-right") : icon("play"),
+            active ? "返回练习" : "继续精听",
+          ),
+          row.link
+            ? h(
+                "a",
+                {
+                  class: "text-button",
+                  href: row.link,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                },
+                "原始页面",
+                icon("external"),
+              )
+            : null,
+        ),
+      ),
+    );
+  }
+
+  function buildDownloadsView() {
+    const downloads = state.downloads;
+    const head = buildPageHead({
+      eyebrow: "离线收听 · 本机音频",
+      title: "已下载节目",
+      subtitle: downloads.available
+        ? "音频保存在本机，打开后可以直接继续精听；如果之前听过，会接上本机的收听位置。"
+        : "下载功能只在 Android 或 Windows 客户端内可用。",
+      side:
+        downloads.loaded && downloads.items.length
+          ? h("span", { class: "history-count", text: `${downloads.items.length} 条` })
+          : null,
+    });
+    const fragment = document.createDocumentFragment();
+    fragment.append(head);
+
+    if (!downloads.available) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("download")),
+          h("h3", { text: "当前环境没有下载功能" }),
+          h("p", {
+            text: "音频下载和离线收听由客户端提供；在浏览器里仍然可以正常在线收听和导入字幕。",
+          }),
+          h(
+            "div",
+            { class: "empty-state__actions" },
+            h(
+              "a",
+              { class: "button button--small", href: "#/subscriptions" },
+              icon("rss"),
+              "浏览订阅节目",
+            ),
+          ),
+        ),
+      );
+      return fragment;
+    }
+
+    if (downloads.loading && !downloads.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "download-state", role: "status", "aria-live": "polite" },
+          h("span", { class: "spinner", "aria-hidden": "true" }),
+          h("p", { text: "正在读取已下载的节目…" }),
+        ),
+      );
+      return fragment;
+    }
+
+    if (downloads.error && !downloads.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("alert")),
+          h("h3", { text: "已下载节目暂时读不到" }),
+          h("p", { text: downloads.error }),
+          h(
+            "div",
+            { class: "empty-state__actions" },
+            h(
+              "button",
+              {
+                class: "button button--small",
+                type: "button",
+                "data-action": "retry-downloads",
+              },
+              icon("refresh"),
+              "重试",
+            ),
+            h(
+              "a",
+              { class: "button button--small", href: "#/subscriptions" },
+              icon("rss"),
+              "浏览订阅节目",
+            ),
+          ),
+        ),
+      );
+      return fragment;
+    }
+
+    if (!downloads.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("download")),
+          h("h3", { text: "还没有下载的节目" }),
+          h("p", {
+            text: "在节目单集或当前正在练习的节目处点「下载音频」，下载后即使离线也能从这里打开。",
+          }),
+          h(
+            "div",
+            { class: "empty-state__actions" },
+            h(
+              "a",
+              { class: "button button--small", href: "#/subscriptions" },
+              icon("rss"),
+              "浏览订阅节目",
+            ),
+          ),
+        ),
+      );
+      return fragment;
+    }
+
+    if (downloads.error) {
+      fragment.append(
+        h(
+          "p",
+          { class: "download-inline-error", role: "alert" },
+          downloads.error,
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-action": "retry-downloads",
+            },
+            "重试",
+          ),
+        ),
+      );
+    } else if (downloads.loading) {
+      fragment.append(
+        h("p", {
+          class: "history-note",
+          role: "status",
+          text: "正在刷新已下载的节目…",
+        }),
+      );
+    }
+
+    const list = h("div", { class: "history-list download-list" });
+    downloads.items.forEach((row) => list.appendChild(buildDownloadRow(row)));
+    fragment.append(list);
+    fragment.append(
+      h("p", {
+        class: "history-note",
+        text: "音频保存在本机，断网时也能打开。",
+      }),
+    );
+    return fragment;
+  }
+
+  function downloadPayloadForPractice(practice) {
+    if (!practice || practice.kind !== "audio" || practice.isDemo) return null;
+    const feedUrl = downloadFeedUrlForPractice(practice);
+    const episodeId =
+      typeof practice.episodeId === "string" ? practice.episodeId.trim() : "";
+    const audioUrl = remoteEpisodeAudioUrl(practice.audioUrl);
+    if (!feedUrl || !episodeId || !audioUrl) return null;
+    const duration = Number(practice.durationSeconds);
+    const published = parseDate(practice.publishedAt);
+    const transcripts = Array.isArray(practice.transcripts)
+      ? practice.transcripts
+          .map(normalizeTranscriptCandidate)
+          .filter(Boolean)
+          .slice(0, HISTORY_TRANSCRIPT_LIMIT)
+          .map((item) => ({ url: item.url, type: item.type, language: item.language }))
+      : [];
+    return {
+      feedUrl,
+      episodeId,
+      title: clipText(ninthOr(practice.title, "未命名节目"), 300),
+      source: clipText(
+        ninthOr(practice.source, hostOf(feedUrl) || "播客"),
+        160,
+      ),
+      description: clipText(cleanText(practice.description), 600),
+      cover: asHttpUrl(practice.cover, { image: true }),
+      audioUrl,
+      link: asHttpUrl(practice.link),
+      durationSeconds: Number.isFinite(duration) && duration > 0 ? duration : null,
+      publishedAt: published ? published.toISOString() : null,
+      transcripts,
+    };
+  }
+
+  function downloadButtonState(practice) {
+    const ids = downloadIdCandidatesForPractice(practice);
+    return {
+      row: downloadedRowFor(practice),
+      busy: ids.some((id) => state.downloads.busy.has(id)),
+      id: ids[0] || "",
+    };
+  }
+
+  function buildDownloadAudioAction(practice, options = {}) {
+    if (!state.downloads.available || !downloadPayloadForPractice(practice)) return null;
+    const current = downloadButtonState(practice);
+    const button = h(
+      "button",
+      {
+        class: options.className || "text-button",
+        type: "button",
+        "data-action": "download-audio",
+        title: current.row
+          ? "音频已保存在本机，可在「已下载」中打开"
+          : current.busy
+            ? "正在下载音频…"
+            : "下载音频，保存在本机以便离线收听",
+        disabled: Boolean(current.row) || current.busy,
+      },
+      icon(current.row ? "check" : "download"),
+      h("span", {
+        "data-download-label": true,
+        text: current.row ? "已下载" : current.busy ? "下载中…" : "下载音频",
+      }),
+    );
+    if (options.active) button.dataset.downloadActive = "true";
+    if (options.feedId) button.dataset.downloadFeedId = options.feedId;
+    if (options.episodeId) button.dataset.downloadEpisodeId = options.episodeId;
+    if (current.id) button.dataset.downloadId = current.id;
+    button.classList.toggle("is-downloaded", Boolean(current.row));
+    return button;
+  }
+
+  function practiceForDownloadTrigger(trigger) {
+    if (!trigger) return null;
+    if (trigger.dataset.downloadActive === "true") return state.active;
+    const feedId = trigger.dataset.downloadFeedId || "";
+    const episodeId = trigger.dataset.downloadEpisodeId || "";
+    if (!feedId || !episodeId) return null;
+    const subscription = state.subscriptions.find((item) => item.id === feedId);
+    const record = state.feeds.get(feedId);
+    if (!subscription || !record || record.status !== "ready") return null;
+    const episode = record.data.episodes.find(
+      (item) => String(item.id) === episodeId,
+    );
+    return episode ? practiceFromEpisode(subscription, record.data, episode) : null;
+  }
+
+  function refreshDownloadButtons() {
+    for (const button of $all('[data-action="download-audio"]')) {
+      const practice = practiceForDownloadTrigger(button);
+      if (!practice) continue;
+      const current = downloadButtonState(practice);
+      const label = $("[data-download-label]", button);
+      if (label) {
+        label.textContent = current.row
+          ? "已下载"
+          : current.busy
+            ? "下载中…"
+            : "下载音频";
+      }
+      button.disabled = Boolean(current.row) || current.busy;
+      button.classList.toggle("is-downloaded", Boolean(current.row));
+      button.title = current.row
+        ? "音频已保存在本机，可在「已下载」中打开"
+        : current.busy
+          ? "正在下载音频…"
+          : "下载音频，保存在本机以便离线收听";
+      const use = $("use", button);
+      if (use) use.setAttribute("href", current.row ? "#i-check" : "#i-download");
+      if (current.id) button.dataset.downloadId = current.id;
+    }
+  }
+
+  async function startDownloadAudio(practice) {
+    const api = downloadsApi();
+    const payload = downloadPayloadForPractice(practice);
+    if (!api || !payload) {
+      showToast("这条节目缺少可下载的音频信息。", { tone: "error" });
+      return;
+    }
+    const canonicalId =
+      payload.feedUrl && payload.episodeId
+        ? JSON.stringify(["rss", payload.feedUrl, payload.episodeId])
+        : "";
+    const busyIds = new Set(
+      [...downloadIdCandidatesForPractice(practice), canonicalId].filter(Boolean),
+    );
+    if ([...busyIds].some((id) => state.downloads.busy.has(id))) return;
+    for (const id of busyIds) state.downloads.busy.add(id);
+    refreshDownloadButtons();
+    showToast("正在下载音频…", { duration: 2400 });
+
+    try {
+      const result = await api.downloadPodcast(payload);
+      const merged = {
+        ...payload,
+        ...(result && typeof result === "object" && !Array.isArray(result) ? result : {}),
+      };
+      // The bridge's local capability belongs in localAudioUrl, never in the
+      // original audioUrl field, which stays the public RSS URL.
+      merged.audioUrl = payload.audioUrl;
+      if (!merged.id) merged.id = canonicalId || [...busyIds][0] || "";
+      let row = addDownloadedPodcast(merged);
+      if (!row) {
+        await loadDownloads({ force: true });
+        row =
+          [...busyIds].map((id) => state.downloads.byId.get(id)).find(Boolean) || null;
+      }
+      if (!row) throw new Error("下载完成，但没有返回可播放的本地音频。");
+      showToast("音频已下载，可在「已下载」中收听。");
+    } catch (error) {
+      const message = desktopErrorText(error, "音频没有下载完成，请稍后再试。");
+      showToast(message, { tone: "error", duration: 6000 });
+      console.warn("écoute: podcast download failed", error);
+    } finally {
+      for (const id of busyIds) state.downloads.busy.delete(id);
+      refreshDownloadButtons();
+      if (state.view === "downloads") renderView({ preserveScroll: true });
+    }
+  }
+
+  function initDownloads() {
+    state.downloads.available = Boolean(downloadsApi());
+    for (const link of $all("[data-downloads-nav]")) {
+      link.hidden = !state.downloads.available;
+    }
+    const mobileNav = $(".mobile-nav");
+    if (mobileNav) mobileNav.classList.toggle("has-downloads", state.downloads.available);
+    if (state.downloads.available) void loadDownloads({ quiet: true });
+  }
+
+  async function ensurePracticeLocalAudio(practice) {
+    if (!practice || practice.kind !== "audio" || !state.downloads.available) return;
+    const token = (state.downloads.activationToken += 1);
+    if (!state.downloads.loaded && !state.downloads.loading) {
+      await loadDownloads({ quiet: true });
+    } else if (state.downloads.request) {
+      await state.downloads.request;
+    } else {
+      await Promise.resolve();
+    }
+    if (token !== state.downloads.activationToken) return;
+    if (!state.active || state.active.key !== practice.key) return;
+    const row = downloadedRowFor(practice);
+    if (!row) return;
+    const record = state.transcriptRecords.get(practice.key);
+    if (
+      record &&
+      record.status === "ready" &&
+      record.source === "desktop" &&
+      !state.captions[practice.key] &&
+      trustedDesktopAudioUrl(record.audioUrl) ||
+      localAudioSourceUrl(record.audioUrl)
+    ) {
+      return;
+    }
+    if (!practice.localAudioUrl) practice.localAudioUrl = row.localAudioUrl;
+    syncAudioForActivePractice();
+  }
+
 
   function buildFeedArt(url, name) {
     const wrap = h("div", { class: "feed-art-wrap" });
@@ -9976,6 +10958,12 @@
         ),
       );
     }
+    const downloadAction = buildDownloadAudioAction(practice, {
+      className: "button button--small",
+      feedId: subscription.id,
+      episodeId: episode.id,
+    });
+    if (downloadAction) actions.appendChild(downloadAction);
     const meta = h("div", { class: "episode-meta" });
     const published = parseDate(episode.publishedAt);
     if (published) meta.appendChild(h("span", { text: formatShortDate(published) }));
@@ -11611,6 +12599,35 @@
         );
         break;
       }
+      case "use-downloaded": {
+        const rowId = trigger.dataset.downloadRowId || "";
+        const row =
+          state.downloads.byId.get(rowId) ||
+          state.downloads.items.find((item) => item.id === rowId);
+        if (!row) break;
+        const { practice, history } = practiceFromDownloadedRow(row);
+        const sameActive = state.active && state.active.key === practice.key;
+        pendingListeningResume =
+          !sameActive && history && history.lastPosition > 1
+            ? { key: practice.key, position: history.lastPosition }
+            : null;
+        activatePractice(practice, "downloads");
+        showToast(
+          sameActive
+            ? "已回到正在练习的节目。"
+            : "已打开下载的节目，播放时使用本机音频。",
+        );
+        break;
+      }
+      case "download-audio": {
+        const practice = practiceForDownloadTrigger(trigger);
+        if (practice) void startDownloadAudio(practice);
+        break;
+      }
+      case "retry-downloads":
+        void loadDownloads({ force: true });
+        renderView({ preserveScroll: true });
+        break;
       case "use-video": {
         const video = state.videos[Number(trigger.dataset.index)];
         if (!video) break;
@@ -11750,6 +12767,7 @@
       webdavSync: document.getElementById("desktop-webdav-sync"),
       webdavFeedback: document.getElementById("desktop-webdav-feedback"),
       webdavSummary: document.getElementById("desktop-webdav-summary"),
+      webdavPasswordNote: document.getElementById("desktop-webdav-password-note"),
       desktopPreviewDialog: document.getElementById("desktop-preview-dialog"),
       previewTitle: document.getElementById("desktop-preview-title"),
       previewMeta: document.getElementById("desktop-preview-meta"),
@@ -11818,6 +12836,7 @@
     if (state.view === "checkin") {
       state.calendarCursor = startOfMonth(new Date());
     }
+    initDownloads();
 
     updateNavigation();
     updateAllStreakLabels();

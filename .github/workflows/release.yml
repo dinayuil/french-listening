@@ -150,6 +150,9 @@ jobs:
       - name: Prepare Android assets
         run: node android/prepare.mjs
 
+      - name: Verify Android packaging inputs
+        run: node --test android/android.test.mjs
+
       - name: Ensure Android SDK components
         shell: bash
         env:
@@ -302,7 +305,7 @@ jobs:
             fi
           done
           if [ -n "$AAPT" ]; then
-            BADGING="$("$AAPT" dump badging "$APK" | head -1)"
+          BADGING="$("$AAPT" dump badging "$APK" | awk 'NR == 1 { print }')"
             echo "APK manifest: $BADGING"
             APK_VERSION_NAME="$(printf '%s\n' "$BADGING" | grep -oE "versionName='[^']*'" | cut -d"'" -f2 || true)"
             APK_VERSION_CODE="$(printf '%s\n' "$BADGING" | grep -oE "versionCode='[^']*'" | cut -d"'" -f2 || true)"
@@ -318,7 +321,11 @@ jobs:
             echo "::warning::No aapt2/aapt in build-tools $BUILD_TOOLS; skipping the manifest version check."
           fi
           ABIS="$(unzip -l "$APK" | grep -oE 'lib/[^/]+/' | cut -d/ -f2 | sort -u | tr '\n' ' ' || true)"
-          echo "APK native ABIs: ${ABIS:-none (no native libraries)}"
+          if [ "$ABIS" != "arm64-v8a armeabi-v7a x86_64 " ]; then
+            echo "::error::Unexpected native ABIs in the APK: ${ABIS:-none}."
+            exit 1
+          fi
+          echo "APK native ABIs: $ABIS"
 
           mkdir -p dist
           STAGED="dist/Ecoute-${VERSION}-Android.apk"

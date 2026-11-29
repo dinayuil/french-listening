@@ -6,6 +6,7 @@ import { createListeningServer } from '../server.mjs';
 import { downloadPodcastAudio } from '../lib/podcasts.mjs';
 import { createEngine } from './engine.mjs';
 import { createEpisodeAudioCache } from './audio-cache.mjs';
+import { createPodcastDownloads } from '../lib/downloads.mjs';
 import { createTranscriptLibrary } from './library.mjs';
 import { createTranslation, translationParagraphs } from './translation.mjs';
 
@@ -28,6 +29,7 @@ let window;
 let server;
 let engine;
 let episodeAudio;
+let downloads;
 let transcription;
 let translator;
 let translationJob;
@@ -64,6 +66,8 @@ function registerDesktopHandlers(library) {
       return true;
     },
     discardAudioSnapshot: (audioUrl) => episodeAudio.discard(audioUrl),
+    listDownloadedPodcasts: () => downloads.list(),
+    downloadPodcast: (episode) => downloads.download(episode),
     getTranscript: async (id) => withMatchedAudio(await library.getTranscript(id)),
     saveTranscript: async (record) => {
       if (record?.audioUrl) await episodeAudio.retain(record.audioUrl, record);
@@ -199,7 +203,9 @@ async function start() {
     ? join(process.resourcesPath, 'translation')
     : fileURLToPath(new URL('../build/translation/', import.meta.url));
   translator = createTranslation({ dataDir, resourceDir: translationResources });
-  registerDesktopHandlers(createTranscriptLibrary({ dataDir, safeStorage }));
+  const library = createTranscriptLibrary({ dataDir, safeStorage });
+  downloads = createPodcastDownloads({ dataDir, episodeAudio, library });
+  registerDesktopHandlers(library);
   server = createListeningServer({ desktop: true, resolveDesktopAudio: pathname => episodeAudio.resolveRequest(pathname) });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
