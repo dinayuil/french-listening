@@ -125,15 +125,83 @@ test('splits an oversized paragraph only between sentences', () => {
   assert.ok(blocks.every(block => block.text.endsWith('.')));
 });
 
-test('rejects invalid timestamps and oversized single sentences', () => {
+test('rejects invalid timestamps and auto-splits an oversized single sentence', () => {
   assert.throws(
     () => translationParagraphs({ cues: [{ start: 0, end: Number.NaN, text: 'Bonjour.' }] }),
     error => error.code === 'invalid_input',
   );
-  assert.throws(
-    () => translationParagraphs({ paragraphs: [`${'a'.repeat(3_100)}.`] }),
-    error => error.code === 'block_too_large',
-  );
+
+  const text = `${'a'.repeat(3_100)}.`;
+  const blocks = translationParagraphs({ paragraphs: [text] });
+  assert.ok(blocks.length > 1);
+  assert.ok(blocks.every(block => block.start === null && block.end === null));
+  assert.ok(blocks.every(block => block.text.length <= 3_000));
+  assert.equal(blocks.map(block => block.text).join(''), text);
+});
+
+function frenchWords(count, offset = 0) {
+  const words = [
+    'le', 'petit', 'garçon', 'regarde', 'la', 'mer', 'et', 'les', 'vagues',
+    'qui', 'montent', 'doucement', 'sur', 'le', 'sable', 'chaud', 'du',
+    'matin', 'calme', 'puis', 'il', 'court', 'vers', 'les', 'rochers',
+    'brillants', 'sous', 'le', 'soleil', 'pâle', 'de', 'cette', 'belle',
+    'journée', 'avec', 'beaucoup', 'de', 'joie',
+  ];
+  return Array.from({ length: count }, (_, index) => words[(offset + index) % words.length]).join(' ');
+}
+
+test('splits an overlong unpunctuated one-speaker cue run at cue boundaries', () => {
+  const cues = Array.from({ length: 36 }, (_, index) => ({
+    start: index * 5,
+    end: (index + 1) * 5,
+    text: frenchWords(40, index * 3),
+  }));
+  const source = cues.map(cue => cue.text).join(' ');
+  assert.ok(source.length > 7_000);
+
+  const blocks = translationParagraphs({ cues });
+  assert.ok(blocks.length > 1);
+  assert.ok(blocks.every(block => block.text.length <= 3_000));
+  assert.equal(blocks.map(block => block.text).join(' '), source);
+  assert.equal(blocks[0].start, 0);
+  assert.equal(blocks.at(-1).end, cues.at(-1).end);
+
+  const starts = new Set(cues.map(cue => cue.start));
+  const ends = new Set(cues.map(cue => cue.end));
+  for (const [index, block] of blocks.entries()) {
+    assert.ok(starts.has(block.start), `block ${index} start ${block.start} must be a cue start`);
+    assert.ok(ends.has(block.end), `block ${index} end ${block.end} must be a cue end`);
+    assert.ok(block.start < block.end);
+    if (index > 0) assert.equal(block.start, blocks[index - 1].end);
+  }
+});
+
+test('splits one oversized cue and reuses its exact times for every piece', () => {
+  const text = Array.from({ length: 700 }, (_, index) => `mot${index % 37}`).join(' ');
+  assert.ok(text.length > 3_000);
+
+  const blocks = translationParagraphs({ cues: [{ start: 42, end: 48, text }] });
+  assert.ok(blocks.length > 1);
+  assert.ok(blocks.every(block => block.start === 42 && block.end === 48));
+  assert.ok(blocks.every(block => block.text.length <= 3_000));
+  assert.equal(blocks.map(block => block.text).join(' '), text);
+});
+
+test('splits an untimed overlong unbroken token without invalid characters', () => {
+  const text = 'a'.repeat(7_000);
+  const blocks = translationParagraphs({ paragraphs: [text] });
+  assert.ok(blocks.length > 1);
+  assert.ok(blocks.every(block => block.start === null && block.end === null));
+  assert.ok(blocks.every(block => block.text.length <= 3_000));
+  assert.equal(blocks.map(block => block.text).join(''), text);
+
+  const emoji = '😀'.repeat(3_000);
+  const pieces = translationParagraphs({ paragraphs: [emoji] });
+  assert.ok(pieces.length > 1);
+  assert.equal(pieces.map(block => block.text).join(''), emoji);
+  assert.ok(pieces.every(block => !block.text
+    .replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/gu, '')
+    .match(/[\uD800-\uDFFF]/u)));
 });
 
 test('lists both pinned models and handles empty input without a model', async () => {

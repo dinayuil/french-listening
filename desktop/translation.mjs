@@ -66,6 +66,8 @@ const STRONG_PAUSE_SECONDS = 3;
 const ABBREVIATION = /\b(?:m|mme|mm|mlle|mmes|mlles|dr|pr|st|ste|etc|cf|ex|env|av|bd|no|nos|art|vol|p|pp|ed|fig|coll|chap|t)\./giu;
 const INITIAL = /\b\p{Lu}\./gu;
 const SENTENCE_END = /[.!?…][""''»”’)\]]*\s+/gu;
+const CLAUSE_END = /[;:,.!?…—–]\s+/gu;
+const GRAPHEMES = new Intl.Segmenter('fr', { granularity: 'grapheme' });
 
 export class TranslationError extends Error {
   constructor(code, message, options) {
@@ -118,44 +120,124 @@ function guardAbbreviations(text) {
     .replace(INITIAL, match => `${match.slice(0, -1)}\u0000`);
 }
 
-function takeSentences(text) {
+function takeSentencePieces(text) {
   const complete = [];
   let last = 0;
   for (const match of guardAbbreviations(text).matchAll(SENTENCE_END)) {
     const end = match.index + match[0].length;
-    complete.push(text.slice(last, end).trim());
+    const piece = text.slice(last, end).trim();
+    if (piece) complete.push({ text: piece, end });
     last = end;
   }
   let rest = text.slice(last);
   if (/[.!?…][""''»”’)\]]*$/u.test(guardAbbreviations(rest))) {
-    complete.push(rest.trim());
+    const piece = rest.trim();
+    if (piece) complete.push({ text: piece, end: text.length });
     rest = '';
   }
   return { complete, rest };
 }
 
 function splitSentences(text) {
-  const { complete, rest } = takeSentences(text);
-  if (rest.trim()) complete.push(rest.trim());
-  return complete.filter(Boolean);
+  const { complete, rest } = takeSentencePieces(text);
+  if (rest.trim()) complete.push({ text: rest.trim() });
+  return complete.map(item => item.text);
+}
+
+function codePointCut(text, limit) {
+  let cut = Math.max(1, Math.min(limit, text.length - 1));
+  const code = text.charCodeAt(cut);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    cut = cut > 1 ? cut - 1 : Math.min(cut + 1, text.length);
+  }
+  return Math.max(1, Math.min(cut, text.length));
+}
+
+function graphemeCut(text, limit) {
+  let cut = 0;
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    if (index + segment.length > limit) break;
+    cut = index + segment.length;
+  }
+  // One enormous grapheme still has to be cut somewhere safe.
+  return cut || codePointCut(text, Math.min(limit, text.length));
+}
+
+function chooseCut(text, limit, target) {
+  const ceiling = Math.max(1, Math.min(limit, text.length - 1));
+  const preferred = Math.min(target, ceiling);
+  const nearest = positions => {
+    let chosen = 0;
+    for (const position of positions) {
+      if (position < 1 || position > ceiling) continue;
+      if (!chosen || Math.abs(position - preferred) < Math.abs(chosen - preferred)) {
+        chosen = position;
+      }
+    }
+    return chosen;
+  };
+
+  // Only a window around the allowed cut matters, which keeps this linear.
+  const window = guardAbbreviations(text.slice(0, Math.min(text.length, ceiling + 32)));
+  let cut = nearest([...window.matchAll(SENTENCE_END)]
+    .map(match => match.index + match[0].length));
+  if (!cut) {
+    cut = nearest([...window.matchAll(CLAUSE_END)].map(match => match.index + 1));
+  }
+  if (!cut) {
+    const spaces = [];
+    for (let index = 1; index <= ceiling; index += 1) {
+      if (/\s/u.test(text[index - 1])) spaces.push(index);
+    }
+    cut = nearest(spaces);
+  }
+  return cut || graphemeCut(text.slice(0, Math.min(text.length, preferred + 32)), preferred);
+}
+
+function splitLongText(text, limit = MAX_BLOCK_CHARS, target = TARGET_BLOCK_CHARS) {
+  const pieces = [];
+  let rest = text.trim();
+  while (rest.length > limit) {
+    const cut = Math.max(1, Math.min(chooseCut(rest, limit, target), rest.length - 1));
+    const piece = rest.slice(0, cut).trim();
+    if (piece) pieces.push(piece);
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) pieces.push(rest);
+  return pieces;
 }
 
 function sentencesFromCues(cues) {
   const sentences = [];
   let buffer = null;
 
+  const emit = (text, start, end, speaker, hard = false) => {
+    if (!text) return;
+    if (text.length > MAX_BLOCK_CHARS) {
+      for (const piece of splitLongText(text)) {
+        sentences.push({ start, end, text: piece, speaker: false, hard: true });
+      }
+      return;
+    }
+    sentences.push({ start, end, text, speaker, hard });
+  };
+
   const flush = () => {
     if (!buffer) return;
-    const text = buffer.text.replace(/\s+/g, ' ').trim();
-    if (text) {
-      sentences.push({
-        text,
-        start: buffer.start,
-        end: buffer.end,
-        speaker: buffer.speaker,
-      });
-    }
+    emit(buffer.text, buffer.start, buffer.end, buffer.speaker);
     buffer = null;
+  };
+
+  // Keep only the unfinished tail, so the buffer stays bounded by the cap.
+  const keepTail = (text, start, end, speaker) => {
+    if (!text) return null;
+    if (text.length <= MAX_BLOCK_CHARS) return { text, start, end, speaker };
+    const pieces = splitLongText(text);
+    const last = pieces.pop();
+    for (const piece of pieces) {
+      sentences.push({ start, end, text: piece, speaker: false, hard: true });
+    }
+    return last ? { text: last, start, end, speaker } : null;
   };
 
   for (const cue of cues) {
@@ -166,19 +248,52 @@ function sentencesFromCues(cues) {
       .filter(Boolean)) {
       const speaker = /^[-–—]\s*/u.test(line);
       if (speaker && buffer) flush();
-      if (!buffer) buffer = { text: '', start: cue.start, end: cue.end, speaker };
 
-      buffer.text = buffer.text ? `${buffer.text} ${line}` : line;
-      buffer.end = Math.max(buffer.end, cue.end);
-      const { complete, rest } = takeSentences(buffer.text);
-      for (const text of complete) {
-        if (!text) continue;
-        sentences.push({ text, start: buffer.start, end: buffer.end, speaker: buffer.speaker });
-        buffer.start = cue.start;
-        buffer.speaker = false;
+      const hadBuffer = Boolean(buffer);
+      const oldText = hadBuffer ? buffer.text : '';
+      const oldStart = hadBuffer ? buffer.start : cue.start;
+      const oldEnd = hadBuffer ? buffer.end : cue.end;
+      const oldSpeaker = hadBuffer ? buffer.speaker : false;
+      const lineStart = hadBuffer ? oldText.length + 1 : 0;
+      const combined = hadBuffer ? `${oldText} ${line}` : line;
+      const { complete, rest } = takeSentencePieces(combined);
+
+      let cursor = 0;
+      let first = true;
+      let start = oldStart;
+      const mergedEnd = Math.max(oldEnd, cue.end);
+      const firstSpeaker = hadBuffer ? oldSpeaker : speaker;
+      for (const item of complete) {
+        const spansCue = cursor < lineStart && item.end > lineStart;
+        if (item.text.length > MAX_BLOCK_CHARS && spansCue) {
+          // A huge sentence crossing the cue edge: keep each side on its cues.
+          emit(combined.slice(cursor, lineStart).trim(), start, oldEnd, first && firstSpeaker, true);
+          emit(combined.slice(lineStart, item.end).trim(), cue.start, cue.end, false, true);
+        } else {
+          const end = item.end <= lineStart
+            ? oldEnd
+            : (cursor >= lineStart ? cue.end : mergedEnd);
+          emit(item.text, start, end, first && firstSpeaker);
+        }
+        cursor = item.end;
+        first = false;
+        start = cue.start;
       }
-      buffer.text = rest.trim();
-      if (!buffer.text) buffer = null;
+
+      const tail = rest.trim();
+      const tailSpeaker = first ? firstSpeaker : false;
+      if (!tail) {
+        buffer = null;
+      } else if (cursor >= lineStart) {
+        buffer = keepTail(tail, cue.start, cue.end, tailSpeaker);
+      } else if (tail.length <= MAX_BLOCK_CHARS) {
+        // It still fits, so keep the normal grouped sentence across cues.
+        buffer = { text: tail, start: oldStart, end: mergedEnd, speaker: tailSpeaker };
+      } else {
+        // Only an over-cap unfinished sentence falls back to the cue edge.
+        emit(combined.slice(cursor, lineStart).trim(), oldStart, oldEnd, tailSpeaker);
+        buffer = keepTail(line, cue.start, cue.end, false);
+      }
     }
   }
 
@@ -189,24 +304,27 @@ function sentencesFromCues(cues) {
 function groupSentences(sentences) {
   const blocks = [];
   let current = null;
+  const timed = value => typeof value.start === 'number' && typeof value.end === 'number';
+  const nextBlock = value => ({
+    text: value.text,
+    start: value.start ?? null,
+    end: value.end ?? null,
+    hard: Boolean(value.hard),
+  });
 
   for (const sentence of sentences) {
-    if (sentence.text.length > MAX_BLOCK_CHARS) {
-      fail(
-        'block_too_large',
-        `有一段原文约 ${sentence.text.length} 字符，超过本地模型可安全翻译的长度`
-          + `（${MAX_BLOCK_CHARS} 字符），且无法在不破坏句子的情况下切分。请先手动拆分这段文字。`,
-      );
-    }
-
     if (!current) {
-      current = { ...sentence };
+      current = nextBlock(sentence);
       continue;
     }
 
     const nextChars = current.text.length + 1 + sentence.text.length;
-    const gap = Math.max(0, sentence.start - current.end);
-    const breakHere = nextChars > MAX_BLOCK_CHARS
+    const gap = timed(current) && timed(sentence)
+      ? Math.max(0, sentence.start - current.end)
+      : 0;
+    const breakHere = current.hard
+      || Boolean(sentence.hard)
+      || nextChars > MAX_BLOCK_CHARS
       || (sentence.speaker && current.text.length > 0)
       || gap >= STRONG_PAUSE_SECONDS
       || (gap >= PAUSE_BREAK_SECONDS && current.text.length >= MIN_GROUP_CHARS)
@@ -214,11 +332,13 @@ function groupSentences(sentences) {
 
     if (breakHere) {
       blocks.push(current);
-      current = { ...sentence };
+      current = nextBlock(sentence);
     } else {
       current.text += ` ${sentence.text}`;
-      current.start = Math.min(current.start, sentence.start);
-      current.end = Math.max(current.end, sentence.end);
+      if (timed(current) && timed(sentence)) {
+        current.start = Math.min(current.start, sentence.start);
+        current.end = Math.max(current.end, sentence.end);
+      }
     }
   }
 
@@ -279,24 +399,17 @@ export function translationParagraphs({ cues, paragraphs } = {}) {
       blocks.push({ start: null, end: null, text: paragraph });
       continue;
     }
-    let current = '';
+    const sentences = [];
     for (const sentence of splitSentences(paragraph)) {
       if (sentence.length > MAX_BLOCK_CHARS) {
-        fail(
-          'block_too_large',
-          `有一段原文约 ${sentence.length} 字符，超过本地模型可安全翻译的长度`
-            + `（${MAX_BLOCK_CHARS} 字符），且无法在不破坏句子的情况下切分。请先手动拆分这段文字。`,
-        );
-      }
-      if (!current) current = sentence;
-      else if (current.length + 1 + sentence.length > MAX_BLOCK_CHARS) {
-        blocks.push({ start: null, end: null, text: current });
-        current = sentence;
+        for (const text of splitLongText(sentence)) {
+          sentences.push({ start: null, end: null, text, hard: true });
+        }
       } else {
-        current += ` ${sentence}`;
+        sentences.push({ start: null, end: null, text: sentence });
       }
     }
-    if (current) blocks.push({ start: null, end: null, text: current });
+    blocks.push(...groupSentences(sentences));
   }
   return blocks;
 }

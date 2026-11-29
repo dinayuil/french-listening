@@ -1,6 +1,6 @@
 {
   "name": "french-listening",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "French listening practice with local transcription and WebDAV subtitle sync",
   "author": "écoute contributors",
   "private": true,
