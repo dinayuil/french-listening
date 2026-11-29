@@ -1,0 +1,210 @@
+name: Build and release Windows portable
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows portable
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run desktop tests
+        run: node --test desktop/audio-cache.test.mjs desktop/library.test.mjs desktop/translation.test.mjs
+
+      - name: Validate version and build tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::Checked out commit $SHA does not match workflow commit $GITHUB_SHA."
+            exit 1
+          fi
+          VERSION="$(node -p "require('./package.json').version")"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version is not a safe x.y.z version: $VERSION"
+            exit 1
+          fi
+          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building $TAG from $SHA (Ecoute $VERSION)."
+
+      - name: Build portable executable
+        run: npm run desktop:build
+
+      - name: Verify portable executable
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXE="dist/Ecoute-${VERSION}-Windows-x64-Portable.exe"
+          if [ ! -f "$EXE" ]; then
+            echo "::error::Expected portable executable was not built: $EXE"
+            find dist -maxdepth 1 -type f -print || true
+            exit 1
+          fi
+          EXE_COUNT="$(find dist -maxdepth 1 -type f -name '*.exe' | wc -l | tr -d ' ')"
+          if [ "$EXE_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly one executable in dist, found $EXE_COUNT."
+            exit 1
+          fi
+          SIZE="$(wc -c < "$EXE" | tr -d ' ')"
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "::error::Portable executable is suspiciously small: $SIZE bytes."
+            exit 1
+          fi
+          echo "Verified $EXE ($SIZE bytes)."
+          sha256sum "$EXE"
+
+      - name: Upload portable executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-portable
+          path: dist/Ecoute-${{ steps.meta.outputs.version }}-Windows-x64-Portable.exe
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.result == 'success'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download portable executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-portable
+          path: dist
+
+      - name: Verify downloaded executable
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXE="dist/Ecoute-${VERSION}-Windows-x64-Portable.exe"
+          if [ ! -f "$EXE" ]; then
+            echo "::error::Downloaded executable is missing: $EXE"
+            find dist -maxdepth 2 -type f -print || true
+            exit 1
+          fi
+          SIZE="$(wc -c < "$EXE" | tr -d ' ')"
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "::error::Downloaded executable is suspiciously small: $SIZE bytes."
+            exit 1
+          fi
+          echo "Verified downloaded $EXE ($SIZE bytes)."
+          sha256sum "$EXE"
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          TARGET_SHA: ${{ needs.build.outputs.sha }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          EXE="dist/Ecoute-${VERSION}-Windows-x64-Portable.exe"
+          ASSET_NAME="$(basename "$EXE")"
+          if [ ! -f "$EXE" ]; then
+            echo "::error::Release asset is missing: $EXE"
+            exit 1
+          fi
+          SIZE="$(wc -c < "$EXE" | tr -d ' ')"
+
+          latest_flag() {
+            local current_main
+            current_main="$(gh api "repos/$GH_REPO/commits/main" --jq .sha)"
+            if [ "$current_main" = "$TARGET_SHA" ]; then
+              printf '%s' '--latest'
+            else
+              echo "Built commit $TARGET_SHA is not current main ($current_main); publishing without latest." >&2
+              printf '%s' '--latest=false'
+            fi
+          }
+
+          verify_published() {
+            local mode="$1" release_sha asset_size
+            release_sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+            if [ "$release_sha" != "$TARGET_SHA" ]; then
+              echo "::error::Release $TAG points to $release_sha, not built commit $TARGET_SHA."
+              exit 1
+            fi
+            asset_size="$(ASSET_NAME="$ASSET_NAME" gh release view "$TAG" --json assets --jq '.assets[] | select(.name == env.ASSET_NAME) | .size')"
+            if [ -z "$asset_size" ] || [ "$asset_size" -lt 1000000 ]; then
+              echo "::error::Release $TAG is missing a nonempty $ASSET_NAME (found ${asset_size:-none})."
+              exit 1
+            fi
+            if [ "$mode" = "exact" ] && [ "$asset_size" -ne "$SIZE" ]; then
+              echo "::error::Release $TAG has $ASSET_NAME with $asset_size bytes, expected $SIZE."
+              exit 1
+            fi
+            echo "Release $TAG is published at $TARGET_SHA with $ASSET_NAME ($asset_size bytes)."
+          }
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            if [ "$IS_DRAFT" = "true" ]; then
+              DRAFT_SHA="$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)"
+              if [ "$DRAFT_SHA" != "$TARGET_SHA" ]; then
+                echo "::error::Draft release $TAG targets $DRAFT_SHA, not built commit $TARGET_SHA; refusing to reuse it."
+                exit 1
+              fi
+              echo "Draft release $TAG exists for $TARGET_SHA; uploading $ASSET_NAME and publishing."
+              gh release upload --clobber "$TAG" "$EXE"
+              LATEST_FLAG="$(latest_flag)"
+              gh release edit "$TAG" --draft=false "$LATEST_FLAG"
+              verify_published exact
+              exit 0
+            fi
+            verify_published existing
+            echo "Published release $TAG is already complete; nothing to do."
+            exit 0
+          fi
+
+          LATEST_FLAG="$(latest_flag)"
+          gh release create "$TAG" \
+            --target "$TARGET_SHA" \
+            --title "Ecoute ${VERSION} build ${RUN_NUMBER}" \
+            --generate-notes \
+            "$LATEST_FLAG" \
+            "$EXE"
+          verify_published exact
