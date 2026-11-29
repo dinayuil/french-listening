@@ -89,10 +89,11 @@
             class="desktop-sidebar__settings"
             type="button"
             data-desktop-action="open-settings"
-            aria-label="打开本机转录与同步设置"
+            aria-haspopup="dialog"
+            aria-label="客户端设置"
           >
             <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
-            <span>设置</span>
+            <span>客户端设置</span>
           </button>
         </div>
         <p class="sidebar__note" data-sidebar-note>订阅与打卡记录<br>只保存在当前浏览器上。</p>
@@ -105,10 +106,24 @@
           <span class="brand__word">écoute<span class="brand__dot">.</span></span>
           <span class="brand__sub">法语听力日课</span>
         </a>
-        <a class="mobile-streak" href="#/checkin">
-          <strong data-streak-count>0</strong>
-          <span>天</span>
-        </a>
+        <div class="mobile-header__actions">
+          <a class="mobile-streak" href="#/checkin">
+            <strong data-streak-count>0</strong>
+            <span>天</span>
+          </a>
+          <button
+            class="mobile-header__settings"
+            type="button"
+            data-desktop-action="open-settings"
+            data-desktop-header-settings
+            aria-haspopup="dialog"
+            aria-label="客户端设置"
+            hidden
+          >
+            <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+            <span>客户端设置</span>
+          </button>
+        </div>
       </header>
 
       <main id="main" class="page" tabindex="-1">
@@ -287,28 +302,39 @@
       <header class="dialog__head">
         <div>
           <p class="eyebrow">PC · 本机</p>
-          <h2 id="desktop-settings-title">转录与同步设置</h2>
+          <h2 id="desktop-settings-title">客户端设置</h2>
         </div>
         <button class="icon-button dialog__close" type="button" data-close-dialog="desktop-settings-dialog" aria-label="关闭">
           <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
         </button>
       </header>
       <p class="dialog__intro">
-        在这台电脑上生成带时间轴的字幕。生成结果先作为本机草稿预览，未确认不会保存或同步；点「确认保存」后会写入本机，并可与打卡记录、RSS 订阅一起同步到 WebDAV。
+        在这里选择用于生成法语字幕和中文草稿的模型，也可以配置 WebDAV。
       </p>
 
-      <section class="desktop-settings__section" aria-labelledby="desktop-model-title">
+      <section class="desktop-settings__section" data-desktop-settings-section="transcription" aria-labelledby="desktop-model-title">
         <div class="desktop-settings__head">
           <h3 id="desktop-model-title">转录模型</h3>
           <span class="desktop-settings__count" id="desktop-model-summary">正在读取…</span>
         </div>
         <p class="field__help">
-          模型在这台电脑上运行。第一次使用某个模型时，需要等待它下载完成；下载期间可以继续浏览和播放。
+          用于生成法语字幕，模型只在这台电脑上运行。已下载的模型可以直接生成；未下载的可以点右侧下载，下载期间仍可继续浏览和播放。
         </p>
         <div class="desktop-model-list" id="desktop-model-list" role="radiogroup" aria-label="转录模型"></div>
       </section>
 
-      <section class="desktop-settings__section" aria-labelledby="desktop-webdav-title">
+      <section class="desktop-settings__section" data-desktop-settings-section="translation" aria-labelledby="desktop-translation-model-title">
+        <div class="desktop-settings__head">
+          <h3 id="desktop-translation-model-title">翻译模型</h3>
+          <span class="desktop-settings__count" id="desktop-translation-model-summary">正在读取…</span>
+        </div>
+        <p class="field__help">
+          用于在「双语对照」中生成中文草稿，模型只在这台电脑上运行。只有已下载的模型才能生成；生成结果仍是草稿，检查后点「保存修改」才会写入本机。
+        </p>
+        <div class="desktop-model-list" id="desktop-translation-model-list" role="radiogroup" aria-label="翻译模型"></div>
+      </section>
+
+      <section class="desktop-settings__section" data-desktop-settings-section="webdav" aria-labelledby="desktop-webdav-title">
         <div class="desktop-settings__head">
           <h3 id="desktop-webdav-title">WebDAV 同步</h3>
           <span class="desktop-settings__count" id="desktop-webdav-summary">同步确认的字幕、打卡记录和 RSS 订阅。</span>

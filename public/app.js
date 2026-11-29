@@ -2098,18 +2098,17 @@
     desktop.downloadError = "";
     writeJson(STORAGE.desktopModel, modelId);
     refreshDesktopSurfaces();
-    syncDesktopModelSelectionInSettings();
+    syncModelSelectionInSettings(dom.desktopModelList, modelId);
   }
 
-  function syncDesktopModelSelectionInSettings() {
-    const list = dom.desktopModelList;
+  function syncModelSelectionInSettings(list, selectedId) {
     if (!list) return;
-    const selectedId = state.desktop.selectedModelId;
+    const selected = selectedId || "";
     for (const item of $all("[data-model-id]", list)) {
-      const selected = item.dataset.modelId === selectedId;
-      item.classList.toggle("is-selected", selected);
+      const isSelected = item.dataset.modelId === selected;
+      item.classList.toggle("is-selected", isSelected);
       const radio = $("input[type='radio']", item);
-      if (radio) radio.checked = selected;
+      if (radio) radio.checked = isSelected;
     }
   }
 
@@ -2185,7 +2184,7 @@
     if (!api || typeof api.translationModels !== "function") {
       translation.modelsStatus = "error";
       translation.modelsError = "当前桌面版本还不支持中文翻译模型。";
-      refreshTranslationEditor();
+      refreshTranslationModelSurfaces();
       return Promise.resolve();
     }
     if (translation.modelsRequest && options.force !== true) {
@@ -2193,7 +2192,7 @@
     }
     translation.modelsStatus = "loading";
     translation.modelsError = "";
-    refreshTranslationEditor();
+    refreshTranslationModelSurfaces();
 
     const request = Promise.resolve()
       .then(() => api.translationModels())
@@ -2209,7 +2208,7 @@
       })
       .finally(() => {
         translation.modelsRequest = null;
-        refreshTranslationEditor();
+        refreshTranslationModelSurfaces();
       });
 
     translation.modelsRequest = request;
@@ -2224,6 +2223,8 @@
     translation.selectedModelId = model.id;
     translation.downloadError = "";
     writeJson(STORAGE.desktopTranslationModel, model.id);
+    syncModelSelectionInSettings(dom.desktopTranslationModelList, model.id);
+    refreshEditorModelTools();
   }
 
   async function downloadTranslationModel(modelId) {
@@ -2240,7 +2241,7 @@
     }
     translation.downloadingModelId = model.id;
     translation.downloadError = "";
-    refreshTranslationEditor();
+    refreshTranslationModelSurfaces();
     try {
       const raw = await api.downloadTranslationModel(model.id);
       const returned = translationModelsFromResponse(raw)
@@ -2271,13 +2272,13 @@
       console.warn("écoute: translation model download failed", error);
     } finally {
       translation.downloadingModelId = "";
-      refreshTranslationEditor();
+      refreshTranslationModelSurfaces();
     }
   }
 
   function translationModelNote(model) {
-    if (model.id === "hymt-7b") return "翻译质量更好，适合这台电脑。";
-    return "体积更小，低资源设备也能运行。";
+    if (model.id === "hymt-7b") return "质量更好，占用内存较多；内存充足时可以选择它。";
+    return "占用内存较少，配置较低的电脑运行更轻松。";
   }
 
   function sanitizeSavedDesktopTranscript(raw, fallback = {}) {
@@ -2471,13 +2472,13 @@
       model = selectedDesktopModel();
     }
     if (!model) {
-      showToast("还没有可用的转录模型，请在设置中下载一个。", { tone: "error" });
-      openDesktopSettings();
+      showToast("还没有可用的转录模型，请在客户端设置中下载一个。", { tone: "error" });
+      openDesktopSettings({ section: "transcription" });
       return;
     }
     if (!model.installed) {
-      showToast(`模型「${model.name}」还没有下载，请先在设置中下载。`, { tone: "error" });
-      openDesktopSettings();
+      showToast(`模型「${model.name}」还没有下载，请先在客户端设置中下载。`, { tone: "error" });
+      openDesktopSettings({ section: "transcription" });
       return;
     }
 
@@ -2737,7 +2738,7 @@
       } else {
         refreshDesktopSurfaces();
       }
-      showToast("字幕已确认保存。若已开启 WebDAV，会在后台同步；可在设置中查看。", {
+      showToast("字幕已确认保存。若已开启 WebDAV，会在后台同步；可在客户端设置中查看。", {
         duration: 5200,
       });
       void requestWebdavAutoSync();
@@ -3285,10 +3286,9 @@
   function buildEditorTranslationTools(editor) {
     const translation = state.desktop.translation;
     const model = selectedTranslationModel();
-    const installedModels = translation.models.filter((item) => item.installed);
-    const onlyLightInstalled =
-      installedModels.length === 1 && installedModels[0].id === "hymt-1.8b";
-    const downloading = translation.downloadingModelId === (model && model.id);
+    const downloadingSelected = Boolean(
+      model && translation.downloadingModelId === model.id,
+    );
     const controls = h("div", { class: "editor-model" });
 
     controls.appendChild(
@@ -3299,7 +3299,10 @@
         model && model.installed
           ? h("span", { class: "editor-model__ready" }, icon("check"), "已下载")
           : model
-            ? h("span", { class: "editor-model__pending", text: "需要下载" })
+            ? h("span", {
+                class: "editor-model__pending",
+                text: downloadingSelected ? "正在下载…" : "需要下载",
+              })
             : null,
       ),
     );
@@ -3315,20 +3318,10 @@
       );
     } else if (translation.modelsStatus === "error" && !translation.models.length) {
       controls.appendChild(
-        h(
-          "div",
-          { class: "editor-model__error", role: "alert" },
-          h("p", { text: translation.modelsError || "无法读取翻译模型。" }),
-          h(
-            "button",
-            {
-              class: "text-button",
-              type: "button",
-              "data-editor-action": "retry-models",
-            },
-            "重试",
-          ),
-        ),
+        h("p", {
+          class: "editor-model__status",
+          text: "暂时无法读取翻译模型，可以在客户端设置中重试。",
+        }),
       );
     } else if (!translation.models.length) {
       controls.appendChild(
@@ -3337,69 +3330,31 @@
           text: "当前桌面版本没有可用的翻译模型。仍然可以手动填写中文。",
         }),
       );
-    } else {
-      const select = h(
-        "select",
-        {
-          class: "editor-select",
-          "data-editor-translation-model": true,
-          "aria-label": "中文翻译模型",
-          disabled: Boolean(translation.downloadingModelId) || editor.translating,
-        },
-        translation.models.map((item) =>
-          h(
-            "option",
-            {
-              value: item.id,
-              selected: item.id === translation.selectedModelId || undefined,
-              text: `${item.name}${item.installed ? "" : " · 需下载"}`,
-            },
-          ),
+    } else if (model) {
+      controls.appendChild(
+        h(
+          "p",
+          { class: "editor-model__current" },
+          h("strong", { class: "editor-model__current-name", text: model.name }),
         ),
       );
-      controls.appendChild(select);
-      if (model) {
-        const size = formatModelSize(model.sizeBytes);
+      if (!model.installed) {
         controls.appendChild(
-          h(
-            "p",
-            { class: "editor-model__detail" },
-            model.id === "hymt-7b" && !onlyLightInstalled
-              ? h("span", { class: "editor-model__badge", text: "推荐" })
-              : null,
-            h("span", {
-              text: `${translationModelNote(model)}${size ? ` 文件约 ${size}。` : ""}`,
-            }),
-          ),
+          h("p", {
+            class: "editor-model__hint",
+            text: "在客户端设置中下载后即可生成中文。",
+          }),
         );
-        if (!model.installed) {
-          controls.appendChild(
-            h(
-              "button",
-              {
-                class: "button button--small editor-download",
-                type: "button",
-                "data-editor-action": "download-model",
-                "data-id": model.id,
-                disabled: Boolean(translation.downloadingModelId) || editor.translating,
-              },
-              icon("download"),
-              downloading ? "正在下载…" : `下载翻译模型${size ? ` · ${size}` : ""}`,
-            ),
-          );
-          controls.appendChild(
-            h("p", {
-              class: "editor-model__hint",
-              text: "模型只在这台电脑上运行，首次使用时才需要下载；下载期间可以继续使用其他功能。",
-            }),
-          );
-        }
       }
-    }
-
-    if (translation.downloadError) {
+    } else {
       controls.appendChild(
-        h("p", { class: "editor-model__download-error", role: "alert" }, translation.downloadError),
+        h("p", { class: "editor-model__current", text: "未选择翻译模型。" }),
+      );
+      controls.appendChild(
+        h("p", {
+          class: "editor-model__hint",
+          text: "在客户端设置中选择模型后才能生成；也可以先手动填写。",
+        }),
       );
     }
 
@@ -3423,12 +3378,14 @@
             "data-editor-action": "generate",
             disabled: !canGenerate,
             title: !model
-              ? "先选择或下载一个翻译模型"
+              ? "先在客户端设置中选择一个翻译模型"
               : !model.installed
-                ? "先下载选中的翻译模型"
-                : editor.translation
-                  ? "再次生成会替换当前中文草稿，保存后才生效"
-                  : "在本机生成中文草稿，生成后仍需保存",
+                ? "先在客户端设置中下载选中的翻译模型"
+                : translation.downloadingModelId
+                  ? "正在下载翻译模型，完成后才能生成"
+                  : editor.translation
+                    ? "再次生成会替换当前中文草稿，保存后才生效"
+                    : "在本机生成中文草稿，生成后仍需保存",
           },
           icon("translate"),
           "生成中文",
@@ -3469,6 +3426,17 @@
         h(
           "div",
           { class: "editor-section__aside" },
+          h(
+            "button",
+            {
+              class: "text-button editor-model-settings-link",
+              type: "button",
+              "data-editor-action": "open-model-settings",
+              "aria-haspopup": "dialog",
+              title: "在客户端设置中选择或下载翻译模型",
+            },
+            "客户端设置",
+          ),
           editor.translation
             ? h(
                 "button",
@@ -3781,6 +3749,29 @@
     }
   }
 
+  function refreshTranslationModelSurfaces() {
+    if (dom.desktopSettingsDialog && dom.desktopSettingsDialog.open) {
+      renderTranslationModelList();
+    }
+    refreshEditorModelTools();
+  }
+
+  function refreshEditorModelTools() {
+    const editor = state.desktop.editor;
+    if (!editor || editor.loading || !dom.desktopEditorBody) return;
+    const current = $(".editor-model", dom.desktopEditorBody);
+    if (!current) return;
+    const focused = document.activeElement;
+    const focusAction =
+      focused && current.contains(focused) ? focused.dataset.editorAction || "" : "";
+    const next = buildEditorTranslationTools(editor);
+    current.replaceWith(next);
+    if (focusAction) {
+      const target = $(`[data-editor-action="${focusAction}"]`, next);
+      if (target) focusWithoutScroll(target);
+    }
+  }
+
   function refreshTranslationEditor() {
     if (!state.desktop.editor || !dom.desktopEditorDialog || !dom.desktopEditorDialog.open) {
       return;
@@ -3998,11 +3989,11 @@
     }
     const model = selectedTranslationModel();
     if (!model) {
-      showEditorError("还没有可用的翻译模型。可以手动填写中文，或先下载一个模型。");
+      showEditorError("还没有可用的翻译模型。可以手动填写中文，或先在客户端设置中选择。");
       return;
     }
     if (!model.installed) {
-      showEditorError(`翻译模型「${model.name}」还没有下载，请先下载模型。`);
+      showEditorError(`翻译模型「${model.name}」还没有下载，请先在客户端设置中下载。`);
       return;
     }
 
@@ -4462,11 +4453,8 @@
         });
         break;
       }
-      case "download-model":
-        void downloadTranslationModel(trigger.dataset.id);
-        break;
-      case "retry-models":
-        void loadTranslationModels({ force: true });
+      case "open-model-settings":
+        openDesktopSettings({ section: "translation" });
         break;
       case "load-ranges":
         void loadEditorSourceRanges(state.desktop.editor);
@@ -4474,17 +4462,6 @@
       default:
         break;
     }
-  }
-
-  function handleEditorChange(event) {
-    const target = event.target;
-    if (!target || !target.matches("[data-editor-translation-model]")) return;
-    selectTranslationModel(target.value);
-    refreshTranslationEditor();
-    window.requestAnimationFrame(() => {
-      const select = $("[data-editor-translation-model]", dom.desktopEditorBody);
-      if (select) focusWithoutScroll(select);
-    });
   }
 
   function useOfficialTranscriptForActive() {
@@ -4819,7 +4796,7 @@
       webdav.error = desktopErrorText(error, "WebDAV 同步没有完成。");
       webdav.status = "";
       setWebdavFeedback(webdav.error, "error");
-      showToast("记录已保存在本机，但 WebDAV 同步失败；可在设置中立即重试。", {
+      showToast("记录已保存在本机，但 WebDAV 同步失败；可在客户端设置中立即重试。", {
         tone: "error",
         duration: 6800,
       });
@@ -4840,9 +4817,11 @@
 
   function renderDesktopSidebarStatus() {
     const node = document.querySelector("[data-desktop-sidebar]");
+    const headerSettings = document.querySelector("[data-desktop-header-settings]");
     const desktop = state.desktop;
     if (!node) return;
     node.hidden = !desktop.available;
+    if (headerSettings) headerSettings.hidden = !desktop.available;
     if (!desktop.available) return;
 
     const note = document.querySelector("[data-sidebar-note]");
@@ -4899,11 +4878,11 @@
     if (generation.status === "error" && generation.practiceKey === practice.key) {
       return `生成失败：${generation.error}`;
     }
-    if (!model) return "还没有可用的转录模型。";
+    if (!model) return "还没有可用的转录模型，请在客户端设置中选择。";
     const id = desktopIdForPractice(practice);
     const draft = id ? desktop.drafts.get(id) : null;
     if (draft) return "有一条生成结果待确认，确认后才会保存。";
-    if (!model.installed) return `「${model.name}」尚未下载，下载后才能生成字幕。`;
+    if (!model.installed) return `「${model.name}」尚未下载，请在客户端设置中下载后再生成。`;
     const record = state.transcriptRecords.get(practice.key);
     if (record && record.status === "ready" && record.source === "desktop" && record.desktopId === id) {
       const savedAt = record.desktopSavedAt
@@ -4951,46 +4930,36 @@
 
     const controls = h("div", { class: "desktop-strip__controls" });
 
-    if (desktop.models.length) {
-      const select = h(
-        "select",
+    controls.appendChild(
+      h(
+        "button",
         {
-          class: "desktop-select",
-          "data-desktop-model-select": true,
-          "aria-label": "本机转录模型",
-          disabled: desktop.modelsStatus === "loading" || Boolean(desktop.downloadingModelId),
+          class: `desktop-model-chip${model && !model.installed ? " is-warning" : ""}`,
+          type: "button",
+          "data-desktop-action": "open-settings",
+          "data-section": "transcription",
+          "aria-haspopup": "dialog",
+          title: model
+            ? `当前转录模型：${model.name}${model.installed ? "（已下载）" : "（需要下载）"}；点此打开客户端设置`
+            : "打开客户端设置，选择转录模型",
         },
-        desktop.models.map((item) =>
-          h(
-            "option",
-            {
-              value: item.id,
-              selected: item.id === desktop.selectedModelId || undefined,
-              text: `${item.name}${item.installed ? "" : " · 需下载"}`,
-            },
-          ),
-        ),
-      );
-      controls.appendChild(select);
-    }
-
-    if (model && !model.installed) {
-      const downloading = desktop.downloadingModelId === model.id;
-      controls.appendChild(
-        h(
-          "button",
-          {
-            class: "button button--small desktop-download",
-            type: "button",
-            "data-desktop-action": "download-model",
-            "data-id": model.id,
-            disabled: downloading || Boolean(desktop.downloadingModelId),
-          },
-          icon("download"),
-          downloading ? "正在下载…" : "下载模型",
-        ),
-      );
-    }
+        icon("captions"),
+        h("span", {
+          class: "desktop-model-chip__name",
+          text: model ? model.name : "转录模型",
+        }),
+        h("span", {
+          class: "desktop-model-chip__state",
+          text: model
+            ? model.installed
+              ? "已下载"
+              : "需要下载"
+            : desktop.modelsStatus === "loading"
+              ? "读取中"
+              : "去设置",
+        }),
+      ),
+    );
 
     if (draft && !running) {
       controls.appendChild(
@@ -5029,7 +4998,7 @@
             disabled: !model || !model.installed,
             title:
               !model || !model.installed
-                ? "请先在设置中下载一个转录模型"
+                ? "请先在客户端设置中下载一个转录模型"
                 : practice.kind === "video"
                   ? "选择与当前视频同源的音频或视频版本生成字幕"
                   : "在本机生成带时间轴的字幕",
@@ -5055,20 +5024,6 @@
         ),
       );
     }
-
-    controls.appendChild(
-      h(
-        "button",
-        {
-          class: "tool-pill desktop-settings-link",
-          type: "button",
-          "data-desktop-action": "open-settings",
-          title: "模型与 WebDAV 同步设置",
-        },
-        icon("sliders"),
-        "设置",
-      ),
-    );
 
     return h(
       "div",
@@ -5103,8 +5058,8 @@
     if (!old) return;
     const activeElement = document.activeElement;
     const hadFocus = old.contains(activeElement);
-    const hadModelFocus = hadFocus && activeElement.hasAttribute("data-desktop-model-select");
     const focusAction = hadFocus ? activeElement.dataset.desktopAction || "" : "";
+    const focusSection = hadFocus ? activeElement.dataset.section || "" : "";
     const next = buildDesktopTranscriptBar(state.active);
     if (!next) {
       old.remove();
@@ -5112,57 +5067,69 @@
     }
     old.replaceWith(next);
     if (hadFocus) {
-      const selector = hadModelFocus
-        ? "[data-desktop-model-select]"
-        : focusAction
-          ? `[data-desktop-action="${focusAction}"]`
-          : "button, select";
-      const target = next.querySelector(selector) || next.querySelector("button, select");
+      const selector =
+        focusAction === "open-settings" && focusSection
+          ? `[data-desktop-action="open-settings"][data-section="${focusSection}"]`
+          : focusAction
+            ? `[data-desktop-action="${focusAction}"]`
+            : "button";
+      const target = next.querySelector(selector) || next.querySelector("button");
       if (target) focusWithoutScroll(target);
     }
   }
 
-  function renderDesktopModelList() {
-    const list = dom.desktopModelList;
-    if (!list) return;
-    const desktop = state.desktop;
-    if (dom.desktopModelSummary) {
-      if (desktop.modelsStatus === "loading" && !desktop.models.length) {
-        dom.desktopModelSummary.textContent = "正在读取…";
-      } else if (desktop.modelsStatus === "error" && !desktop.models.length) {
-        dom.desktopModelSummary.textContent = "读取失败";
-      } else if (!desktop.models.length) {
-        dom.desktopModelSummary.textContent = "暂无模型";
-      } else {
-        const installed = desktop.models.filter((model) => model.installed).length;
-        dom.desktopModelSummary.textContent = `${desktop.models.length} 个模型 · ${installed} 个已下载`;
-      }
-    }
+  function modelPickerSummary(models, status) {
+    if (status === "loading" && !models.length) return "正在读取…";
+    if (status === "error" && !models.length) return "读取失败";
+    if (!models.length) return "暂无模型";
+    const installed = models.filter((model) => model.installed).length;
+    return `${models.length} 个模型 · ${installed} 个已下载`;
+  }
 
-    if (desktop.modelsStatus === "loading" && !desktop.models.length) {
+  function renderModelPicker(options) {
+    const {
+      list,
+      summary,
+      models,
+      status,
+      error,
+      selectedId,
+      downloadingId,
+      loadingText,
+      emptyText,
+      retryAction,
+      downloadAction,
+      radioName,
+      radioAttribute,
+      describeModel,
+    } = options;
+    if (!list) return;
+    if (summary) summary.textContent = modelPickerSummary(models, status);
+
+    if (status === "loading" && !models.length) {
       list.replaceChildren(
         h(
           "div",
           { class: "desktop-model-empty", role: "status" },
           h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
-          h("span", { text: "正在读取本机模型…" }),
+          h("span", { text: loadingText }),
         ),
       );
       return;
     }
 
-    if (desktop.modelsStatus === "error" && !desktop.models.length) {
+    if (status === "error" && !models.length) {
       list.replaceChildren(
         h(
           "div",
           { class: "desktop-model-empty is-error", role: "alert" },
-          h("p", { text: desktop.modelsError || "无法读取本机模型。" }),
+          h("p", { text: error || "无法读取模型列表。" }),
           h(
             "button",
             {
               class: "button button--small",
               type: "button",
-              "data-desktop-action": "retry-models",
+              "data-desktop-action": retryAction,
             },
             icon("refresh"),
             "重试",
@@ -5172,18 +5139,18 @@
       return;
     }
 
-    if (!desktop.models.length) {
+    if (!models.length) {
       list.replaceChildren(
         h(
           "div",
           { class: "desktop-model-empty" },
-          h("p", { text: "没有找到可用的转录模型。" }),
+          h("p", { text: emptyText }),
           h(
             "button",
             {
               class: "button button--small",
               type: "button",
-              "data-desktop-action": "retry-models",
+              "data-desktop-action": retryAction,
             },
             icon("refresh"),
             "重新读取",
@@ -5193,28 +5160,32 @@
       return;
     }
 
-    const items = desktop.models.map((model) => {
-      const downloading = desktop.downloadingModelId === model.id;
-      const selected = model.id === desktop.selectedModelId;
+    const items = models.map((model) => {
+      const downloading = downloadingId === model.id;
+      const selected = model.id === selectedId;
+      const details = describeModel(model);
       const action = model.installed
-        ? h(
-            "span",
-            { class: "desktop-model-ready" },
-            icon("check"),
-            "已下载",
-          )
+        ? h("span", { class: "desktop-model-ready" }, icon("check"), "已下载")
         : h(
             "button",
             {
               class: "button button--small",
               type: "button",
-              "data-desktop-action": "download-model",
+              "data-desktop-action": downloadAction,
               "data-id": model.id,
-              disabled: downloading || Boolean(desktop.downloadingModelId),
+              disabled: downloading || Boolean(downloadingId),
             },
             icon("download"),
             downloading ? "正在下载…" : "下载",
           );
+      const radioProps = {
+        class: "desktop-model-radio",
+        type: "radio",
+        name: radioName,
+        value: model.id,
+        checked: selected || undefined,
+      };
+      radioProps[radioAttribute] = true;
 
       return h(
         "div",
@@ -5225,14 +5196,7 @@
         h(
           "label",
           { class: "desktop-model-choice" },
-          h("input", {
-            class: "desktop-model-radio",
-            type: "radio",
-            name: "desktop-model",
-            value: model.id,
-            "data-desktop-model-radio": true,
-            checked: selected || undefined,
-          }),
+          h("input", radioProps),
           h(
             "span",
             { class: "desktop-model-body" },
@@ -5244,43 +5208,120 @@
                 ? h("span", { class: "desktop-model-tag", text: "本机" })
                 : null,
             ),
-            model.description
-              ? h("span", { class: "desktop-model-desc", text: model.description })
+            details.description
+              ? h("span", { class: "desktop-model-desc", text: details.description })
               : null,
-            h("span", {
-              class: "desktop-model-meta",
-              text: [
-                model.sizeBytes ? formatBytes(model.sizeBytes) : "",
-                model.installed ? "无需再下载" : "首次使用需要下载",
-              ]
-                .filter(Boolean)
-                .join(" · "),
-            }),
+            h("span", { class: "desktop-model-meta", text: details.meta }),
           ),
         ),
         h("div", { class: "desktop-model-action" }, action),
       );
     });
 
-    if (desktop.downloadError) {
-      items.push(
-        h("p", {
-          class: "desktop-model-error",
-          role: "alert",
-          text: desktop.downloadError,
-        }),
-      );
+    if (error) {
+      items.push(h("p", { class: "desktop-model-error", role: "alert", text: error }));
     }
     list.replaceChildren(...items);
   }
 
-  function openDesktopSettings() {
+  function renderDesktopModelList() {
+    const desktop = state.desktop;
+    renderModelPicker({
+      list: dom.desktopModelList,
+      summary: dom.desktopModelSummary,
+      models: desktop.models,
+      status: desktop.modelsStatus,
+      error: desktop.downloadError || desktop.modelsError,
+      selectedId: desktop.selectedModelId,
+      downloadingId: desktop.downloadingModelId,
+      loadingText: "正在读取本机模型…",
+      emptyText: "没有找到可用的转录模型。",
+      retryAction: "retry-models",
+      downloadAction: "download-model",
+      radioName: "desktop-model",
+      radioAttribute: "data-desktop-model-radio",
+      describeModel(model) {
+        return {
+          description: model.description,
+          meta: [
+            model.sizeBytes ? formatBytes(model.sizeBytes) : "",
+            model.installed ? "无需再下载" : "首次使用需要下载",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        };
+      },
+    });
+  }
+
+  function renderTranslationModelList() {
+    const translation = state.desktop.translation;
+    renderModelPicker({
+      list: dom.desktopTranslationModelList,
+      summary: dom.desktopTranslationModelSummary,
+      models: translation.models,
+      status: translation.modelsStatus,
+      error: translation.downloadError || translation.modelsError,
+      selectedId: translation.selectedModelId,
+      downloadingId: translation.downloadingModelId,
+      loadingText: "正在读取翻译模型…",
+      emptyText: "没有可用的翻译模型。仍然可以手动填写中文。",
+      retryAction: "retry-translation-models",
+      downloadAction: "download-translation-model",
+      radioName: "desktop-translation-model",
+      radioAttribute: "data-translation-model-radio",
+      describeModel(model) {
+        return {
+          description: translationModelNote(model),
+          meta: [
+            model.sizeBytes ? formatModelSize(model.sizeBytes) : "",
+            model.installed ? "无需再下载" : "首次使用需要下载",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        };
+      },
+    });
+  }
+
+  let desktopSettingsReturnFocus = null;
+
+  function focusDesktopSettingsSection(section) {
+    if (!section) return;
+    const targets = {
+      transcription: dom.desktopModelList,
+      translation: dom.desktopTranslationModelList,
+      webdav: dom.webdavUrl,
+    };
+    const target = targets[section];
+    if (!target) return;
+    const heading = target.closest(".desktop-settings__section")?.querySelector("h3");
+    window.requestAnimationFrame(() => {
+      const focusTarget = heading || target;
+      try {
+        focusTarget.scrollIntoView({
+          block: "start",
+          behavior: prefersReducedMotion() ? "auto" : "smooth",
+        });
+      } catch {
+        /* noop */
+      }
+      if (heading && !heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+      focusWithoutScroll(focusTarget);
+    });
+  }
+
+  function openDesktopSettings(options = {}) {
     const desktop = state.desktop;
     if (!desktop.available) {
       showToast("本机转录只在桌面版可用。", { tone: "error" });
       return;
     }
+    const section = typeof options.section === "string" ? options.section : "";
+    const alreadyOpen = Boolean(dom.desktopSettingsDialog && dom.desktopSettingsDialog.open);
+    if (!alreadyOpen) desktopSettingsReturnFocus = document.activeElement;
     renderDesktopModelList();
+    renderTranslationModelList();
     refreshWebdavControls();
     populateWebdavForm(desktop.webdav.settings || { url: "", username: "", hasPassword: false, enabled: false });
     if (desktop.webdav.error) setWebdavFeedback(desktop.webdav.error, "error");
@@ -5289,12 +5330,20 @@
     if (desktop.modelsStatus === "idle" || (desktop.modelsStatus === "error" && !desktop.models.length)) {
       void loadDesktopModels();
     }
+    if (
+      desktop.translation.modelsStatus === "idle" ||
+      (desktop.translation.modelsStatus === "error" && !desktop.translation.models.length)
+    ) {
+      void loadTranslationModels();
+    }
     if (!desktop.webdav.loaded) void loadDesktopWebdavSettings();
+    if (section) focusDesktopSettingsSection(section);
   }
 
   function refreshDesktopSettingsModels() {
     if (!dom.desktopSettingsDialog || !dom.desktopSettingsDialog.open) return;
     renderDesktopModelList();
+    renderTranslationModelList();
   }
 
   function refreshDesktopSurfaces(options = {}) {
@@ -9968,13 +10017,19 @@
     event.preventDefault();
     switch (action) {
       case "open-settings":
-        openDesktopSettings();
+        openDesktopSettings({ section: trigger.dataset.section || "" });
         break;
       case "retry-models":
         void loadDesktopModels();
         break;
       case "download-model":
         void downloadDesktopModel(trigger.dataset.id);
+        break;
+      case "retry-translation-models":
+        void loadTranslationModels({ force: true });
+        break;
+      case "download-translation-model":
+        void downloadTranslationModel(trigger.dataset.id);
         break;
       case "generate":
         void generateDesktopTranscript(state.active);
@@ -10007,8 +10062,12 @@
   function handleDesktopChange(event) {
     const target = event.target;
     if (!target) return;
-    if (target.matches("[data-desktop-model-select]") || target.matches("[data-desktop-model-radio]")) {
+    if (target.matches("[data-desktop-model-radio]")) {
       selectDesktopModel(target.value);
+      return;
+    }
+    if (target.matches("[data-translation-model-radio]")) {
+      selectTranslationModel(target.value);
     }
   }
 
@@ -10064,6 +10123,27 @@
     });
 
     if (dom.desktopSettingsDialog) {
+      dom.desktopSettingsDialog.addEventListener("close", () => {
+        const target = desktopSettingsReturnFocus;
+        desktopSettingsReturnFocus = null;
+        const visible = (node) =>
+          Boolean(
+            node &&
+              node.isConnected &&
+              !node.closest("[hidden]") &&
+              node.getClientRects().length > 0,
+          );
+        if (target && target !== document.body && visible(target)) {
+          focusWithoutScroll(target);
+          return;
+        }
+        if (dom.desktopEditorDialog && dom.desktopEditorDialog.open) {
+          focusWithoutScroll(dom.desktopEditorTitle);
+          return;
+        }
+        const next = $all('[data-desktop-action="open-settings"]').find(visible);
+        if (next) focusWithoutScroll(next);
+      });
       dom.webdavSave?.addEventListener("click", () => {
         void saveWebdavSettings();
       });
@@ -10116,7 +10196,6 @@
     if (dom.desktopEditorDialog) {
       dom.desktopEditorBody?.addEventListener("click", handleEditorClick);
       dom.desktopEditorBody?.addEventListener("input", handleEditorInput);
-      dom.desktopEditorBody?.addEventListener("change", handleEditorChange);
       dom.desktopEditorSave?.addEventListener("click", () => {
         void saveTranscriptEdits();
       });
@@ -10381,6 +10460,8 @@
       desktopSettingsForm: document.getElementById("desktop-settings-form"),
       desktopModelList: document.getElementById("desktop-model-list"),
       desktopModelSummary: document.getElementById("desktop-model-summary"),
+      desktopTranslationModelList: document.getElementById("desktop-translation-model-list"),
+      desktopTranslationModelSummary: document.getElementById("desktop-translation-model-summary"),
       webdavUrl: document.getElementById("desktop-webdav-url"),
       webdavUsername: document.getElementById("desktop-webdav-username"),
       webdavPassword: document.getElementById("desktop-webdav-password"),
