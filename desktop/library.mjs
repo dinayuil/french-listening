@@ -11,13 +11,30 @@
  *   webdav.json                            settings + encrypted password only
  *
  * WebDAV layout under the configured collection:
- *   ecoute-transcripts-v1/<digest>.json
+ *   ecoute/transcripts/<digest>.json
+ *   ecoute/checkins/<batch-digest>.json
+ *   ecoute/subscriptions/<batch-digest>.json
  *
- * A record is immutable and content-addressed: `digest` is the SHA-256 of the
- * canonical record payload. Every save is a new revision, so two devices can
- * never overwrite each other's revision. Sync is two-way and manual; it never
- * deletes remote records. A deterministic winner (savedAt, then digest) is
- * made current locally and every losing revision is kept in the local archive.
+ * The `ecoute/` application collection and each applicable subcollection are
+ * created on demand, application first. The legacy `ecoute-transcripts-v1/`
+ * folder is never probed, read, migrated or deleted; existing local
+ * transcripts simply upload to the new `ecoute/transcripts/` folder.
+ *
+ * A transcript record is immutable and content-addressed: `digest` is the
+ * SHA-256 of the canonical record payload. Every save is a new revision, so
+ * two devices can never overwrite each other's revision. Sync is two-way and
+ * manual; it never deletes remote records. A deterministic winner (savedAt,
+ * then digest) is made current locally and every losing revision is kept in
+ * the local archive.
+ *
+ * Check-ins and RSS subscriptions sync as immutable, content-addressed JSON
+ * change batches. Records are matched by key (date or canonical feed URL); the
+ * latest `updatedAt` wins, a tombstone (`null`) wins a tie, then the canonical
+ * value's JSON string settles remaining ties. Batches are never overwritten,
+ * so no ETag/If-Match support is required and concurrent writes are all
+ * retained and merged on the next sync. Outgoing records are chunked into
+ * bounded batches; a category whose remote history cannot be read within the
+ * size budget fails the sync instead of merging a partial view.
  *
  * Password rules for setWebdavSettings:
  *   - omitted/undefined password keeps the old password only while URL and
@@ -33,11 +50,14 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile, readdir, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
-import ipaddr from 'ipaddr.js';
 
 const SETTINGS_VERSION = 1;
 const RECORD_VERSION = 1;
-const REMOTE_FOLDER = 'ecoute-transcripts-v1/';
+const ACTIVITY_VERSION = 1;
+const APP_FOLDER = 'ecoute/';
+const TRANSCRIPTS_FOLDER = 'transcripts/';
+const CHECKINS_FOLDER = 'checkins/';
+const SUBSCRIPTIONS_FOLDER = 'subscriptions/';
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 5 * 1024 * 1024;
 const MAX_TITLE_BYTES = 4096;
@@ -47,6 +67,13 @@ const MAX_XML_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_ENTRIES = 5000;
 const MAX_TOTAL_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_LOCAL_REVISIONS = 10000;
+const MAX_ACTIVITY_RECORDS = 20000;
+const MAX_ACTIVITY_TOTAL_RECORDS = 100000;
+const MAX_ACTIVITY_BATCH_RECORDS = 256;
+const MAX_ACTIVITY_BATCH_BYTES = 2 * 1024 * 1024;
+const MAX_ACTIVITY_CACHE_ENTRIES = 200;
+const MAX_ACTIVITY_TOTAL_DOWNLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_SUBSCRIPTION_NAME_CHARS = 120;
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 3;
 const DIGEST_NAME = /^([0-9a-f]{64})\.json$/;
@@ -62,6 +89,22 @@ const xmlParser = new XMLParser({
   removeNSPrefix: true,
   trimValues: true,
 });
+
+// Parsed batches are immutable and digest-verified, so they can be reused for
+// the lifetime of the process. The key includes the configured collection URL
+// and category; the remote listing always decides which digests participate.
+const activityBatchCache = new Map();
+
+function rememberActivityBatch(key, batch) {
+  if (activityBatchCache.size >= MAX_ACTIVITY_CACHE_ENTRIES) activityBatchCache.clear();
+  activityBatchCache.set(key, batch);
+}
+
+function activityHistoryError() {
+  return new Error(
+    'The WebDAV activity history is too large to sync safely; the merge was not completed.',
+  );
+}
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -101,13 +144,13 @@ function validateId(value) {
   return value;
 }
 
-function validateSavedAt(value) {
+function validateIsoTimestamp(value, field = 'savedAt') {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
-    throw new Error('savedAt must be an ISO-8601 UTC timestamp.');
+    throw new Error(`${field} must be an ISO-8601 UTC timestamp.`);
   }
   const date = new Date(value);
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== value) {
-    throw new Error('savedAt is not a valid timestamp.');
+    throw new Error(`${field} is not a valid timestamp.`);
   }
   return value;
 }
@@ -132,7 +175,7 @@ function makeRecord(input) {
   const title = assertString(input.title ?? '', 'Transcript title', MAX_TITLE_BYTES);
   const source = assertString(input.source ?? '', 'Transcript source', MAX_SOURCE_BYTES);
   const text = assertString(input.text, 'Transcript text', MAX_TEXT_BYTES);
-  const savedAt = validateSavedAt(input.savedAt ?? new Date().toISOString());
+  const savedAt = validateIsoTimestamp(input.savedAt ?? new Date().toISOString());
   const payload = { v: RECORD_VERSION, id, title, source, text, savedAt };
   return { ...payload, digest: recordDigest(payload) };
 }
@@ -196,20 +239,204 @@ function compareRecords(a, b) {
   return a.digest < b.digest ? -1 : a.digest > b.digest ? 1 : 0;
 }
 
-function isLoopbackHost(hostname) {
-  const host = hostname.startsWith('[') && hostname.endsWith(']')
-    ? hostname.slice(1, -1)
-    : hostname;
-  if (host.toLowerCase() === 'localhost' || host.toLowerCase().endsWith('.localhost')) return true;
-  try {
-    const address = ipaddr.parse(host);
-    if (address.kind() === 'ipv6' && address.isIPv4MappedAddress()) {
-      return address.toIPv4Address().range() === 'loopback';
-    }
-    return address.range() === 'loopback';
-  } catch {
-    return false;
+/* --------------------------------------------------------------------------
+   Check-in and subscription activity
+   -------------------------------------------------------------------------- */
+
+function canonicalCheckinKey(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error('A check-in key must be a YYYY-MM-DD date.');
   }
+  const date = new Date(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+    throw new Error('A check-in key is not a valid date.');
+  }
+  return value;
+}
+
+function canonicalSubscriptionKey(value) {
+  if (typeof value !== 'string') throw new TypeError('A subscription URL must be a string.');
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error('A subscription URL must not be empty.');
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error('A subscription URL is not valid.');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('A subscription URL must use http or https.');
+  }
+  if (url.username || url.password) {
+    throw new Error('A subscription URL must not contain credentials.');
+  }
+  if (!url.hostname) throw new Error('A subscription URL is not valid.');
+  url.hash = '';
+  return url.href;
+}
+
+function validateUpdatedAt(value) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error('updatedAt must be a non-negative safe integer.');
+  }
+  return value;
+}
+
+function canonicalCheckinValue(value) {
+  if (value === true || value === null) return value;
+  throw new Error('A check-in value must be true or null.');
+}
+
+function canonicalSubscriptionValue(value) {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('A subscription value must be an object or null.');
+  }
+  const name = assertString(value.name, 'Subscription name', MAX_SUBSCRIPTION_NAME_CHARS * 4, {
+    noControls: true,
+  });
+  if (name.length > MAX_SUBSCRIPTION_NAME_CHARS) {
+    throw new Error('Subscription name is too long.');
+  }
+  const addedAt = validateIsoTimestamp(value.addedAt, 'Subscription addedAt');
+  return { name, addedAt };
+}
+
+function canonicalActivityRecord(kind, input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError(`A ${kind} activity record must be an object.`);
+  }
+  return {
+    key: kind === 'checkins' ? canonicalCheckinKey(input.key) : canonicalSubscriptionKey(input.key),
+    updatedAt: validateUpdatedAt(input.updatedAt),
+    value: kind === 'checkins'
+      ? canonicalCheckinValue(input.value)
+      : canonicalSubscriptionValue(input.value),
+  };
+}
+
+function normalizeActivity(activity) {
+  if (!activity || typeof activity !== 'object' || Array.isArray(activity)) {
+    throw new TypeError('syncTranscripts activity must be an object.');
+  }
+  const readCategory = kind => {
+    const list = activity[kind] === undefined ? [] : activity[kind];
+    if (!Array.isArray(list)) throw new TypeError(`activity.${kind} must be an array.`);
+    if (list.length > MAX_ACTIVITY_RECORDS) {
+      throw new Error(`activity.${kind} contains too many records.`);
+    }
+    return list.map(record => canonicalActivityRecord(kind, record));
+  };
+  return { checkins: readCategory('checkins'), subscriptions: readCategory('subscriptions') };
+}
+
+function activityValueString(record) {
+  return JSON.stringify(record.value);
+}
+
+function activityRecordId(record) {
+  return `${record.key}\u0000${record.updatedAt}\u0000${activityValueString(record)}`;
+}
+
+function compareActivityRecords(a, b) {
+  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? -1 : 1;
+  if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
+  const left = activityValueString(a);
+  const right = activityValueString(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function publicActivityRecord(record) {
+  return { key: record.key, updatedAt: record.updatedAt, value: record.value };
+}
+
+function activityBatchPayload(kind, records) {
+  return {
+    v: ACTIVITY_VERSION,
+    kind,
+    records: records.map(publicActivityRecord),
+  };
+}
+
+function buildActivityBatch(kind, records) {
+  const unique = [...new Map(records.map(record => [activityRecordId(record), record])).values()];
+  unique.sort(compareActivityRecords);
+  const payload = activityBatchPayload(kind, unique);
+  const digest = sha256(JSON.stringify(payload));
+  return { digest, body: JSON.stringify({ ...payload, digest }) };
+}
+
+function buildActivityBatches(kind, records) {
+  const unique = [...new Map(records.map(record => [activityRecordId(record), record])).values()];
+  unique.sort(compareActivityRecords);
+  const batches = [];
+  for (let index = 0; index < unique.length; index += MAX_ACTIVITY_BATCH_RECORDS) {
+    batches.push(buildActivityBatch(kind, unique.slice(index, index + MAX_ACTIVITY_BATCH_RECORDS)));
+  }
+  return batches;
+}
+
+function parseActivityBatch(raw, expectedKind) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error('The activity batch is not valid JSON.');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('The activity batch is not an object.');
+  }
+  if (data.v !== ACTIVITY_VERSION) throw new Error('Unsupported activity batch version.');
+  if (data.kind !== expectedKind) throw new Error('The activity batch has the wrong category.');
+  if (typeof data.digest !== 'string' || !/^[0-9a-f]{64}$/.test(data.digest)) {
+    throw new Error('The activity batch has an invalid digest.');
+  }
+  if (!Array.isArray(data.records) || data.records.length > MAX_ACTIVITY_RECORDS) {
+    throw new Error('The activity batch has invalid records.');
+  }
+  const records = data.records.map(record => canonicalActivityRecord(expectedKind, record));
+  const canonical = buildActivityBatch(expectedKind, records);
+  if (canonical.digest !== data.digest) {
+    throw new Error('The activity batch digest does not match.');
+  }
+  return { kind: expectedKind, digest: data.digest, records };
+}
+
+// `winners` holds the strongest candidate per key, including tombstones.
+// Outgoing records are the local records that are still dominant and not yet
+// present verbatim in any remote batch, so repeated syncs write nothing.
+function mergeActivity(localRecords, remoteBatches) {
+  const remoteIds = new Set();
+  const candidates = [];
+  for (const batch of remoteBatches) {
+    for (const record of batch.records) {
+      remoteIds.add(activityRecordId(record));
+      candidates.push(record);
+    }
+  }
+  candidates.push(...localRecords);
+
+  const winners = new Map();
+  for (const record of candidates) {
+    const current = winners.get(record.key);
+    if (!current || compareActivityRecords(record, current) > 0) winners.set(record.key, record);
+  }
+
+  const outgoing = [];
+  const seen = new Set();
+  for (const record of localRecords) {
+    if (winners.get(record.key) !== record) continue;
+    const id = activityRecordId(record);
+    if (remoteIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    outgoing.push(record);
+  }
+
+  return {
+    winners: [...winners.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+    outgoing,
+  };
 }
 
 function normalizeCollectionUrl(value) {
@@ -228,9 +455,6 @@ function normalizeCollectionUrl(value) {
     throw new Error('WebDAV URL must use http or https.');
   }
   if (url.search || url.hash) throw new Error('WebDAV URL must not contain a query or fragment.');
-  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
-    throw new Error('WebDAV requires HTTPS unless the server is on this device.');
-  }
   if (!url.pathname.endsWith('/')) url.pathname += '/';
   return url.toString();
 }
@@ -544,7 +768,7 @@ function responseProperties(response) {
   return null;
 }
 
-function listRemoteRecords(xml, folderUrl, origin) {
+function listRemoteRecords(xml, folderUrl, origin, tooManyMessage) {
   const files = new Map();
   const folderPath = folderUrl.pathname;
   for (const response of propfindResponse(xml)) {
@@ -578,7 +802,7 @@ function listRemoteRecords(xml, folderUrl, origin) {
     const previous = files.get(digest);
     if (!previous || size < previous.size) files.set(digest, { digest, size });
     if (files.size > MAX_REMOTE_ENTRIES) {
-      throw new Error('The WebDAV transcript folder contains too many records.');
+      throw new Error(tooManyMessage ?? 'The WebDAV folder contains too many records.');
     }
   }
   return files;
@@ -616,7 +840,7 @@ async function ensureCollection(folderUrl, origin, auth) {
   throw statusError('MKCOL', status);
 }
 
-async function listCollection(folderUrl, origin, auth) {
+async function listCollection(folderUrl, origin, auth, tooManyMessage = 'The WebDAV folder contains too many records.') {
   const response = await propfind(folderUrl, 1, origin, auth);
   if (response.status !== 207 && response.status !== 200) {
     const status = response.status;
@@ -632,13 +856,12 @@ async function listCollection(folderUrl, origin, auth) {
     }
     throw error;
   }
-  return listRemoteRecords(xml, folderUrl, origin);
+  return listRemoteRecords(xml, folderUrl, origin, tooManyMessage);
 }
 
-async function putRecord(folderUrl, origin, auth, record) {
-  const body = serializeRecord(record);
-  if (byteLength(body) > MAX_RECORD_BYTES) throw new Error('The transcript record is too large to sync.');
-  const target = new URL(`${record.digest}.json`, folderUrl);
+async function putContent(folderUrl, origin, auth, digest, body, limit, tooLargeMessage) {
+  if (byteLength(body) > limit) throw new Error(tooLargeMessage);
+  const target = new URL(`${digest}.json`, folderUrl);
   const response = await davFetch(origin, target, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json; charset=utf-8', 'If-None-Match': '*' },
@@ -647,14 +870,30 @@ async function putRecord(folderUrl, origin, auth, record) {
   });
   const status = response.status;
   await discard(response);
+  // 412 means the immutable name already exists; its content is authoritative.
   if (status === 412) return false;
   if (status === 200 || status === 201 || status === 204) return true;
   throw statusError('PUT', status);
 }
 
-async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget) {
-  if (size > MAX_RECORD_BYTES) return null;
-  if (budget.remaining <= 0) return null;
+async function putRecord(folderUrl, origin, auth, record) {
+  return putContent(
+    folderUrl,
+    origin,
+    auth,
+    record.digest,
+    serializeRecord(record),
+    MAX_RECORD_BYTES,
+    'The transcript record is too large to sync.',
+  );
+}
+
+async function getContent(folderUrl, origin, auth, digest, size, budget, limit, strict = false) {
+  if (size > limit) return null;
+  if (budget.remaining <= 0) {
+    if (strict) throw activityHistoryError();
+    return null;
+  }
   const target = new URL(`${digest}.json`, folderUrl);
   const response = await davFetch(origin, target, { method: 'GET', auth });
   if (response.status === 404) {
@@ -669,19 +908,53 @@ async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget) {
 
   let buffer;
   try {
-    buffer = await readLimited(response, Math.min(MAX_RECORD_BYTES, budget.remaining));
+    buffer = await readLimited(response, Math.min(limit, budget.remaining));
   } catch (error) {
-    if (error.code === 'ERR_REMOTE_TOO_LARGE') return null;
+    if (error.code === 'ERR_REMOTE_TOO_LARGE') {
+      if (strict) throw activityHistoryError();
+      return null;
+    }
     throw error;
   }
-  if (buffer.length > budget.remaining) return null;
+  if (buffer.length > budget.remaining) {
+    if (strict) throw activityHistoryError();
+    return null;
+  }
   budget.remaining -= buffer.length;
+  return buffer;
+}
 
+async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget) {
+  const buffer = await getContent(folderUrl, origin, auth, digest, size, budget, MAX_RECORD_BYTES);
+  if (!buffer) return null;
   try {
     const record = parseRecord(buffer.toString('utf8'));
     return record.digest === digest ? record : null;
   } catch {
     // A malformed or mismatched remote record is ignored, never executed.
+    return null;
+  }
+}
+
+async function getRemoteActivityBatch(folderUrl, origin, auth, digest, size, budget, kind) {
+  if (size > MAX_ACTIVITY_BATCH_BYTES) return null;
+  if (size > budget.remaining) throw activityHistoryError();
+  const buffer = await getContent(
+    folderUrl,
+    origin,
+    auth,
+    digest,
+    size,
+    budget,
+    MAX_ACTIVITY_BATCH_BYTES,
+    true,
+  );
+  if (!buffer) return null;
+  try {
+    const batch = parseActivityBatch(buffer.toString('utf8'), kind);
+    return batch.digest === digest ? batch : null;
+  } catch {
+    // A malformed remote batch is ignored; valid batches still merge.
     return null;
   }
 }
@@ -780,7 +1053,55 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     throw statusError('PROPFIND', status);
   }
 
-  async function syncTranscripts() {
+  async function syncActivityCategory(kind, folderName, appUrl, origin, auth, localRecords, budget, cachePrefix) {
+    const folderUrl = new URL(folderName, appUrl);
+    await ensureCollection(folderUrl, origin, auth);
+    const listing = await listCollection(
+      folderUrl,
+      origin,
+      auth,
+      `The WebDAV ${kind} folder contains too many change batches.`,
+    );
+
+    const batches = [];
+    let remoteRecordCount = 0;
+    for (const [digest, meta] of listing) {
+      const cacheKey = `${cachePrefix}\u0000${kind}\u0000${digest}`;
+      let batch = activityBatchCache.get(cacheKey);
+      if (!batch) {
+        batch = await getRemoteActivityBatch(
+          folderUrl, origin, auth, digest, meta.size, budget, kind,
+        );
+        if (batch) rememberActivityBatch(cacheKey, batch);
+      }
+      if (!batch) continue;
+      remoteRecordCount += batch.records.length;
+      if (remoteRecordCount > MAX_ACTIVITY_TOTAL_RECORDS) throw activityHistoryError();
+      batches.push(batch);
+    }
+
+    const { winners, outgoing } = mergeActivity(localRecords, batches);
+    for (const batch of buildActivityBatches(kind, outgoing)) {
+      if (listing.has(batch.digest)) continue;
+      await putContent(
+        folderUrl,
+        origin,
+        auth,
+        batch.digest,
+        batch.body,
+        MAX_ACTIVITY_BATCH_BYTES,
+        `The ${kind} change batch is too large to sync.`,
+      );
+    }
+    return winners;
+  }
+
+  async function syncTranscripts(activity) {
+    // Validate the optional activity payload before touching the network.
+    const localActivity = activity === undefined || activity === null
+      ? null
+      : normalizeActivity(activity);
+
     return runExclusive(async () => {
       const settings = await readSettings(root);
       if (!settings.url) throw new Error('WebDAV is not configured.');
@@ -790,10 +1111,19 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       const auth = authHeaderFor(settings, safeStorage);
       const rootUrl = new URL(settings.url);
       const origin = rootUrl.origin;
-      const folderUrl = new URL(REMOTE_FOLDER, rootUrl);
-      if (folderUrl.origin !== origin) throw new Error('Invalid WebDAV collection URL.');
+      const appUrl = new URL(APP_FOLDER, rootUrl);
+      if (appUrl.origin !== origin) throw new Error('Invalid WebDAV collection URL.');
 
+      // Cache parsed batches per configured collection and account identity.
+      // Only a digest of the authorization header is retained, never plaintext.
+      const cachePrefix = JSON.stringify([settings.url, settings.username, sha256(auth ?? '')]);
+
+      // Create the application collection first, then only the subcollections
+      // this call can use. The legacy transcript folder is never touched.
+      await ensureCollection(appUrl, origin, auth);
+      const folderUrl = new URL(TRANSCRIPTS_FOLDER, appUrl);
       await ensureCollection(folderUrl, origin, auth);
+
       const local = await loadLocalRevisions(root);
       const listing = await listCollection(folderUrl, origin, auth);
 
@@ -874,7 +1204,33 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
         }
       }
 
-      return { uploaded, downloaded, conflicts };
+      const result = { uploaded, downloaded, conflicts };
+      if (localActivity) {
+        const activityBudget = { remaining: MAX_ACTIVITY_TOTAL_DOWNLOAD_BYTES };
+        result.activity = {
+          checkins: await syncActivityCategory(
+            'checkins',
+            CHECKINS_FOLDER,
+            appUrl,
+            origin,
+            auth,
+            localActivity.checkins,
+            activityBudget,
+            cachePrefix,
+          ),
+          subscriptions: await syncActivityCategory(
+            'subscriptions',
+            SUBSCRIPTIONS_FOLDER,
+            appUrl,
+            origin,
+            auth,
+            localActivity.subscriptions,
+            activityBudget,
+            cachePrefix,
+          ),
+        };
+      }
+      return result;
     });
   }
 

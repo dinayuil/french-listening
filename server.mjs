@@ -39,8 +39,14 @@ async function servePage(request, response, pathname) {
     response.writeHead(404).end();
     return;
   }
+  await serveFile(request, response, new URL(`./public/${name}`, import.meta.url), {
+    type,
+    seekable: type === 'audio/mpeg',
+    cacheControl: 'no-cache',
+  });
+}
 
-  const file = new URL(`./public/${name}`, import.meta.url);
+async function serveFile(request, response, file, { type, seekable, cacheControl }) {
   const metadata = await stat(file).catch(error => {
     if (error.code !== 'ENOENT') throw error;
     return null;
@@ -50,9 +56,9 @@ async function servePage(request, response, pathname) {
     return;
   }
 
-  const headers = { 'Content-Type': type, 'Content-Length': metadata.size, 'Cache-Control': 'no-cache' };
+  const headers = { 'Content-Type': type, 'Content-Length': metadata.size, 'Cache-Control': cacheControl };
   let range = null;
-  if (type === 'audio/mpeg') {
+  if (seekable) {
     headers['Accept-Ranges'] = 'bytes';
     range = mediaRange(request.headers.range, metadata.size);
     if (range === false) {
@@ -73,7 +79,7 @@ async function servePage(request, response, pathname) {
   await pipeline(createReadStream(file, range ?? undefined), response);
 }
 
-export function createListeningServer({ desktop = false } = {}) {
+export function createListeningServer({ desktop = false, resolveDesktopAudio } = {}) {
   return createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -93,6 +99,22 @@ export function createListeningServer({ desktop = false } = {}) {
         ].join('; '));
       }
       const url = new URL(request.url, 'http://localhost');
+      if (desktop && resolveDesktopAudio && url.pathname.startsWith('/desktop-audio/')) {
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { Allow: 'GET, HEAD' }).end();
+          return;
+        }
+        const source = await resolveDesktopAudio(url.pathname);
+        if (!source) {
+          response.writeHead(404).end();
+          return;
+        }
+        response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        await serveFile(request, response, source.filePath, {
+          type: source.contentType, seekable: true, cacheControl: 'no-store',
+        });
+        return;
+      }
       if (await handlePodcastRequest(request, response, url)) return;
       await servePage(request, response, url.pathname);
     } catch (error) {

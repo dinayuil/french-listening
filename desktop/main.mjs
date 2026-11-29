@@ -5,11 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { createListeningServer } from '../server.mjs';
 import { downloadPodcastAudio } from '../lib/podcasts.mjs';
 import { createEngine } from './engine.mjs';
+import { createEpisodeAudioCache } from './audio-cache.mjs';
 import { createTranscriptLibrary } from './library.mjs';
 
-const port = 43971;
-const origin = `http://127.0.0.1:${port}`;
 const hidden = process.argv.includes('--ecoute-hidden');
+const portableDir = app.isPackaged && process.platform === 'win32'
+  ? process.env.PORTABLE_EXECUTABLE_DIR ?? ''
+  : '';
+const portable = isAbsolute(portableDir);
+const alternatePort = hidden ? Number(app.commandLine.getSwitchValue('ecoute-port')) : 0;
+const port = Number.isInteger(alternatePort) && alternatePort > 1023 && alternatePort <= 65535
+  ? alternatePort
+  : (portable ? 43972 : 43971);
+const origin = `http://127.0.0.1:${port}`;
 const demoPath = fileURLToPath(new URL('../public/demo-fr.mp3', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const icon = fileURLToPath(new URL('./ecoute.ico', import.meta.url));
@@ -18,14 +26,17 @@ const localMediaTypes = ['mp3', 'm4a', 'mp4', 'aac', 'wav', 'flac', 'ogg', 'opus
 let window;
 let server;
 let engine;
+let episodeAudio;
 let transcription;
 let closing = false;
 app.setName('Ecoute');
 
 const requestedDataDir = app.commandLine.getSwitchValue('user-data-dir');
-if (requestedDataDir && isAbsolute(requestedDataDir)) {
-  await mkdir(requestedDataDir, { recursive: true });
-  app.setPath('userData', requestedDataDir);
+const profileDir = isAbsolute(requestedDataDir) ? requestedDataDir
+  : portable ? join(portableDir, 'Ecoute-data') : '';
+if (profileDir) {
+  await mkdir(profileDir, { recursive: true });
+  app.setPath('userData', profileDir);
 }
 
 function belongsToApp(url) {
@@ -49,12 +60,16 @@ function registerDesktopHandlers(library) {
       await running.done;
       return true;
     },
-    getTranscript: (id) => library.getTranscript(id),
-    saveTranscript: (record) => library.saveTranscript(record),
+    discardAudioSnapshot: (audioUrl) => episodeAudio.discard(audioUrl),
+    getTranscript: async (id) => withMatchedAudio(await library.getTranscript(id)),
+    saveTranscript: async (record) => {
+      if (record?.audioUrl) await episodeAudio.retain(record.audioUrl, record);
+      return withMatchedAudio(await library.saveTranscript(record));
+    },
     getWebdavSettings: () => library.getWebdavSettings(),
     setWebdavSettings: (settings) => library.setWebdavSettings(settings),
     testWebdav: () => library.testWebdav(),
-    syncTranscripts: () => library.syncTranscripts(),
+    syncWebdav: (activity) => library.syncTranscripts(activity),
   };
 
   for (const [name, action] of Object.entries(actions)) {
@@ -66,6 +81,12 @@ function registerDesktopHandlers(library) {
       return action(payload);
     });
   }
+}
+
+async function withMatchedAudio(record) {
+  if (!record) return null;
+  const audioUrl = await episodeAudio.forTranscript(record);
+  return audioUrl ? { ...record, audioUrl } : record;
 }
 
 async function transcribeEpisode(input) {
@@ -93,7 +114,19 @@ async function transcribeEpisode(input) {
     }
 
     if (typeof input.audioUrl !== 'string') throw new Error('没有可转录的播客音频。');
-    return await engine.transcribe({ modelId, audioUrl: input.audioUrl, signal });
+    if (typeof input.transcriptId !== 'string' || !input.transcriptId.trim() || Buffer.byteLength(input.transcriptId) > 512) {
+      throw new Error('无法为这一集匹配字幕与音频。');
+    }
+    const snapshot = await episodeAudio.capture(input.audioUrl, { signal });
+    try {
+      const result = await engine.transcribe({ modelId, filePath: snapshot.filePath, signal });
+      signal.throwIfAborted();
+      await episodeAudio.bind(snapshot.audioUrl, { id: input.transcriptId, text: result.text });
+      return { ...result, audioUrl: snapshot.audioUrl };
+    } catch (error) {
+      await episodeAudio.discard(snapshot.audioUrl).catch(() => {});
+      throw error;
+    }
   } finally {
     transcription = undefined;
     finished.resolve();
@@ -105,9 +138,10 @@ async function start() {
   const resourceDir = app.isPackaged
     ? join(process.resourcesPath, 'vibe')
     : fileURLToPath(new URL('../build/vibe/', import.meta.url));
-  engine = createEngine({ dataDir, resourceDir, downloadAudio: downloadPodcastAudio });
+  engine = createEngine({ dataDir, resourceDir });
+  episodeAudio = createEpisodeAudioCache({ dataDir, downloadAudio: downloadPodcastAudio });
   registerDesktopHandlers(createTranscriptLibrary({ dataDir, safeStorage }));
-  server = createListeningServer({ desktop: true });
+  server = createListeningServer({ desktop: true, resolveDesktopAudio: pathname => episodeAudio.resolveRequest(pathname) });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
@@ -163,9 +197,16 @@ if (!app.requestSingleInstanceLock()) {
     if (closing) return;
     event.preventDefault();
     closing = true;
+    const running = transcription;
+    running?.controller.abort();
     server?.close();
     server?.closeAllConnections();
-    Promise.resolve(engine?.close()).catch(console.error).finally(() => app.quit());
+    Promise.resolve(engine?.close())
+      .catch(console.error)
+      .then(() => running?.done)
+      .then(() => episodeAudio?.close())
+      .catch(console.error)
+      .finally(() => app.quit());
   });
   app.whenReady().then(start).catch((error) => {
     console.error(error);

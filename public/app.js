@@ -12,6 +12,7 @@
     checkins: "ecoute.checkins.v1",
     preferences: "ecoute.preferences.v1",
     desktopModel: "ecoute.desktop.model.v1",
+    webdavActivity: "ecoute.webdav.activity.v1",
   };
 
   const DEFAULT_SUBSCRIPTIONS = [
@@ -116,6 +117,11 @@
         chooseFile: false,
       },
       preview: null,
+      activity: {
+        loaded: false,
+        checkins: new Map(),
+        subscriptions: new Map(),
+      },
       webdav: {
         loaded: false,
         loading: false,
@@ -1208,6 +1214,13 @@
       else state.checkins.delete(today);
       return;
     }
+    if (!captureCheckinActivity(today, !exists)) {
+      if (exists) state.checkins.add(today);
+      else state.checkins.delete(today);
+      saveCheckins();
+      showToast("打卡没有保存，请稍后再试。", { tone: "error" });
+      return;
+    }
     showToast(exists ? "已撤销今天的打卡。" : "今天已打卡，练习留住了。");
     updateAllStreakLabels();
     if (state.view === "checkin") {
@@ -1363,7 +1376,7 @@
       "getWebdavSettings",
       "setWebdavSettings",
       "testWebdav",
-      "syncTranscripts",
+      "syncWebdav",
     ];
     if (required.some((name) => typeof api[name] !== "function")) return null;
     return api;
@@ -1382,6 +1395,488 @@
     }
     if (!feedUrl || !practice.episodeId) return "";
     return JSON.stringify(["rss", feedUrl, String(practice.episodeId)]);
+  }
+
+  /* ------------------------------------------------------------------
+     Desktop activity ledger: check-ins and RSS subscriptions
+     ------------------------------------------------------------------ */
+
+  function canonicalActivityFeedUrl(value) {
+    let url;
+    try {
+      url = new URL(normalizeFeedUrl(value));
+    } catch {
+      return "";
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+    url.username = "";
+    url.password = "";
+    url.hash = "";
+    return url.href;
+  }
+
+  function isValidActivityCheckinKey(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return (
+      Number.isFinite(date.getTime()) &&
+      date.toISOString().slice(0, 10) === value
+    );
+  }
+
+  function activitySubscriptionValue(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (typeof raw.name !== "string" || raw.name.length > 120) return null;
+    if (typeof raw.addedAt !== "string") return null;
+    const addedAt = parseDate(raw.addedAt);
+    if (!addedAt) return null;
+    return {
+      name: raw.name.replace(/[\u0000-\u001f\u007f]/g, " ").trim(),
+      addedAt: addedAt.toISOString(),
+    };
+  }
+
+  function sanitizeActivityCheckinEntry(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const key = typeof raw.key === "string" ? raw.key.trim() : "";
+    if (!isValidActivityCheckinKey(key)) return null;
+    if (!Number.isSafeInteger(raw.updatedAt) || raw.updatedAt < 0) return null;
+    if (raw.value !== null && raw.value !== true) return null;
+    return { key, updatedAt: raw.updatedAt, value: raw.value };
+  }
+
+  function sanitizeActivitySubscriptionEntry(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const key = canonicalActivityFeedUrl(raw.key);
+    if (!key) return null;
+    if (!Number.isSafeInteger(raw.updatedAt) || raw.updatedAt < 0) return null;
+    if (raw.value === null) return { key, updatedAt: raw.updatedAt, value: null };
+    const value = activitySubscriptionValue(raw.value);
+    if (!value) return null;
+    return { key, updatedAt: raw.updatedAt, value };
+  }
+
+  function compareActivityEntries(a, b) {
+    if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? -1 : 1;
+    const aTombstone = a.value === null;
+    const bTombstone = b.value === null;
+    if (aTombstone !== bTombstone) return aTombstone ? 1 : -1;
+    const aValue = JSON.stringify(a.value);
+    const bValue = JSON.stringify(b.value);
+    if (aValue === bValue) return 0;
+    return aValue < bValue ? -1 : 1;
+  }
+
+  function mergeActivityEntry(map, entry) {
+    const current = map.get(entry.key);
+    if (current && compareActivityEntries(entry, current) <= 0) return false;
+    map.set(entry.key, entry);
+    return true;
+  }
+
+  function activityEntriesArray(map) {
+    return Array.from(map.values())
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map((entry) => ({
+        key: entry.key,
+        updatedAt: entry.updatedAt,
+        value: entry.value,
+      }));
+  }
+
+  function buildWebdavActivity() {
+    const activity = state.desktop.activity;
+    return {
+      checkins: activityEntriesArray(activity.checkins),
+      subscriptions: activityEntriesArray(activity.subscriptions),
+    };
+  }
+
+  function persistDesktopActivity() {
+    return writeJson(STORAGE.webdavActivity, buildWebdavActivity());
+  }
+
+  function nextActivityTimestamp(current) {
+    const now = Date.now();
+    if (!current || now > current.updatedAt) return now;
+    return current.updatedAt >= Number.MAX_SAFE_INTEGER
+      ? current.updatedAt
+      : current.updatedAt + 1;
+  }
+
+  function setActivityEntry(map, key, value) {
+    if (!key) return false;
+    const current = map.get(key);
+    if (current && JSON.stringify(current.value) === JSON.stringify(value)) return false;
+    map.set(key, { key, updatedAt: nextActivityTimestamp(current), value });
+    return true;
+  }
+
+  function ensureDesktopActivity() {
+    const desktop = state.desktop;
+    if (!desktop.available) return false;
+    if (!desktop.activity.loaded) loadDesktopActivity();
+    return desktop.activity.loaded;
+  }
+
+  function commitDesktopActivity() {
+    const saved = persistDesktopActivity();
+    if (saved) requestWebdavAutoSync();
+    return saved;
+  }
+
+  function captureActivityMutation(mutate) {
+    if (!ensureDesktopActivity()) return true;
+    const activity = state.desktop.activity;
+    const previousCheckins = new Map(activity.checkins);
+    const previousSubscriptions = new Map(activity.subscriptions);
+    if (!mutate()) return true;
+    if (commitDesktopActivity()) return true;
+    activity.checkins = previousCheckins;
+    activity.subscriptions = previousSubscriptions;
+    return false;
+  }
+
+  function captureCheckinActivity(key, checked) {
+    return captureActivityMutation(() =>
+      setActivityEntry(state.desktop.activity.checkins, key, checked ? true : null),
+    );
+  }
+
+  function subscriptionActivityValue(subscription) {
+    const addedAt = parseDate(subscription && subscription.addedAt);
+    return {
+      name:
+        subscription && typeof subscription.name === "string"
+          ? subscription.name
+              .replace(/[\u0000-\u001f\u007f]/g, " ")
+              .trim()
+              .slice(0, 120)
+          : "",
+      addedAt: addedAt ? addedAt.toISOString() : new Date().toISOString(),
+    };
+  }
+
+  function captureSubscriptionActivity(previousUrl, next) {
+    return captureActivityMutation(() => {
+      const activity = state.desktop.activity.subscriptions;
+      const previousKey = canonicalActivityFeedUrl(previousUrl);
+      const nextKey = next ? canonicalActivityFeedUrl(next.url) : "";
+      let changed = false;
+      if (previousKey && previousKey !== nextKey) {
+        changed = setActivityEntry(activity, previousKey, null) || changed;
+      }
+      if (nextKey) {
+        changed =
+          setActivityEntry(activity, nextKey, subscriptionActivityValue(next)) || changed;
+      }
+      return changed;
+    });
+  }
+
+  function sanitizeActivityPayload(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const checkins = [];
+    const subscriptions = [];
+    for (const entry of Array.isArray(raw.checkins) ? raw.checkins : []) {
+      const clean = sanitizeActivityCheckinEntry(entry);
+      if (clean) checkins.push(clean);
+    }
+    for (const entry of Array.isArray(raw.subscriptions) ? raw.subscriptions : []) {
+      const clean = sanitizeActivitySubscriptionEntry(entry);
+      if (clean) subscriptions.push(clean);
+    }
+    return { checkins, subscriptions };
+  }
+
+  function mergeActivitySnapshot(raw) {
+    const payload = sanitizeActivityPayload(raw);
+    if (!payload) return false;
+    let changed = false;
+    for (const entry of payload.checkins) {
+      changed = mergeActivityEntry(state.desktop.activity.checkins, entry) || changed;
+    }
+    for (const entry of payload.subscriptions) {
+      changed = mergeActivityEntry(state.desktop.activity.subscriptions, entry) || changed;
+    }
+    return changed;
+  }
+
+  function activityPayloadLookup(payload) {
+    const lookup = { checkins: new Map(), subscriptions: new Map() };
+    if (!payload || typeof payload !== "object") return lookup;
+    for (const entry of Array.isArray(payload.checkins) ? payload.checkins : []) {
+      lookup.checkins.set(entry.key, entry);
+    }
+    for (const entry of Array.isArray(payload.subscriptions) ? payload.subscriptions : []) {
+      lookup.subscriptions.set(entry.key, entry);
+    }
+    return lookup;
+  }
+
+  function activityLocalChangesSince(sentPayload) {
+    const sent = activityPayloadLookup(sentPayload);
+    const changes = [];
+    for (const kind of ["checkins", "subscriptions"]) {
+      const currentMap = state.desktop.activity[kind];
+      const sentMap = sent[kind];
+      const keys = new Set([...currentMap.keys(), ...sentMap.keys()]);
+      for (const key of keys) {
+        const current = currentMap.get(key) || null;
+        const before = sentMap.get(key) || null;
+        if (JSON.stringify(current) !== JSON.stringify(before)) {
+          changes.push({
+            kind,
+            key,
+            entry: current ? { key: current.key, updatedAt: current.updatedAt, value: current.value } : null,
+          });
+        }
+      }
+    }
+    return changes;
+  }
+
+  function projectCheckinsFromActivity() {
+    const next = new Set();
+    for (const entry of state.desktop.activity.checkins.values()) {
+      if (entry.value === true) next.add(entry.key);
+    }
+    let changed = state.checkins.size !== next.size;
+    if (!changed) {
+      for (const key of next) {
+        if (!state.checkins.has(key)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      state.checkins.clear();
+      for (const key of next) state.checkins.add(key);
+    }
+    return changed;
+  }
+
+  function projectSubscriptionsFromActivity(options = {}) {
+    const activity = state.desktop.activity.subscriptions;
+    const activeByUrl = new Map();
+    for (const entry of activity.values()) {
+      if (entry.value !== null) activeByUrl.set(entry.key, entry.value);
+    }
+
+    const next = [];
+    const seen = new Set();
+    const removed = [];
+    let changed = false;
+
+    for (const subscription of state.subscriptions) {
+      const key = canonicalActivityFeedUrl(subscription.url);
+      if (key && activity.has(key) && !activeByUrl.has(key)) {
+        removed.push(subscription);
+        changed = true;
+        continue;
+      }
+      if (!key || !activeByUrl.has(key)) {
+        // Keep local entries the ledger cannot represent, such as a URL that
+        // cannot be normalized, instead of dropping user data.
+        next.push(subscription);
+        continue;
+      }
+      if (seen.has(key)) {
+        removed.push(subscription);
+        changed = true;
+        continue;
+      }
+      seen.add(key);
+      const value = activeByUrl.get(key);
+      if (subscription.name !== value.name || subscription.addedAt !== value.addedAt) {
+        next.push({ ...subscription, name: value.name, addedAt: value.addedAt });
+        changed = true;
+      } else {
+        next.push(subscription);
+      }
+    }
+
+    const additions = [];
+    for (const [key, value] of activeByUrl) {
+      if (seen.has(key)) continue;
+      additions.push({
+        id: uid("sub"),
+        name: value.name,
+        url: key,
+        addedAt: value.addedAt,
+      });
+      changed = true;
+    }
+    additions.sort((a, b) => {
+      const aDate = parseDate(a.addedAt)?.getTime() || 0;
+      const bDate = parseDate(b.addedAt)?.getTime() || 0;
+      return bDate - aDate;
+    });
+
+    if (!changed) return false;
+
+    state.subscriptions = [...additions, ...next];
+    for (const subscription of removed) {
+      abortFeed(subscription.id);
+      state.feeds.delete(subscription.id);
+      state.episodeLimits.delete(subscription.id);
+      if (state.activeFeedId === subscription.id) state.activeFeedId = null;
+    }
+    for (const subscription of additions) {
+      feedRecordFor(subscription.id);
+      if (options.loadFeeds === true) loadFeed(subscription, { initial: true });
+    }
+    return true;
+  }
+
+  function projectDesktopActivity(options = {}) {
+    const checkinsChanged = projectCheckinsFromActivity();
+    const subscriptionsChanged = projectSubscriptionsFromActivity({
+      loadFeeds: options.loadFeeds === true,
+    });
+    if (checkinsChanged) saveCheckins();
+    if (subscriptionsChanged) saveSubscriptions();
+
+    if (options.refresh === true) {
+      if (checkinsChanged) {
+        updateAllStreakLabels();
+        if (state.view === "checkin") {
+          renderView({ preserveScroll: true });
+        } else if (state.view === "today") {
+          refreshTodayCheckinCard();
+        }
+      }
+      if (subscriptionsChanged) {
+        recomputeRecommendation();
+        if (state.view === "subscriptions") {
+          renderView({ preserveScroll: true });
+        } else if (state.view === "today") {
+          refreshDailyPickSlot();
+        }
+      }
+    }
+  }
+
+  function backfillActivityFromLegacy() {
+    const activity = state.desktop.activity;
+    let changed = false;
+
+    for (const key of state.checkins) {
+      if (!isValidActivityCheckinKey(key) || activity.checkins.has(key)) continue;
+      activity.checkins.set(key, { key, updatedAt: 0, value: true });
+      changed = true;
+    }
+
+    for (const subscription of state.subscriptions) {
+      const key = canonicalActivityFeedUrl(subscription.url);
+      if (!key || activity.subscriptions.has(key)) continue;
+      activity.subscriptions.set(key, {
+        key,
+        updatedAt: 0,
+        value: subscriptionActivityValue(subscription),
+      });
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  function hasStoredActivityLedger(raw) {
+    return Boolean(
+      raw &&
+        typeof raw === "object" &&
+        !Array.isArray(raw) &&
+        Array.isArray(raw.checkins) &&
+        Array.isArray(raw.subscriptions),
+    );
+  }
+
+  function loadDesktopActivity() {
+    const desktop = state.desktop;
+    const activity = desktop.activity;
+    if (!desktop.available || activity.loaded) return;
+    activity.loaded = true;
+    const stored = readJson(STORAGE.webdavActivity, null);
+    let changed;
+    if (hasStoredActivityLedger(stored)) {
+      // A persisted ledger is authoritative, even when it only holds
+      // zero-timestamp entries from an interrupted migration.
+      changed = mergeActivitySnapshot(stored);
+    } else {
+      changed = backfillActivityFromLegacy();
+    }
+    projectDesktopActivity({ loadFeeds: false, refresh: false });
+    if (changed) persistDesktopActivity();
+  }
+
+  function applyActivitySyncResult(rawActivity, sentActivity) {
+    const remote = sanitizeActivityPayload(rawActivity);
+    if (!remote) return false;
+    const previousCheckins = new Map(state.desktop.activity.checkins);
+    const previousSubscriptions = new Map(state.desktop.activity.subscriptions);
+    const localChanges = sentActivity ? activityLocalChangesSince(sentActivity) : [];
+    let changed = false;
+    for (const entry of remote.checkins) {
+      changed = mergeActivityEntry(state.desktop.activity.checkins, entry) || changed;
+    }
+    for (const entry of remote.subscriptions) {
+      changed = mergeActivityEntry(state.desktop.activity.subscriptions, entry) || changed;
+    }
+
+    // A local edit that happened while the request was running wins over the
+    // returned snapshot; bump it above any conflicting remote timestamp so the
+    // pending auto sync publishes it later.
+    const remoteLookup = activityPayloadLookup(remote);
+    for (const change of localChanges) {
+      const map = state.desktop.activity[change.kind];
+      if (!change.entry) {
+        if (map.delete(change.key)) changed = true;
+        continue;
+      }
+      if (JSON.stringify(map.get(change.key)) !== JSON.stringify(change.entry)) {
+        map.set(change.key, change.entry);
+        changed = true;
+      }
+      const remoteEntry = remoteLookup[change.kind].get(change.key) || null;
+      if (remoteEntry && remoteEntry.updatedAt >= change.entry.updatedAt) {
+        change.entry.updatedAt =
+          remoteEntry.updatedAt >= Number.MAX_SAFE_INTEGER
+            ? remoteEntry.updatedAt
+            : remoteEntry.updatedAt + 1;
+        changed = true;
+      }
+    }
+
+    if (!changed) return false;
+    if (!persistDesktopActivity()) {
+      state.desktop.activity.checkins = previousCheckins;
+      state.desktop.activity.subscriptions = previousSubscriptions;
+      return false;
+    }
+    projectDesktopActivity({ loadFeeds: true, refresh: true });
+    return true;
+  }
+
+  const TRUSTED_DESKTOP_AUDIO_URL = /^\/desktop-audio\/[a-f0-9]{32}$/;
+
+  function trustedDesktopAudioUrl(value) {
+    if (typeof value !== "string") return null;
+    const raw = value.trim();
+    return TRUSTED_DESKTOP_AUDIO_URL.test(raw) ? raw : null;
+  }
+
+  function discardDesktopAudioSnapshot(audioUrl) {
+    const snapshot = trustedDesktopAudioUrl(audioUrl);
+    const api = window.ecouteDesktop;
+    if (!snapshot || !api || typeof api.discardAudioSnapshot !== "function") return;
+    try {
+      Promise.resolve(api.discardAudioSnapshot(snapshot)).catch((error) => {
+        console.warn("écoute: discard audio snapshot failed", error);
+      });
+    } catch (error) {
+      console.warn("écoute: discard audio snapshot failed", error);
+    }
   }
 
   function sanitizeDesktopModel(raw) {
@@ -1573,6 +2068,9 @@
           : typeof fallback.source === "string"
             ? fallback.source.trim().slice(0, 200)
             : "",
+      audioUrl:
+        trustedDesktopAudioUrl(raw.audioUrl) ||
+        trustedDesktopAudioUrl(fallback.audioUrl),
       text,
       savedAt:
         typeof raw.savedAt === "string" && parseDate(raw.savedAt)
@@ -1607,11 +2105,13 @@
     record.importedAt = saved.savedAt || null;
     record.desktopId = saved.id;
     record.desktopSavedAt = saved.savedAt || null;
+    record.audioUrl = trustedDesktopAudioUrl(saved.audioUrl);
     record.transcriptUrl = null;
     record.language = parsed.cues.length ? "fr" : "";
     record.error = "";
     record.slow = false;
     state.desktop.saved.set(saved.id, saved);
+    syncAudioForActivePractice();
     return true;
   }
 
@@ -1728,6 +2228,7 @@
       params.chooseFile = true;
     } else if (practice.audioUrl) {
       params.audioUrl = practice.audioUrl;
+      params.transcriptId = id;
     } else {
       params.chooseFile = true;
     }
@@ -1752,9 +2253,13 @@
       { duration: 5200 },
     );
 
+    let pendingAudioUrl = null;
     try {
       const result = await api.transcribe(params);
-      if (desktop.generation.token !== token) return;
+      if (desktop.generation.token !== token) {
+        if (result) discardDesktopAudioSnapshot(result.audioUrl);
+        return;
+      }
       if (!result) {
         desktop.generation.status = "idle";
         desktop.generation.error = "";
@@ -1762,6 +2267,7 @@
         showToast("没有选择文件，本次没有生成字幕。");
         return;
       }
+      pendingAudioUrl = trustedDesktopAudioUrl(result.audioUrl);
       if (typeof result.text !== "string" || !result.text.trim()) {
         throw new Error("转录没有返回字幕内容。");
       }
@@ -1781,8 +2287,10 @@
         modelName: model.name,
         chooseFile: Boolean(params.chooseFile),
         practiceKind: practice.kind,
+        audioUrl: pendingAudioUrl,
       };
       desktop.drafts.set(id, draft);
+      pendingAudioUrl = null;
       desktop.generation.status = "idle";
       desktop.generation.error = "";
       refreshDesktopSurfaces();
@@ -1801,7 +2309,11 @@
         );
       }
     } catch (error) {
-      if (desktop.generation.token !== token) return;
+      if (desktop.generation.token !== token) {
+        discardDesktopAudioSnapshot(pendingAudioUrl);
+        return;
+      }
+      discardDesktopAudioSnapshot(pendingAudioUrl);
       desktop.generation.status = "error";
       desktop.generation.error = desktopErrorText(error, "本机转写没有完成，请稍后再试。");
       refreshDesktopSurfaces();
@@ -1843,6 +2355,7 @@
       draft.source,
       draft.modelName ? `模型：${draft.modelName}` : "",
       draft.cues.length ? `${draft.cues.length} 句` : "纯文本",
+      trustedDesktopAudioUrl(draft.audioUrl) ? "本机音频已匹配" : "",
       "尚未保存",
     ]
       .filter(Boolean)
@@ -1891,6 +2404,7 @@
     }
     dom.previewList.replaceChildren(list);
     openModal(dom.desktopPreviewDialog);
+    syncAudioForActivePractice();
     focusWithoutScroll(dom.previewTitle);
   }
 
@@ -1915,6 +2429,8 @@
     const preview = desktop.preview;
     if (!api || !preview) return;
     const draft = preview.draft;
+    if (preview.saving) return;
+    preview.saving = true;
 
     setButtonBusy(dom.previewSave, true, "正在保存…");
     dom.previewError.hidden = true;
@@ -1922,12 +2438,14 @@
     setDialogStatus(dom.previewStatus, "正在保存确认的字幕…");
 
     try {
-      const raw = await api.saveTranscript({
+      const payload = {
         id: draft.id,
         title: draft.title,
         source: draft.source,
         text: draft.text,
-      });
+        audioUrl: draft.audioUrl || null,
+      };
+      const raw = await api.saveTranscript(payload);
       const saved = sanitizeSavedDesktopTranscript(raw, draft);
       if (!saved) throw new Error("保存后没有收到可用的字幕记录。");
       desktop.saved.set(saved.id, saved);
@@ -1950,8 +2468,10 @@
         applied = applyDesktopSavedTranscript(active, saved);
       }
 
+      preview.saving = false;
       closeModal(dom.desktopPreviewDialog);
       desktop.preview = null;
+      syncAudioForActivePractice();
       if (state.view === "today" && active && active.key === draft.practiceKey && applied) {
         refreshTranscriptPanel();
       } else {
@@ -1960,7 +2480,7 @@
       showToast("字幕已确认保存。若已开启 WebDAV，会在后台同步；可在设置中查看。", {
         duration: 5200,
       });
-      void syncConfirmedTranscriptInBackground();
+      void requestWebdavAutoSync();
     } catch (error) {
       const message = desktopErrorText(error, "字幕没有保存成功，请稍后再试。");
       dom.previewError.textContent = message;
@@ -1968,6 +2488,7 @@
       setDialogStatus(dom.previewStatus, "");
       console.warn("écoute: desktop transcript save failed", error);
     } finally {
+      preview.saving = false;
       setButtonBusy(dom.previewSave, false);
     }
   }
@@ -1986,14 +2507,17 @@
     record.paragraphs = [];
     record.desktopId = null;
     record.desktopSavedAt = null;
+    record.audioUrl = null;
     record.error = "";
     if (!practice.transcripts || !practice.transcripts.length) {
       record.status = "empty";
+      syncAudioForActivePractice();
       refreshTranscriptPanel();
       showToast("这条节目没有官方字幕。");
       return;
     }
     ensureTranscript(practice);
+    syncAudioForActivePractice();
     refreshTranscriptPanel();
     showToast("已改用节目原字幕。本机生成的字幕仍然保留。");
   }
@@ -2024,10 +2548,10 @@
     const webdav = state.desktop.webdav;
     if (webdav.error) return `WebDAV：${truncateText(webdav.error, 68)}`;
     if (webdav.lastSync) {
-      const counts = `上传 ${webdav.lastSync.uploaded} 条 · 下载 ${webdav.lastSync.downloaded} 条 · 冲突 ${webdav.lastSync.conflicts} 条`;
+      const counts = `字幕：上传 ${webdav.lastSync.uploaded} 条 · 下载 ${webdav.lastSync.downloaded} 条 · 冲突 ${webdav.lastSync.conflicts} 条`;
       return `最近同步：${counts}（${formatShortDate(webdav.lastSync.at)}）`;
     }
-    return webdav.status || "同步只包含你确认保存的字幕。";
+    return webdav.status || "同步确认的字幕、打卡记录和 RSS 订阅。";
   }
 
   function setWebdavFeedback(message, tone = "") {
@@ -2207,13 +2731,15 @@
     const saved = await saveWebdavSettings({ quiet: true, deferDrain: true });
     if (!saved) return;
 
+    ensureDesktopActivity();
     webdav.pendingAutoSync = false;
     webdav.busy = "sync";
     refreshWebdavControls();
-    setWebdavFeedback("正在同步已确认的字幕…");
+    setWebdavFeedback("正在同步字幕、打卡和订阅…");
     try {
-      const result = await api.syncTranscripts();
-      const { conflicts } = applyWebdavSyncResult(result, "同步完成");
+      const sentActivity = buildWebdavActivity();
+      const result = await api.syncWebdav(sentActivity);
+      const { conflicts } = applyWebdavSyncResult(result, "同步完成", sentActivity);
       setWebdavFeedback(
         `${webdav.status} 当前播放没有切换。`,
         conflicts ? "warning" : "success",
@@ -2234,23 +2760,24 @@
     }
   }
 
-  function applyWebdavSyncResult(result, prefix = "同步完成") {
+  function applyWebdavSyncResult(result, prefix = "同步完成", sentActivity = null) {
     const webdav = state.desktop.webdav;
     const uploaded = Math.max(0, Number(result && result.uploaded) || 0);
     const downloaded = Math.max(0, Number(result && result.downloaded) || 0);
     const conflicts = Math.max(0, Number(result && result.conflicts) || 0);
+    applyActivitySyncResult(result && result.activity, sentActivity);
     webdav.lastSync = {
       at: new Date().toISOString(),
       uploaded,
       downloaded,
       conflicts,
     };
-    webdav.status = `${prefix}：上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条。`;
+    webdav.status = `${prefix}：字幕 上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条。`;
     webdav.error = "";
     return { uploaded, downloaded, conflicts };
   }
 
-  async function syncConfirmedTranscriptInBackground() {
+  async function requestWebdavAutoSync() {
     const api = desktopApi();
     const webdav = state.desktop.webdav;
     if (!api) return;
@@ -2278,13 +2805,15 @@
       return;
     }
 
+    ensureDesktopActivity();
     webdav.pendingAutoSync = false;
     webdav.busy = "background-sync";
-    webdav.status = "正在后台同步刚保存的字幕…";
+    webdav.status = "正在后台同步最新记录…";
     refreshWebdavControls();
     try {
-      const result = await api.syncTranscripts();
-      const counts = applyWebdavSyncResult(result, "已自动同步");
+      const sentActivity = buildWebdavActivity();
+      const result = await api.syncWebdav(sentActivity);
+      const counts = applyWebdavSyncResult(result, "已自动同步", sentActivity);
       setWebdavFeedback(
         `${webdav.status}${counts.conflicts ? " 有冲突时可在下次手动同步复查。" : ""}`,
         counts.conflicts ? "warning" : "success",
@@ -2294,7 +2823,7 @@
       webdav.error = desktopErrorText(error, "WebDAV 同步没有完成。");
       webdav.status = "";
       setWebdavFeedback(webdav.error, "error");
-      showToast("字幕已保存在本机，但 WebDAV 同步失败；可在设置中立即重试。", {
+      showToast("记录已保存在本机，但 WebDAV 同步失败；可在设置中立即重试。", {
         tone: "error",
         duration: 6800,
       });
@@ -2323,7 +2852,7 @@
     const note = document.querySelector("[data-sidebar-note]");
     if (note) {
       note.replaceChildren(
-        "订阅与打卡只保存在本机；确认保存的字幕可同步到 WebDAV。",
+        "订阅、打卡和确认保存的字幕保存在本机；开启 WebDAV 后可同步到其他设备。",
       );
     }
 
@@ -2381,9 +2910,16 @@
     if (!model.installed) return `「${model.name}」尚未下载，下载后才能生成字幕。`;
     const record = state.transcriptRecords.get(practice.key);
     if (record && record.status === "ready" && record.source === "desktop" && record.desktopId === id) {
-      return record.desktopSavedAt
-        ? `正在使用本机生成字幕 · 保存于 ${formatShortDate(record.desktopSavedAt)}。`
-        : "正在使用本机生成字幕。";
+      const savedAt = record.desktopSavedAt
+        ? ` · 保存于 ${formatShortDate(record.desktopSavedAt)}`
+        : "";
+      const audioNote =
+        practice.kind === "audio" && !practice.isDemo
+          ? trustedDesktopAudioUrl(record.audioUrl)
+            ? " · 本机音频已匹配"
+            : " · 音频版本未核对"
+          : "";
+      return `正在使用本机生成字幕${savedAt}${audioNote}。`;
     }
     if (id && desktop.saved.has(id) && state.captions[practice.key]) {
       return "本机有已保存的字幕，但导入字幕优先显示。";
@@ -2776,6 +3312,7 @@
     const api = desktopApi();
     state.desktop.available = Boolean(api);
     if (!api) return;
+    loadDesktopActivity();
     renderDesktopSidebarStatus();
     void loadDesktopModels();
     void loadDesktopWebdavSettings();
@@ -2804,6 +3341,7 @@
         timeoutTimer: null,
         transcriptUrl: null,
         language: "",
+        audioUrl: null,
       });
     }
     return state.transcriptRecords.get(practice.key);
@@ -2821,6 +3359,8 @@
     record.error = "";
     record.slow = false;
     record.transcriptUrl = null;
+    record.audioUrl = null;
+    syncAudioForActivePractice();
   }
 
   function ensureTranscript(practice) {
@@ -2899,6 +3439,7 @@
     record.importedAt = null;
     record.transcriptUrl = candidate.url;
     record.language = candidate.language || "";
+    record.audioUrl = null;
     record.controller = new AbortController();
     const controller = record.controller;
     let timedOut = false;
@@ -2992,12 +3533,14 @@
     record.source = null;
     record.cues = [];
     record.paragraphs = [];
+    record.audioUrl = null;
     const imported = state.captions[practice.key];
     if (imported) {
       applyImportedCaptionToRecord(record, imported);
     } else {
       ensureTranscript(practice);
     }
+    syncAudioForActivePractice();
     refreshTranscriptPanel();
   }
 
@@ -3009,6 +3552,7 @@
 
   function refreshTranscriptViewIfActive(practice) {
     if (state.view !== "today" || !practice || state.active.key !== practice.key) return;
+    syncAudioForActivePractice();
     refreshTranscriptPanel();
   }
 
@@ -3208,6 +3752,31 @@
     }
   }
 
+  function activeAudioSourceUrl(practice = state.active) {
+    if (!practice || practice.kind !== "audio") return "";
+    const preview = state.desktop.preview;
+    if (
+      preview &&
+      preview.draft &&
+      preview.draft.practiceKey === practice.key &&
+      desktopIdForPractice(practice) === preview.draft.id
+    ) {
+      const previewAudio = trustedDesktopAudioUrl(preview.draft.audioUrl);
+      if (previewAudio) return previewAudio;
+    }
+    const record = state.transcriptRecords.get(practice.key);
+    if (
+      record &&
+      record.status === "ready" &&
+      record.source === "desktop" &&
+      !state.captions[practice.key]
+    ) {
+      const savedAudio = trustedDesktopAudioUrl(record.audioUrl);
+      if (savedAudio) return savedAudio;
+    }
+    return typeof practice.audioUrl === "string" ? practice.audioUrl : "";
+  }
+
   function syncAudioForActivePractice() {
     if (!audio) return;
     if (!activeIsAudio()) {
@@ -3215,42 +3784,50 @@
       return;
     }
     const practice = state.active;
-    if (audio.dataset.practiceKey !== practice.key) {
+    const practiceChanged = audio.dataset.practiceKey !== practice.key;
+    if (practiceChanged) {
       pauseAudio();
       clearAudioSlowTimer();
       audio.dataset.practiceKey = practice.key;
       audioState.key = practice.key;
       audioState.status = "";
       audioState.statusKind = "";
-      try {
-        audio.playbackRate = state.preferences.rate;
-        audio.defaultPlaybackRate = state.preferences.rate;
-      } catch {
-        /* noop */
-      }
-      if (practice.audioUrl) {
-        audio.src = practice.audioUrl;
-        audioState.status = "正在载入音频…";
-        try {
-          audio.load();
-        } catch {
-          setAudioStatus("音频加载失败，请稍后重试。", "error");
-        }
-      } else {
-        audio.removeAttribute("src");
-        try {
-          audio.load();
-        } catch {
-          /* noop */
-        }
+    }
+    try {
+      audio.playbackRate = state.preferences.rate;
+      audio.defaultPlaybackRate = state.preferences.rate;
+    } catch {
+      /* noop */
+    }
+
+    const sourceUrl = activeAudioSourceUrl(practice);
+    const currentSource = audio.getAttribute("src") || "";
+    if (sourceUrl === currentSource) {
+      if (practiceChanged && !sourceUrl) {
         setAudioStatus("这条节目没有可播放的音频。", "error");
       }
-    } else {
+      return;
+    }
+
+    pauseAudio();
+    clearAudioSlowTimer();
+    if (!sourceUrl) {
+      audio.removeAttribute("src");
       try {
-        audio.playbackRate = state.preferences.rate;
+        audio.load();
       } catch {
         /* noop */
       }
+      setAudioStatus("这条节目没有可播放的音频。", "error");
+      return;
+    }
+
+    audio.src = sourceUrl;
+    setAudioStatus("正在载入音频…");
+    try {
+      audio.load();
+    } catch {
+      setAudioStatus("音频加载失败，请稍后重试。", "error");
     }
   }
 
@@ -4718,7 +5295,21 @@
     );
   }
 
+  function desktopAudioIsUnverified(record, practice) {
+    return Boolean(
+      record &&
+        record.status === "ready" &&
+        record.source === "desktop" &&
+        practice &&
+        practice.kind === "audio" &&
+        !practice.isDemo &&
+        !trustedDesktopAudioUrl(record.audioUrl),
+    );
+  }
+
   function buildDesktopTranscriptNote(record, practice) {
+    const matchedAudio = trustedDesktopAudioUrl(record.audioUrl);
+    const unverifiedAudio = desktopAudioIsUnverified(record, practice);
     return h(
       "div",
       { class: "imported-note imported-note--desktop" },
@@ -4735,7 +5326,7 @@
         { class: "imported-note__actions" },
         h("span", {
           class: "desktop-note-tag",
-          text: "已保存",
+          text: matchedAudio ? "本机音频已匹配" : unverifiedAudio ? "音频未核对" : "已保存",
         }),
         practice.transcripts && practice.transcripts.length
           ? h(
@@ -4749,6 +5340,13 @@
             )
           : null,
       ),
+      unverifiedAudio
+        ? h("p", {
+            class: "desktop-audio-note",
+            style: "flex: 1 1 100%; margin: 0; white-space: normal; color: #8a5a2b;",
+            text: "当前音频版本未核对，广告可能导致时间不准。可在这台电脑重新生成。",
+          })
+        : null,
     );
   }
 
@@ -5121,7 +5719,12 @@
             ),
         h("a", { class: "mini-checkin__link", href: "#/checkin" }, "打卡日历"),
       ),
-      h("p", { class: "mini-checkin__note", text: "记录保存在当前浏览器。" }),
+      h("p", {
+        class: "mini-checkin__note",
+        text: state.desktop.available
+          ? "记录保存在本机，开启 WebDAV 后会同步。"
+          : "记录保存在当前浏览器。",
+      }),
     );
   }
 
@@ -6101,7 +6704,9 @@
         { class: "library-foot" },
         icon("rss"),
         h("span", {
-          text: "订阅、视频与导入的字幕保存在当前浏览器。节目和音频由各出版方提供。",
+          text: state.desktop.available
+            ? "订阅和确认保存的字幕会同步到 WebDAV；视频与导入的字幕只保存在本机。节目和音频由各出版方提供。"
+            : "订阅、视频与导入的字幕保存在当前浏览器。节目和音频由各出版方提供。",
         }),
       ),
     );
@@ -6251,7 +6856,9 @@
           }),
       h("p", {
         class: "recent-note",
-        text: "只记录日期，不会上传。清除当前浏览器的数据会一并清除记录。",
+        text: state.desktop.available
+          ? "只记录日期；开启 WebDAV 后会与其他设备同步。清除本机数据会一并清除记录。"
+          : "只记录日期，不会上传。清除当前浏览器的数据会一并清除记录。",
       }),
     );
   }
@@ -6276,8 +6883,9 @@
       buildPageHead({
         eyebrow: "本地日历 · 每日记录",
         title: "打卡",
-        subtitle:
-          "每次完成练习，就在日历上留下一个标记。这里只保存日期，记录留在当前浏览器。",
+        subtitle: state.desktop.available
+          ? "每次完成练习，就在日历上留下一个标记。这里只记录日期，开启 WebDAV 后会与其他设备同步。"
+          : "每次完成练习，就在日历上留下一个标记。这里只保存日期，记录留在当前浏览器。",
       }),
       h(
         "section",
@@ -6370,8 +6978,12 @@
           ),
           h(
             "p",
-            { class: "checkin-side__note" },
-            "记录只保存在当前浏览器，不会同步到其他设备。",
+            {
+              class: "checkin-side__note",
+              text: state.desktop.available
+                ? "打卡日期会随 WebDAV 同步到其他设备；播放进度仍只留在本机。"
+                : "记录只保存在当前浏览器，不会同步到其他设备。",
+            },
           ),
         ),
       ),
@@ -6397,7 +7009,15 @@
   }
 
   function closeModal(dialog) {
-    if (dialog && dialog.open) dialog.close();
+    if (!dialog || !dialog.open) return;
+    if (
+      dialog === dom.desktopPreviewDialog &&
+      state.desktop.preview &&
+      state.desktop.preview.saving
+    ) {
+      return;
+    }
+    dialog.close();
   }
 
   function focusFormField(field) {
@@ -6511,13 +7131,26 @@
     if (editing) {
       const originalName = editing.name;
       const originalUrl = editing.url;
+      const originalAddedAt = editing.addedAt;
       const urlChanged = originalUrl !== url;
+      if (canonicalActivityFeedUrl(originalUrl) !== canonicalActivityFeedUrl(url)) {
+        editing.addedAt = new Date().toISOString();
+      }
       editing.name = name;
       editing.url = url;
       if (!saveSubscriptions()) {
         editing.name = originalName;
         editing.url = originalUrl;
+        editing.addedAt = originalAddedAt;
         showFormError(dom.subscriptionError, "浏览器本地存储不可用，订阅没有保存。");
+        return;
+      }
+      if (!captureSubscriptionActivity(originalUrl, editing)) {
+        editing.name = originalName;
+        editing.url = originalUrl;
+        editing.addedAt = originalAddedAt;
+        saveSubscriptions();
+        showFormError(dom.subscriptionError, "同步记录没有保存，请稍后再试。");
         return;
       }
       closeModal(dom.subscriptionDialog);
@@ -6563,6 +7196,12 @@
     if (!saveSubscriptions()) {
       state.subscriptions.shift();
       showFormError(dom.subscriptionError, "浏览器本地存储不可用，订阅没有保存。");
+      return;
+    }
+    if (!captureSubscriptionActivity("", subscription)) {
+      state.subscriptions = state.subscriptions.filter((item) => item.id !== subscription.id);
+      saveSubscriptions();
+      showFormError(dom.subscriptionError, "同步记录没有保存，请稍后再试。");
       return;
     }
     state.feeds.set(subscription.id, {
@@ -6882,31 +7521,45 @@
     const subscription = state.subscriptions.find((item) => item.id === subscriptionId);
     if (!subscription) return;
     const name = displayNameOfSubscription(subscription);
+    const syncNote = state.desktop.available
+      ? "若已开启 WebDAV，退订也会同步到其他设备。"
+      : "";
     const confirmed = await askConfirm({
       title: "移除这个订阅？",
-      message: `「${name}」会从当前浏览器的订阅列表移除；已经导入的字幕和打卡记录不会受影响。`,
+      message: `「${name}」会从订阅列表移除；已经导入的字幕和打卡记录不会受影响。${syncNote}`,
       confirmLabel: "移除订阅",
     });
     if (!confirmed) return;
 
-    abortFeed(subscription.id);
     const previousSubscriptions = [...state.subscriptions];
     const previousFeed = state.feeds.get(subscriptionId);
+    const previousActiveFeedId = state.activeFeedId;
     state.subscriptions = state.subscriptions.filter((item) => item.id !== subscriptionId);
-    state.feeds.delete(subscriptionId);
     if (state.activeFeedId === subscriptionId) state.activeFeedId = null;
+    if (!saveSubscriptions()) {
+      state.subscriptions = previousSubscriptions;
+      if (previousFeed) state.feeds.set(subscriptionId, previousFeed);
+      state.activeFeedId = previousActiveFeedId;
+      showToast("订阅没有移除，请稍后再试。", { tone: "error" });
+      return;
+    }
+    if (!captureSubscriptionActivity(subscription.url, null)) {
+      state.subscriptions = previousSubscriptions;
+      if (previousFeed) state.feeds.set(subscriptionId, previousFeed);
+      state.activeFeedId = previousActiveFeedId;
+      saveSubscriptions();
+      showToast("订阅没有移除，请稍后再试。", { tone: "error" });
+      return;
+    }
+    abortFeed(subscription.id);
+    state.feeds.delete(subscriptionId);
+    state.episodeLimits.delete(subscriptionId);
     const activeRemoved = state.active.feedId === subscriptionId;
     if (activeRemoved) {
       pauseAudio();
       state.active = demo;
       state.activeOrigin = "demo";
       lastActiveCueIndex = -1;
-    }
-    if (!saveSubscriptions()) {
-      state.subscriptions = previousSubscriptions;
-      if (previousFeed) state.feeds.set(subscriptionId, previousFeed);
-      showToast("订阅没有移除，请稍后再试。", { tone: "error" });
-      return;
     }
     recomputeRecommendation();
     if (state.view === "subscriptions") {
@@ -6958,6 +7611,7 @@
     state.transcriptRecords.delete(practice.key);
     state.desktop.ignoredSaved.delete(desktopIdForPractice(practice));
     ensureTranscript(practice);
+    syncAudioForActivePractice();
     if (state.desktop.available) void ensureDesktopSavedTranscript(practice, { force: true });
     refreshTranscriptPanel();
     showToast("已移除导入的字幕。");
@@ -7085,13 +7739,24 @@
         if (!cue) return;
         seekDesktopPreviewCue(cue.dataset.previewTime);
       });
+      dom.desktopPreviewDialog.addEventListener("cancel", (event) => {
+        if (state.desktop.preview && state.desktop.preview.saving) event.preventDefault();
+      });
       dom.desktopPreviewDialog.addEventListener("close", () => {
         const preview = state.desktop.preview;
+        if (preview && preview.saving) return;
         state.desktop.preview = null;
+        let discardedAudio = null;
         if (preview && !preview.saved) {
+          pauseAudio();
           state.desktop.drafts.delete(preview.draft.id);
+          discardedAudio = preview.draft.audioUrl;
           refreshDesktopSurfaces();
           showToast("已取消，生成的字幕没有保存。");
+        }
+        if (preview) {
+          syncAudioForActivePractice();
+          if (discardedAudio) discardDesktopAudioSnapshot(discardedAudio);
         }
       });
     }

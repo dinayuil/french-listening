@@ -6,7 +6,8 @@ const allowedOrigin = originArg?.slice('--ecoute-origin='.length);
 if (allowedOrigin && window.location.origin === allowedOrigin && window.location.pathname === '/') {
   const methods = [
     'models', 'downloadModel', 'transcribe', 'cancelTranscription', 'getTranscript', 'saveTranscript',
-    'getWebdavSettings', 'setWebdavSettings', 'testWebdav', 'syncTranscripts',
+    'getWebdavSettings', 'setWebdavSettings', 'testWebdav', 'syncWebdav',
+    'discardAudioSnapshot',
   ];
   contextBridge.exposeInMainWorld('ecouteDesktop', Object.fromEntries(
     methods.map(method => [method, payload => ipcRenderer.invoke(`ecoute:${method}`, payload)]),

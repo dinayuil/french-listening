@@ -62,11 +62,14 @@ async function startFakeDav({ requireAuth = false } = {}) {
   const files = new Map();
   const collections = new Set(['/dav/']);
   const faults = { PUT: 0, MKCOL: 0, PROPFIND: 0 };
+  const requests = [];
+  const mkcols = [];
   let puts = 0;
   let unauthorized = 0;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://fake.local');
     const path = url.pathname;
+    requests.push(`${request.method} ${path}`);
     const body = await readRequest(request);
 
     if (requireAuth && request.headers.authorization !== BASIC) {
@@ -106,6 +109,7 @@ async function startFakeDav({ requireAuth = false } = {}) {
     }
 
     if (request.method === 'MKCOL') {
+      mkcols.push(path);
       if (collections.has(path) || files.has(path)) {
         response.writeHead(405).end();
         return;
@@ -154,6 +158,8 @@ async function startFakeDav({ requireAuth = false } = {}) {
     files,
     collections,
     faults,
+    requests,
+    mkcols,
     get puts() { return puts; },
     get unauthorized() { return unauthorized; },
     close: () => new Promise(resolve => server.close(resolve)),
@@ -257,10 +263,9 @@ test('confirmed records persist locally and settings never expose the password',
     url: 'https://dav.example.com/other/',
   })).hasPassword, false);
 
-  await assert.rejects(
-    client.setWebdavSettings({ url: 'http://dav.example.com/remote/' }),
-    /requires HTTPS/,
-  );
+  const httpUrl = 'http://dav.example.com:8080/remote/';
+  assert.equal((await client.setWebdavSettings({ url: httpUrl })).url, httpUrl);
+  assert.equal((await client.getWebdavSettings()).url, httpUrl);
   assert.equal((await client.setWebdavSettings({
     url: 'http://127.0.0.1:8080/dav/', username: 'alice', enabled: false,
   })).url, 'http://127.0.0.1:8080/dav/');
@@ -307,6 +312,14 @@ test('two clients pull each other and a repeated sync uploads nothing', async t 
   const puts = server.puts;
   assert.deepEqual(await clientA.syncTranscripts(), { uploaded: 0, downloaded: 0, conflicts: 0 });
   assert.equal(server.puts, puts);
+
+  // A transcript-only sync creates only the folders it uses and never probes
+  // the retired ecoute-transcripts-v1 layout.
+  assert.equal(server.collections.has('/dav/ecoute/'), true);
+  assert.equal(server.collections.has('/dav/ecoute/transcripts/'), true);
+  assert.equal(server.collections.has('/dav/ecoute/checkins/'), false);
+  assert.equal(server.collections.has('/dav/ecoute/subscriptions/'), false);
+  assert.equal(server.requests.some(line => line.includes('ecoute-transcripts-v1')), false);
 });
 
 test('conflicting revisions are preserved and the later timestamp wins', async t => {
@@ -347,8 +360,8 @@ test('equal timestamps use the digest as a deterministic tie-break', async t => 
   const one = record({ id: 'tie', text: 'one', savedAt });
   const two = record({ id: 'tie', text: 'two', savedAt });
   const expected = one.digest > two.digest ? one : two;
-  server.files.set(`/dav/ecoute-transcripts-v1/${one.digest}.json`, Buffer.from(JSON.stringify(one)));
-  server.files.set(`/dav/ecoute-transcripts-v1/${two.digest}.json`, Buffer.from(JSON.stringify(two)));
+  server.files.set(`/dav/ecoute/transcripts/${one.digest}.json`, Buffer.from(JSON.stringify(one)));
+  server.files.set(`/dav/ecoute/transcripts/${two.digest}.json`, Buffer.from(JSON.stringify(two)));
 
   for (const label of ['a', 'b']) {
     const dataDir = await temporaryDirectory(t);
@@ -405,7 +418,7 @@ test('a missing remote folder is created and MKCOL failure retries', async t => 
   server.faults.MKCOL = 1;
   await assert.rejects(client.syncTranscripts(), /MKCOL failed/);
   assert.deepEqual(await client.syncTranscripts(), { uploaded: 1, downloaded: 0, conflicts: 0 });
-  assert.equal(server.collections.has('/dav/ecoute-transcripts-v1/'), true);
+  assert.equal(server.collections.has('/dav/ecoute/transcripts/'), true);
 });
 
 test('malicious remote records are ignored or stored behind hashed local names', async t => {
@@ -414,7 +427,7 @@ test('malicious remote records are ignored or stored behind hashed local names',
   const dataDir = await temporaryDirectory(t);
   const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
   await settings(client, server);
-  const folder = '/dav/ecoute-transcripts-v1/';
+  const folder = '/dav/ecoute/transcripts/';
 
   server.files.set(`${folder}not-a-digest.json`, Buffer.from('{}'));
   const digestMismatch = record({ id: 'bad', text: 'bad', savedAt: '2026-01-01T00:00:00.000Z' });
@@ -475,4 +488,225 @@ test('cross-origin redirects are refused before credentials can be forwarded', a
   });
   await assert.rejects(client.testWebdav(), /cross-origin/);
   assert.equal(targetRequests, 0);
+});
+
+const FEED_URL = 'https://example.test/feed';
+const FEED_ADDED_AT = '2026-01-01T00:00:00.000Z';
+
+function checkinRecord(key, updatedAt, value = true) {
+  return { key, updatedAt, value };
+}
+
+function subscriptionRecord(updatedAt, value) {
+  return { key: FEED_URL, updatedAt, value };
+}
+
+function feedValue(name) {
+  return { name, addedAt: FEED_ADDED_AT };
+}
+
+function batchFiles(server, category) {
+  const prefix = `/dav/ecoute/${category}/`;
+  return [...server.files.keys()].filter(file => file.startsWith(prefix));
+}
+
+test('check-ins and subscriptions merge by key, keep tombstones and never resurrect', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const dirC = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  const clientC = createTranscriptLibrary({ dataDir: dirC, safeStorage: fakeSafeStorage() });
+  for (const client of [clientA, clientB, clientC]) await settings(client, server);
+
+  await clientA.saveTranscript({ id: 'ep-a', title: 'A', source: 'rss', text: 'alpha' });
+  const first = await clientA.syncTranscripts({
+    checkins: [checkinRecord('2026-01-01', 1000)],
+    subscriptions: [subscriptionRecord(1000, feedValue('Feed'))],
+  });
+  assert.deepEqual({ uploaded: first.uploaded, downloaded: first.downloaded, conflicts: first.conflicts },
+    { uploaded: 1, downloaded: 0, conflicts: 0 });
+  assert.deepEqual(first.activity, {
+    checkins: [{ key: '2026-01-01', updatedAt: 1000, value: true }],
+    subscriptions: [{ key: FEED_URL, updatedAt: 1000, value: feedValue('Feed') }],
+  });
+  // The existing local transcript uploads to the new folder, not the old one.
+  assert.equal(
+    [...server.files.keys()].some(file => file.startsWith('/dav/ecoute/transcripts/')),
+    true,
+  );
+  assert.equal(server.requests.some(line => line.includes('ecoute-transcripts-v1')), false);
+
+  // The application collection is created first, then each applicable
+  // subcollection, in order.
+  assert.deepEqual(server.mkcols, [
+    '/dav/ecoute/',
+    '/dav/ecoute/transcripts/',
+    '/dav/ecoute/checkins/',
+    '/dav/ecoute/subscriptions/',
+  ]);
+  assert.equal(server.collections.has('/dav/ecoute/'), true);
+
+  // A second device brings its own distinct check-in and pulls the first.
+  const second = await clientB.syncTranscripts({
+    checkins: [checkinRecord('2026-01-02', 1100)],
+    subscriptions: [],
+  });
+  assert.deepEqual(second.activity.checkins, [
+    { key: '2026-01-01', updatedAt: 1000, value: true },
+    { key: '2026-01-02', updatedAt: 1100, value: true },
+  ]);
+  assert.deepEqual(second.activity.subscriptions,
+    [{ key: FEED_URL, updatedAt: 1000, value: feedValue('Feed') }]);
+  assert.equal(second.downloaded, 1);
+
+  // Edit, then remove: tombstones are canonical merged records.
+  await clientB.syncTranscripts({
+    checkins: [], subscriptions: [subscriptionRecord(2000, feedValue('Renamed'))],
+  });
+  const removed = await clientB.syncTranscripts({
+    checkins: [], subscriptions: [subscriptionRecord(3000, null)],
+  });
+  assert.deepEqual(removed.activity.subscriptions,
+    [{ key: FEED_URL, updatedAt: 3000, value: null }]);
+  assert.equal(batchFiles(server, 'subscriptions').length, 3);
+  assert.equal(batchFiles(server, 'checkins').length, 2);
+
+  // An older offline copy cannot resurrect the removed subscription, and it
+  // does not write a redundant batch.
+  const stale = await clientA.syncTranscripts({
+    checkins: [checkinRecord('2026-01-01', 1000)],
+    subscriptions: [subscriptionRecord(1000, feedValue('Feed'))],
+  });
+  assert.deepEqual(stale.activity.subscriptions,
+    [{ key: FEED_URL, updatedAt: 3000, value: null }]);
+  assert.deepEqual(stale.activity.checkins, [
+    { key: '2026-01-01', updatedAt: 1000, value: true },
+    { key: '2026-01-02', updatedAt: 1100, value: true },
+  ]);
+  assert.equal(batchFiles(server, 'subscriptions').length, 3);
+  assert.equal(batchFiles(server, 'checkins').length, 2);
+
+  // Removing one check-in does not disturb the other.
+  const checkinRemoved = await clientB.syncTranscripts({
+    checkins: [checkinRecord('2026-01-01', 1000), checkinRecord('2026-01-02', 4000, null)],
+    subscriptions: [],
+  });
+  assert.deepEqual(checkinRemoved.activity.checkins, [
+    { key: '2026-01-01', updatedAt: 1000, value: true },
+    { key: '2026-01-02', updatedAt: 4000, value: null },
+  ]);
+
+  // A fresh device sees the tombstones, and keys that never existed stay absent.
+  const fresh = await clientC.syncTranscripts({ checkins: [], subscriptions: [] });
+  assert.deepEqual(fresh.activity, {
+    checkins: [
+      { key: '2026-01-01', updatedAt: 1000, value: true },
+      { key: '2026-01-02', updatedAt: 4000, value: null },
+    ],
+    subscriptions: [{ key: FEED_URL, updatedAt: 3000, value: null }],
+  });
+  assert.equal(fresh.uploaded, 0);
+  assert.equal(batchFiles(server, 'subscriptions').length, 3);
+  assert.equal(batchFiles(server, 'checkins').length, 3);
+
+  // The retired ecoute-transcripts-v1 layout was never requested.
+  assert.equal(server.requests.some(line => line.includes('ecoute-transcripts-v1')), false);
+});
+
+test('equal updatedAt picks the tombstone, then the canonical value order', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const dirC = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  const clientC = createTranscriptLibrary({ dataDir: dirC, safeStorage: fakeSafeStorage() });
+  for (const client of [clientA, clientB, clientC]) await settings(client, server);
+
+  await clientA.syncTranscripts({
+    checkins: [], subscriptions: [subscriptionRecord(5000, feedValue('Alpha'))],
+  });
+  const beta = await clientB.syncTranscripts({
+    checkins: [], subscriptions: [subscriptionRecord(5000, feedValue('Beta'))],
+  });
+  // Both records share updatedAt, so the canonical value's JSON string decides;
+  // "Beta" sorts after "Alpha".
+  assert.deepEqual(beta.activity.subscriptions,
+    [{ key: FEED_URL, updatedAt: 5000, value: feedValue('Beta') }]);
+  // The losing value is retained as its own immutable batch.
+  assert.equal(batchFiles(server, 'subscriptions').length, 2);
+
+  const tombstone = await clientA.syncTranscripts({
+    checkins: [], subscriptions: [subscriptionRecord(5000, null)],
+  });
+  assert.deepEqual(tombstone.activity.subscriptions,
+    [{ key: FEED_URL, updatedAt: 5000, value: null }]);
+
+  const fresh = await clientC.syncTranscripts({ checkins: [], subscriptions: [] });
+  assert.deepEqual(fresh.activity.subscriptions,
+    [{ key: FEED_URL, updatedAt: 5000, value: null }]);
+});
+
+test('the parsed batch cache is scoped to the configured account', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const checkinGets = () => server.requests
+    .filter(line => line.startsWith('GET /dav/ecoute/checkins/')).length;
+
+  await client.syncTranscripts({
+    checkins: [{ key: '2026-01-01', updatedAt: 1, value: true }],
+    subscriptions: [],
+  });
+  // The batch was just written, not downloaded.
+  assert.equal(checkinGets(), 0);
+
+  // The same account downloads once, then reuses the digest-verified batch.
+  await client.syncTranscripts({ checkins: [], subscriptions: [] });
+  assert.equal(checkinGets(), 1);
+  await client.syncTranscripts({ checkins: [], subscriptions: [] });
+  assert.equal(checkinGets(), 1);
+
+  // A different account on the same collection must not read from that cache.
+  await client.setWebdavSettings({ username: 'bob' });
+  await client.syncTranscripts({ checkins: [], subscriptions: [] });
+  assert.equal(checkinGets(), 2);
+});
+
+test('activity payloads are validated before any network access', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+
+  await assert.rejects(
+    client.syncTranscripts({
+      checkins: [{ key: '2026-13-01', updatedAt: 1, value: true }],
+      subscriptions: [],
+    }),
+    /valid date/,
+  );
+  await assert.rejects(
+    client.syncTranscripts({
+      checkins: [{ key: '2026-01-01', updatedAt: -1, value: true }],
+      subscriptions: [],
+    }),
+    /updatedAt/,
+  );
+  await assert.rejects(
+    client.syncTranscripts({
+      checkins: [],
+      subscriptions: [{
+        key: 'https://alice:pw@example.test/feed',
+        updatedAt: 1,
+        value: null,
+      }],
+    }),
+    /credentials/,
+  );
 });

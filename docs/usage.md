@@ -2,13 +2,19 @@
 
 ## Windows 客户端
 
-Windows x64 安装包自带 Vibe 转录引擎、FFmpeg 和约 60 MB 的多语 Whisper Base 模型。安装后即可在练习页试转录。可在应用内下载并切换到 Small（约 190 MB）或 Large v3 Turbo（约 574 MB）。模型下载完成后，转录在这台电脑上运行。
+将 Windows x64 便携版 `Ecoute-*-Portable.exe` 放在可写文件夹中，双击即可打开。首次运行会在 EXE 旁创建 `Ecoute-data` 保存订阅、打卡和字幕。移动程序时请一并移动这个文件夹。换电脑或 Windows 用户后，需要重新填写 WebDAV 密码。
+
+- 播客音频保存在 `Ecoute-data/episode-audio/`，已确认的转录文件保存在 `Ecoute-data/transcripts/`。下载的音频先用于转录和预览，确认保存字幕后才长期保留。
+
+便携版自带 Vibe 转录引擎、FFmpeg 和约 60 MB 的多语 Whisper Base 模型。可在应用内下载并切换到 Small（约 190 MB）或 Large v3 Turbo（约 574 MB）。模型下载完成后，转录在这台电脑上运行。
 
 - 在播客练习页点「生成字幕」，可以在保存前预览和逐段回听。确认后，字幕会保存在客户端，重开同一单集时自动读取。视频精听可选本机上与视频对应的音频文件转录。
-- 在「WebDAV 同步」填写已有的 WebDAV 文件夹 HTTPS 地址及账号。启用后，确认保存的逐字稿会同步到该文件夹。重装或换电脑时，在新客户端配置同一个文件夹并点击「立即同步」恢复字幕。凭据由 Windows 加密保存。
-- WebDAV 同步的是确认保存的字幕。远端数据放在 `ecoute-transcripts-v1` 子目录。
+- Windows 版会用本次下载的同一份播客音频进行转录和回听。保存新字幕后，这份音频也保存在当前设备。旧字幕或从 WebDAV 恢复的字幕可能对应另一版广告，可在当前设备重新生成以对齐时间轴。
+- 在「WebDAV 同步」填写已有的 WebDAV 父目录地址及账号，支持 `http://` 和 `https://`。应用会创建 `ecoute/`，并在里面创建 `transcripts/`、`checkins/` 和 `subscriptions/`。
+- WebDAV 双向同步确认保存的转录字幕、打卡记录和 RSS 订阅。启用后，保存字幕、打卡或修改订阅会触发后台同步。换设备时配置同一个父目录，再点「立即同步」。打卡按日期合并，订阅按 RSS 地址合并，取消打卡和退订也会同步。
+- 转录草稿是还在预览的生成字幕。关闭预览会丢弃草稿，点「确认保存」后才写入转录文件。播客音频和模型保存在本机。HTTP 连接以明文传输，密码在本机由 Windows 加密保存。
 
-从源码构建需要 Windows x64 和 Node.js 22 或更新版本。在项目目录运行 `npm install`，再运行 `npm run desktop:build`。安装包输出到 `dist/`。
+从源码构建需要 Windows x64 和 Node.js 22 或更新版本。在项目目录运行 `npm install`，再运行 `npm run desktop:build`。便携版 EXE 输出到 `dist/`。
 
 ## 启动网页版
 

@@ -293,7 +293,7 @@
         </button>
       </header>
       <p class="dialog__intro">
-        在这台电脑上生成带时间轴的字幕。生成结果先预览，只有点「确认保存」才会写入本机；已确认的字幕可以同步到 WebDAV。
+        在这台电脑上生成带时间轴的字幕。生成结果先作为本机草稿预览，未确认不会保存或同步；点「确认保存」后会写入本机，并可与打卡记录、RSS 订阅一起同步到 WebDAV。
       </p>
 
       <section class="desktop-settings__section" aria-labelledby="desktop-model-title">
@@ -310,10 +310,10 @@
       <section class="desktop-settings__section" aria-labelledby="desktop-webdav-title">
         <div class="desktop-settings__head">
           <h3 id="desktop-webdav-title">WebDAV 同步</h3>
-          <span class="desktop-settings__count" id="desktop-webdav-summary">同步只包含你确认保存的字幕。</span>
+          <span class="desktop-settings__count" id="desktop-webdav-summary">同步确认的字幕、打卡记录和 RSS 订阅。</span>
         </div>
         <p class="desktop-settings__note">
-          只同步你确认保存的转录字幕，不包含订阅、打卡或未确认的生成结果。换到另一台设备时，填写同一资料库地址即可恢复已经确认的转录记录。
+          应用会在填写的地址下创建 <code>ecoute/</code>，其中分为 <code>transcripts/</code>、<code>checkins/</code> 和 <code>subscriptions/</code>。打卡按日期、订阅按 RSS 地址合并；取消打卡和退订也会同步。
         </p>
 
         <div class="field">
@@ -325,9 +325,9 @@
             inputmode="url"
             autocomplete="url"
             spellcheck="false"
-            placeholder="https://example.com/remote.php/dav/files/me/ecoute/"
+            placeholder="https://example.com/remote.php/dav/files/me/"
           >
-          <p class="field__help">指向存放 écoute 转录资料的文件夹地址。留空则不会启用同步。</p>
+          <p class="field__help">填写 WebDAV 父目录地址，应用会在其中创建 ecoute 文件夹。支持 HTTP 和 HTTPS，HTTP 不加密传输。</p>
         </div>
 
         <div class="field-row">
@@ -358,7 +358,7 @@
           <input id="desktop-webdav-enabled" name="webdav-enabled" type="checkbox">
           <span>
             启用 WebDAV 同步
-            <span class="field__help">开启后，每次确认保存字幕都会在后台同步一次；失败会保留本机副本，可在这里重试。</span>
+            <span class="field__help">开启后，确认保存字幕、打卡或修改订阅都会在后台同步一次；失败会保留本机数据，可在这里重试。</span>
           </span>
         </label>
         <p class="field__help">
@@ -372,7 +372,7 @@
         </div>
         <p class="desktop-settings__feedback" id="desktop-webdav-feedback" role="status" aria-live="polite"></p>
         <p class="field__help">
-          「立即同步」会拉取其他设备已经确认的字幕，也可用来重试失败的上传；同步不会切换当前播放的节目。
+          「立即同步」会双向同步确认保存的字幕、打卡记录和 RSS 订阅，也可用来重试失败的上传；同步不会切换当前播放的节目。
         </p>
       </section>
 
