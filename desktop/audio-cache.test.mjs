@@ -88,7 +88,8 @@ test('capture keeps exact bytes, retain is stable, and a restart replays them', 
   t.after(() => cache.close());
 
   assert.deepEqual(Object.keys(cache).sort(), [
-    'bind', 'capture', 'close', 'discard', 'forTranscript', 'resolveRequest', 'retain',
+    'bind', 'capture', 'close', 'discard', 'forTranscript', 'inheritTranscript',
+    'resolveRequest', 'retain',
   ]);
 
   const draft = await cache.capture('https://cdn.example.test/episode.mp3', {});
@@ -326,6 +327,142 @@ test('same caption captures keep their own streams and replay the latest', async
   const replay = await restarted.forTranscript({ id: ID, text: TEXT });
   assert.deepEqual(await readFile((await restarted.resolveRequest(replay)).filePath), streams[1]);
   assert.equal(index, 2);
+});
+
+test('a French edit inherits the exact audio and keeps the live capability', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const bytes = audioBytes('the one exact stream');
+  const download = fakeDownload(async ({ destination }) => {
+    await writeFile(destination, bytes, { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  const draft = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(draft.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(draft.audioUrl, { id: ID, text: TEXT });
+
+  // A translation-only edit keeps the French-based key: the entry, the token
+  // and the bytes already belong to the edited record.
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT, revision: 'a' },
+    { id: ID, text: TEXT, revision: 'b' },
+  ), true);
+
+  const editedText = TEXT.replace('sujet', 'thème');
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT },
+    { id: ID, text: editedText },
+  ), true);
+
+  // The capability the editor was already playing from now serves the edit,
+  // and the bytes were inherited rather than downloaded again.
+  const replayUrl = await cache.forTranscript({ id: ID, text: editedText });
+  assert.equal(replayUrl, draft.audioUrl);
+  const replay = await cache.resolveRequest(replayUrl);
+  assert.deepEqual(await readFile(replay.filePath), bytes);
+  assert.equal(download.calls.length, 1);
+
+  // The previous French text still resolves to the same exact bytes.
+  const originalUrl = await cache.forTranscript({ id: ID, text: TEXT });
+  assert.match(originalUrl, /^\/desktop-audio\/[0-9a-f]{32}$/);
+  assert.deepEqual(await readFile((await cache.resolveRequest(originalUrl)).filePath), bytes);
+
+  const storedPath = replay.filePath;
+  await cache.close();
+
+  // Restart: both the edited and the original text replay with no download.
+  const restarted = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download during replay'); },
+  });
+  t.after(() => restarted.close());
+  const restartedUrl = await restarted.forTranscript({ id: ID, text: editedText });
+  assert.match(restartedUrl, /^\/desktop-audio\/[0-9a-f]{32}$/);
+  assert.deepEqual(await readFile((await restarted.resolveRequest(restartedUrl)).filePath), bytes);
+  assert.deepEqual(await readFile(storedPath), bytes, 'the inherited store entry is unchanged');
+  const restartedOriginal = await restarted.forTranscript({ id: ID, text: TEXT });
+  assert.deepEqual(await readFile((await restarted.resolveRequest(restartedOriginal)).filePath), bytes);
+});
+
+test('inherited audio never crosses transcripts and rebinds a colliding capture', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const streams = [audioBytes('first edition'), audioBytes('second edition, other ads')];
+  let index = 0;
+  const download = fakeDownload(async ({ destination }) => {
+    await writeFile(destination, streams[index++], { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  const first = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(first.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(first.audioUrl, { id: ID, text: TEXT });
+
+  // Same caption, different episode: never pair the exact bytes.
+  await assert.rejects(
+    cache.inheritTranscript({ id: ID, text: TEXT }, { id: `${ID}-other`, text: TEXT }),
+    /across transcripts/,
+  );
+  assert.equal(await cache.forTranscript({ id: `${ID}-other`, text: TEXT }), null);
+
+  // Nothing stored for the previous text: nothing to inherit.
+  assert.equal(await cache.inheritTranscript(
+    { id: `${ID}-unknown`, text: TEXT },
+    { id: `${ID}-unknown`, text: `${TEXT}Fin.` },
+  ), false);
+
+  // The edited text can already hold an older capture of the same episode with
+  // different ads. Its capability was already handed out, so it must keep its
+  // own bytes, but the edited revision is rebound to the previous exact stream.
+  const editedText = TEXT.replace('sujet', 'thème');
+  const second = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(second.audioUrl, { id: ID, text: editedText });
+  await cache.retain(second.audioUrl, { id: ID, text: editedText });
+  const issued = await cache.resolveRequest(second.audioUrl);
+  assert.deepEqual(await readFile(issued.filePath), streams[1]);
+
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT },
+    { id: ID, text: editedText },
+  ), true);
+
+  // A fresh lookup for the edited text now replays the previous revision's
+  // exact bytes, and the older capability still replays its own.
+  const rebound = await cache.forTranscript({ id: ID, text: editedText });
+  assert.deepEqual(await readFile((await cache.resolveRequest(rebound)).filePath), streams[0]);
+  assert.deepEqual(await readFile((await cache.resolveRequest(second.audioUrl)).filePath), streams[1]);
+  assert.deepEqual(await readFile((await cache.resolveRequest(first.audioUrl)).filePath), streams[0]);
+  assert.equal(download.calls.length, 2);
+
+  // The rebind is persisted, not only kept in memory.
+  await cache.close();
+  const restarted = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download during replay'); },
+  });
+  t.after(() => restarted.close());
+  const restartedEdited = await restarted.forTranscript({ id: ID, text: editedText });
+  assert.deepEqual(
+    await readFile((await restarted.resolveRequest(restartedEdited)).filePath),
+    streams[0],
+  );
+  // A store-only source (no live capability after the restart) also works.
+  const thirdText = `${TEXT}Fin.`;
+  assert.equal(await restarted.inheritTranscript(
+    { id: ID, text: TEXT }, { id: ID, text: thirdText },
+  ), true);
+  const third = await restarted.forTranscript({ id: ID, text: thirdText });
+  assert.deepEqual(await readFile((await restarted.resolveRequest(third)).filePath), streams[0]);
+  const restartedOriginal = await restarted.forTranscript({ id: ID, text: TEXT });
+  assert.deepEqual(
+    await readFile((await restarted.resolveRequest(restartedOriginal)).filePath),
+    streams[0],
+  );
 });
 
 test('generic binary downloads get a safe audio type and capabilities stay private', async t => {

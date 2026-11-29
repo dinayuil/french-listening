@@ -27,6 +27,18 @@
  * then digest) is made current locally and every losing revision is kept in
  * the local archive.
  *
+ * Two record versions share the same folder and digest scheme:
+ *   v1  French text only, exactly the historical payload shape.
+ *   v2  adds an optional `translation` ({blocks, needsReview}) which the digest
+ *       covers. French-only records stay v1 forever; a v2 record is only
+ *       produced when a bilingual payload exists. Both versions are read and
+ *       written, so WebDAV folders may hold a mix without migration.
+ *
+ * `revision` in the public shape is the opaque digest of the current record.
+ * It lets an editor prove it still holds the revision it opened: a manual
+ * update compares it against the stored record, blocks a stale write with a
+ * clear message and never overwrites a revision it did not see.
+ *
  * Check-ins and RSS subscriptions sync as immutable, content-addressed JSON
  * change batches. Records are matched by key (date or canonical feed URL); the
  * latest `updatedAt` wins, a tombstone (`null`) wins a tie, then the canonical
@@ -53,6 +65,7 @@ import { XMLParser } from 'fast-xml-parser';
 
 const SETTINGS_VERSION = 1;
 const RECORD_VERSION = 1;
+const RECORD_VERSION_TRANSLATION = 2;
 const ACTIVITY_VERSION = 1;
 const APP_FOLDER = 'french-listening/';
 const TRANSCRIPTS_FOLDER = 'transcripts/';
@@ -63,6 +76,9 @@ const MAX_TEXT_BYTES = 5 * 1024 * 1024;
 const MAX_TITLE_BYTES = 4096;
 const MAX_SOURCE_BYTES = 16 * 1024;
 const MAX_ID_BYTES = 512;
+const MAX_TRANSLATION_BLOCKS = 20000;
+const MAX_TRANSLATION_BLOCK_TEXT_BYTES = 8192;
+const MAX_TRANSLATION_TOTAL_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_XML_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_ENTRIES = 5000;
 const MAX_TOTAL_DOWNLOAD_BYTES = 64 * 1024 * 1024;
@@ -155,19 +171,103 @@ function validateIsoTimestamp(value, field = 'savedAt') {
   return value;
 }
 
-function recordPayload(record) {
-  return JSON.stringify({
-    v: RECORD_VERSION,
+// Text in a translation must be well-formed UTF-16, otherwise the canonical
+// digest would depend on how a lone surrogate is encoded on its way to disk.
+function isWellFormedText(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function assertTranslationText(value, field, maxBytes) {
+  if (typeof value !== 'string') throw new TypeError(`${field} must be a string.`);
+  if (byteLength(value) > maxBytes) throw new Error(`${field} is too long.`);
+  if (!isWellFormedText(value)) throw new Error(`${field} contains an unpaired surrogate.`);
+  return value;
+}
+
+// `null` marks an untimed block; a timed block needs finite, non-negative
+// seconds and must not end before it starts. -0 is folded into 0 so the
+// canonical payload is stable.
+function canonicalTranslationTime(value, field) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${field} must be null or finite non-negative seconds.`);
+  }
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function canonicalTranslationBlock(block, index) {
+  const field = `translation.blocks[${index}]`;
+  if (!block || typeof block !== 'object' || Array.isArray(block)) {
+    throw new TypeError(`${field} must be an object.`);
+  }
+  for (const key of Object.keys(block)) {
+    if (key !== 'start' && key !== 'end' && key !== 'text') {
+      throw new Error(`${field} has an unknown field.`);
+    }
+    if (block[key] === undefined) throw new Error(`${field} has an undefined field.`);
+  }
+  const start = canonicalTranslationTime(block.start, `${field}.start`);
+  const end = canonicalTranslationTime(block.end, `${field}.end`);
+  if ((start === null) !== (end === null)) {
+    throw new Error(`${field} must have both times or neither.`);
+  }
+  if (start !== null && end < start) throw new Error(`${field} ends before it starts.`);
+  const text = assertTranslationText(block.text, `${field}.text`, MAX_TRANSLATION_BLOCK_TEXT_BYTES);
+  return { start, end, text };
+}
+
+function canonicalTranslation(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('translation must be an object.');
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'blocks' && key !== 'needsReview') {
+      throw new Error('translation has an unknown field.');
+    }
+  }
+  if (!Array.isArray(value.blocks)) throw new TypeError('translation.blocks must be an array.');
+  if (value.blocks.length > MAX_TRANSLATION_BLOCKS) {
+    throw new Error('translation.blocks contains too many blocks.');
+  }
+  const needsReview = value.needsReview === undefined ? false : value.needsReview;
+  if (typeof needsReview !== 'boolean') {
+    throw new TypeError('translation.needsReview must be a boolean.');
+  }
+  let totalBytes = 0;
+  const blocks = value.blocks.map((block, index) => {
+    const canonical = canonicalTranslationBlock(block, index);
+    totalBytes += byteLength(canonical.text);
+    if (totalBytes > MAX_TRANSLATION_TOTAL_TEXT_BYTES) throw new Error('translation is too large.');
+    return canonical;
+  });
+  return { blocks, needsReview };
+}
+
+// The canonical payload is also the serialized record minus `digest`, and its
+// key order is fixed. A French-only record keeps the historical v1 bytes
+// exactly, so earlier digests, archives and WebDAV names stay valid.
+function canonicalPayload(record) {
+  const base = {
+    v: record.translation ? RECORD_VERSION_TRANSLATION : RECORD_VERSION,
     id: record.id,
     title: record.title,
     source: record.source,
     text: record.text,
-    savedAt: record.savedAt,
-  });
-}
-
-function recordDigest(record) {
-  return sha256(recordPayload(record));
+  };
+  if (record.translation) {
+    return { ...base, translation: record.translation, savedAt: record.savedAt };
+  }
+  return { ...base, savedAt: record.savedAt };
 }
 
 function makeRecord(input) {
@@ -175,21 +275,17 @@ function makeRecord(input) {
   const title = assertString(input.title ?? '', 'Transcript title', MAX_TITLE_BYTES);
   const source = assertString(input.source ?? '', 'Transcript source', MAX_SOURCE_BYTES);
   const text = assertString(input.text, 'Transcript text', MAX_TEXT_BYTES);
+  const translation = input.translation === undefined || input.translation === null
+    ? null
+    : canonicalTranslation(input.translation);
   const savedAt = validateIsoTimestamp(input.savedAt ?? new Date().toISOString());
-  const payload = { v: RECORD_VERSION, id, title, source, text, savedAt };
-  return { ...payload, digest: recordDigest(payload) };
+  const payload = { id, title, source, text, translation, savedAt };
+  const canonical = canonicalPayload(payload);
+  return { ...canonical, digest: sha256(JSON.stringify(canonical)) };
 }
 
 function serializeRecord(record) {
-  return JSON.stringify({
-    v: RECORD_VERSION,
-    id: record.id,
-    title: record.title,
-    source: record.source,
-    text: record.text,
-    savedAt: record.savedAt,
-    digest: record.digest,
-  });
+  return JSON.stringify({ ...canonicalPayload(record), digest: record.digest });
 }
 
 function parseRecord(raw) {
@@ -202,7 +298,9 @@ function parseRecord(raw) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new Error('The transcript record is not an object.');
   }
-  if (data.v !== RECORD_VERSION) throw new Error('Unsupported transcript record version.');
+  if (data.v !== RECORD_VERSION && data.v !== RECORD_VERSION_TRANSLATION) {
+    throw new Error('Unsupported transcript record version.');
+  }
   if (typeof data.digest !== 'string' || !/^[0-9a-f]{64}$/.test(data.digest)) {
     throw new Error('The transcript record has an invalid digest.');
   }
@@ -211,25 +309,67 @@ function parseRecord(raw) {
       throw new Error(`The transcript record has no valid ${field}.`);
     }
   }
+  const hasTranslation = Object.prototype.hasOwnProperty.call(data, 'translation');
+  if (data.v === RECORD_VERSION && hasTranslation) {
+    throw new Error('A version 1 transcript record must not contain a translation.');
+  }
+  if (data.v === RECORD_VERSION_TRANSLATION && (!hasTranslation || data.translation === null)) {
+    throw new Error('A version 2 transcript record has no translation.');
+  }
   const record = makeRecord({
     id: data.id,
     title: data.title,
     source: data.source,
     text: data.text,
+    translation: data.v === RECORD_VERSION_TRANSLATION ? data.translation : undefined,
     savedAt: data.savedAt,
   });
+  // `makeRecord` derives the version from the translation, so a mismatched
+  // version also fails here instead of round-tripping into another shape.
   if (record.digest !== data.digest) throw new Error('The transcript record digest does not match.');
   return record;
 }
 
-function publicRecord(record) {
+function cloneTranslation(translation) {
+  if (!translation) return null;
   return {
+    blocks: translation.blocks.map(block => ({ start: block.start, end: block.end, text: block.text })),
+    needsReview: translation.needsReview,
+  };
+}
+
+// Carrying a translation over a French edit marks it for review in one place,
+// so every caller reports the same status. An explicitly supplied translation
+// never goes through here and keeps its own needsReview value.
+function carriedTranslation(translation, frenchChanged) {
+  const carried = cloneTranslation(translation);
+  if (carried && frenchChanged) carried.needsReview = true;
+  return carried;
+}
+
+function publicRecord(record) {
+  const base = {
     id: record.id,
     title: record.title,
     source: record.source,
     text: record.text,
     savedAt: record.savedAt,
+    revision: record.digest,
   };
+  return record.translation ? { ...base, translation: cloneTranslation(record.translation) } : base;
+}
+
+// A manual edit must beat the revision it replaced in the sync winner order,
+// even when both happen inside the same millisecond or the clock moved back.
+function nextSavedAt(previousSavedAt) {
+  const now = Date.now();
+  const previous = typeof previousSavedAt === 'string' ? Date.parse(previousSavedAt) : Number.NaN;
+  const stamp = Number.isFinite(previous) && previous >= now ? previous + 1 : now;
+  return new Date(stamp).toISOString();
+}
+
+function sameTranslation(left, right) {
+  return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
 }
 
 function compareRecords(a, b) {
@@ -976,18 +1116,92 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new TypeError('saveTranscript expects an object.');
     }
+    const id = validateId(input.id);
     return runExclusive(async () => {
+      const previous = await readCurrentRecord(root, id).catch(() => null);
       const record = makeRecord({
-        id: input.id,
+        id,
         title: input.title,
         source: input.source,
         text: input.text,
-        savedAt: new Date().toISOString(),
+        translation: input.translation,
+        savedAt: nextSavedAt(previous?.savedAt),
       });
-      const previous = await readCurrentRecord(root, record.id).catch(() => null);
       if (previous && previous.digest !== record.digest) await archiveRecord(root, previous);
       await writeFileAtomic(currentPath(root, record.id), serializeRecord(record));
       return publicRecord(record);
+    });
+  }
+
+  // Manual edit of a confirmed record. `revision` is the opaque digest the
+  // editor opened, so a stale editor cannot silently replace a newer revision.
+  // Omitted `text`/`translation` keep the current field; `translation: null`
+  // removes it and turns the record back into a French-only v1 record.
+  async function updateTranscript(input, options) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError('updateTranscript expects an object.');
+    }
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+      throw new TypeError('updateTranscript options must be an object.');
+    }
+    const beforeWrite = options?.beforeWrite;
+    if (beforeWrite !== undefined && typeof beforeWrite !== 'function') {
+      throw new TypeError('beforeWrite must be a function.');
+    }
+    const id = validateId(input.id);
+    if (typeof input.revision !== 'string' || !/^[0-9a-f]{64}$/.test(input.revision)) {
+      throw new Error('修改字幕需要提供当前版本号（revision）。');
+    }
+    const has = key => Object.prototype.hasOwnProperty.call(input, key);
+    const hasText = has('text');
+    const hasTranslation = has('translation');
+    // Both fields may be omitted: that is a no-op that keeps the revision.
+    // Reject invalid payloads before the mutex and before touching disk.
+    const text = hasText ? assertString(input.text, 'Transcript text', MAX_TEXT_BYTES) : undefined;
+    if (hasText && !text.trim()) {
+      // Reading a historical v1 record with blank text still works; only a new
+      // manual edit must keep a real French transcript.
+      throw new Error('法语字幕不能为空。');
+    }
+    const translation = hasTranslation
+      ? (input.translation === null ? null : canonicalTranslation(input.translation))
+      : undefined;
+
+    return runExclusive(async () => {
+      const current = await readCurrentRecord(root, id);
+      if (!current) throw new Error('这段字幕还没有保存，无法修改。');
+      if (current.digest !== input.revision) {
+        throw new Error('这段字幕已被重新保存或同步更新，请重新打开后再修改。');
+      }
+
+      const nextText = hasText ? text : current.text;
+      // A carried translation was aligned to the previous French text, so a
+      // French edit flags it for review. A supplied translation keeps the
+      // reviewer's own needsReview value, including an explicit false.
+      const nextTranslation = hasTranslation
+        ? translation
+        : carriedTranslation(current.translation ?? null, nextText !== current.text);
+      if (nextText === current.text && sameTranslation(nextTranslation, current.translation ?? null)) {
+        // Nothing changed: keep the revision the caller already holds.
+        return publicRecord(current);
+      }
+
+      const record = makeRecord({
+        id: current.id,
+        title: current.title,
+        source: current.source,
+        text: nextText,
+        translation: nextTranslation,
+        savedAt: nextSavedAt(current.savedAt),
+      });
+      const previousPublic = publicRecord(current);
+      const nextPublic = publicRecord(record);
+      // The caller pairs side data (the exact audio) with the revision before
+      // it is committed; a throw here leaves the previous revision untouched.
+      if (beforeWrite) await beforeWrite(previousPublic, nextPublic);
+      await archiveRecord(root, current);
+      await writeFileAtomic(currentPath(root, record.id), serializeRecord(record));
+      return nextPublic;
     });
   }
 
@@ -1237,6 +1451,7 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
   return {
     getTranscript,
     saveTranscript,
+    updateTranscript,
     getWebdavSettings,
     setWebdavSettings,
     testWebdav,

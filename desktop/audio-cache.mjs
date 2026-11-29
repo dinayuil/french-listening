@@ -4,10 +4,16 @@
  * Nothing is retained before `retain`, and capture capabilities stay valid.
  * Store: store/<digest>/<version>/audio.<ext> + current.json commit marker.
  * Drafts: drafts/run-<hex>/<hex>.part.
+ *
+ * The digest is derived from the transcript id and its French text only, so a
+ * manual edit that changes the Chinese translation keeps the same audio. When
+ * the French text itself is edited, `inheritTranscript` carries the exact same
+ * bytes over to the edited text's digest (hardlink when the filesystem allows,
+ * copy otherwise) instead of downloading or retranscribing the episode.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 
 const PREFIX = '/desktop-audio/';
@@ -94,6 +100,20 @@ async function writeAtomic(file, contents) {
   const temporary = `${file}.${hex(6)}.tmp`;
   try { await writeExclusive(temporary, contents); await rename(temporary, file); }
   catch (error) { await rm(temporary, { force: true }).catch(() => undefined); throw error; }
+}
+// A second store version normally costs no extra space: hardlink the exact same
+// bytes. Filesystems without hardlinks (exFAT, some network shares) and
+// cross-device layouts fall back to a plain copy.
+async function linkOrCopy(source, destination) {
+  try {
+    await link(source, destination);
+    return;
+  } catch (error) {
+    const code = error?.code;
+    if (!['EPERM', 'EXDEV', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EACCES', 'EMLINK', 'EINVAL', 'UNKNOWN']
+      .includes(code)) throw error;
+  }
+  await copyFile(source, destination);
 }
 
 async function loadStored(storeRoot, key) {
@@ -209,6 +229,82 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
       return true;
     });
   }
+  /**
+   * Called from the transcript update path before a manual edit is committed.
+   * The audio of an edited transcript is the same recording, so the edited
+   * French text inherits the exact bytes instead of a new download. Audio is
+   * never carried between different transcript ids, and a capability already
+   * handed out keeps the bytes it was issued for.
+   */
+  async function inheritTranscript(previous, next) {
+    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) {
+      throw new TypeError('previous transcript is required.');
+    }
+    if (!next || typeof next !== 'object' || Array.isArray(next)) {
+      throw new TypeError('next transcript is required.');
+    }
+    if (previous.id !== next.id) throw new Error('Refusing to inherit audio across transcripts.');
+    const previousKey = transcriptKey(previous.id, previous.text);
+    const nextKey = transcriptKey(next.id, next.text);
+    // A translation-only edit keeps the French-based key, so the store entry,
+    // the retained mapping and every live capability already apply.
+    if (previousKey === nextKey) return true;
+    if (closed) return false;
+    return runExclusive(async () => {
+      if (closed) return false;
+      const sourceToken = retainedByKey.get(previousKey) ?? null;
+      const sourceEntry = sourceToken ? entries.get(sourceToken) ?? null : null;
+      let source = await loadStored(storeRoot, previousKey);
+      if (!source) {
+        // A confirmed record usually has a retained entry; a still-open draft
+        // is acceptable too because this runs as part of the save itself.
+        if (!sourceEntry || sourceEntry.key !== previousKey) {
+          // Nothing is known about the previous revision, so whatever exact
+          // entry the edited text already has stays authoritative.
+          return (await loadStored(storeRoot, nextKey)) !== null;
+        }
+        const info = await fileInfo(sourceEntry.filePath);
+        if (!info || info.size <= 0) return false;
+        source = {
+          filePath: sourceEntry.filePath,
+          contentType: sourceEntry.contentType,
+          size: info.size,
+          extension: sourceEntry.extension,
+        };
+      }
+      const keyRoot = join(storeRoot, nextKey), version = hex(12);
+      const versionRoot = join(keyRoot, version), fileName = `audio${source.extension}`;
+      const finalPath = join(versionRoot, fileName), temporary = join(versionRoot, `.audio.${hex(6)}.tmp`);
+      // The edited text may already hold an entry from an older capture of the
+      // same episode (other ads). Rebind the key to the previous revision's
+      // exact stream; the older version stays on disk, so a capability already
+      // handed out keeps serving the bytes it was issued for.
+      const staleToken = retainedByKey.get(nextKey) ?? null;
+      if (staleToken) retainedByKey.delete(nextKey);
+      try {
+        await mkdir(versionRoot, { recursive: true });
+        await linkOrCopy(source.filePath, temporary);
+        await rename(temporary, finalPath);
+        const copied = await open(finalPath, 'r+');
+        try { await copied.sync(); } finally { await copied.close(); }
+        await writeAtomic(join(keyRoot, 'current.json'), JSON.stringify({ v: 1, digest: nextKey,
+          version, file: fileName, contentType: source.contentType, size: source.size }));
+      } catch (error) {
+        await rm(temporary, { force: true }).catch(() => undefined);
+        await rm(versionRoot, { recursive: true, force: true }).catch(() => undefined);
+        throw error;
+      }
+      // Keep the capability the editor may already be playing from, so the same
+      // URL now belongs to the edited revision.
+      if (sourceEntry && sourceToken) {
+        if (retainedByKey.get(previousKey) === sourceToken) retainedByKey.delete(previousKey);
+        Object.assign(sourceEntry,
+          { filePath: finalPath, size: source.size, key: nextKey, retained: true });
+        retainedByKey.set(nextKey, sourceToken);
+      }
+      return true;
+    });
+  }
   async function forTranscript({ id, text } = {}) {
     if (closed) return null;
     const key = transcriptKey(id, text);
@@ -255,5 +351,5 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
       if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     });
   }
-  return { capture, bind, retain, forTranscript, discard, resolveRequest, close };
+  return { capture, bind, retain, inheritTranscript, forTranscript, discard, resolveRequest, close };
 }

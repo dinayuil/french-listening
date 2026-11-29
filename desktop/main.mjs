@@ -7,6 +7,7 @@ import { downloadPodcastAudio } from '../lib/podcasts.mjs';
 import { createEngine } from './engine.mjs';
 import { createEpisodeAudioCache } from './audio-cache.mjs';
 import { createTranscriptLibrary } from './library.mjs';
+import { createTranslation, translationParagraphs } from './translation.mjs';
 
 const hidden = process.argv.includes('--ecoute-hidden');
 const portableDir = app.isPackaged && process.platform === 'win32'
@@ -28,6 +29,8 @@ let server;
 let engine;
 let episodeAudio;
 let transcription;
+let translator;
+let translationJob;
 let closing = false;
 app.setName('Ecoute');
 
@@ -66,6 +69,20 @@ function registerDesktopHandlers(library) {
       if (record?.audioUrl) await episodeAudio.retain(record.audioUrl, record);
       return withMatchedAudio(await library.saveTranscript(record));
     },
+    updateTranscript: async (record) => withMatchedAudio(await library.updateTranscript(record, {
+      beforeWrite: (previous, next) => episodeAudio.inheritTranscript(previous, next),
+    })),
+    translationModels: () => translator.listModels(),
+    downloadTranslationModel: (id) => translator.downloadModel(id),
+    translationParagraphs: (input) => translationParagraphs(input),
+    translateTranscript,
+    cancelTranslation: async () => {
+      const running = translationJob;
+      if (!running) return false;
+      running.controller.abort();
+      await running.done;
+      return true;
+    },
     getWebdavSettings: () => library.getWebdavSettings(),
     setWebdavSettings: (settings) => library.setWebdavSettings(settings),
     testWebdav: () => library.testWebdav(),
@@ -89,9 +106,25 @@ async function withMatchedAudio(record) {
   return audioUrl ? { ...record, audioUrl } : record;
 }
 
+async function translateTranscript(input) {
+  if (translationJob) throw new Error('本机有一个字幕正在翻译。');
+  if (transcription) throw new Error('请等字幕转录完成后再翻译。');
+  const controller = new AbortController();
+  const finished = Promise.withResolvers();
+  translationJob = { controller, done: finished.promise };
+  try {
+    await engine.releaseModel();
+    return await translator.translate({ ...input, signal: controller.signal });
+  } finally {
+    translationJob = undefined;
+    finished.resolve();
+  }
+}
+
 async function transcribeEpisode(input) {
   if (!input || typeof input.modelId !== 'string') throw new Error('请选择转录模型。');
   if (transcription) throw new Error('本机有一个字幕正在生成。');
+  if (translationJob) throw new Error('请等字幕翻译完成后再转录。');
   const { modelId } = input;
   const controller = new AbortController();
   const finished = Promise.withResolvers();
@@ -140,6 +173,10 @@ async function start() {
     : fileURLToPath(new URL('../build/vibe/', import.meta.url));
   engine = createEngine({ dataDir, resourceDir });
   episodeAudio = createEpisodeAudioCache({ dataDir, downloadAudio: downloadPodcastAudio });
+  const translationResources = app.isPackaged
+    ? join(process.resourcesPath, 'translation')
+    : fileURLToPath(new URL('../build/translation/', import.meta.url));
+  translator = createTranslation({ dataDir, resourceDir: translationResources });
   registerDesktopHandlers(createTranscriptLibrary({ dataDir, safeStorage }));
   server = createListeningServer({ desktop: true, resolveDesktopAudio: pathname => episodeAudio.resolveRequest(pathname) });
   await new Promise((resolve, reject) => {
@@ -166,7 +203,10 @@ async function start() {
     },
   });
   window.removeMenu();
-  window.webContents.setAudioMuted(hidden);
+  if (hidden) {
+    window.webContents.setAudioMuted(true);
+    if (!window.webContents.isAudioMuted()) throw new Error('Could not mute the hidden test window.');
+  }
   window.webContents.session.setPermissionRequestHandler((_, __, callback) => callback(false));
   window.webContents.session.setPermissionCheckHandler(() => false);
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -199,11 +239,16 @@ if (!app.requestSingleInstanceLock()) {
     closing = true;
     const running = transcription;
     running?.controller.abort();
+    const translating = translationJob;
+    translating?.controller.abort();
     server?.close();
     server?.closeAllConnections();
     Promise.resolve(engine?.close())
       .catch(console.error)
       .then(() => running?.done)
+      .then(() => translator?.close())
+      .catch(console.error)
+      .then(() => translating?.done)
       .then(() => episodeAudio?.close())
       .catch(console.error)
       .finally(() => app.quit());

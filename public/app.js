@@ -12,8 +12,11 @@
     checkins: "ecoute.checkins.v1",
     preferences: "ecoute.preferences.v1",
     desktopModel: "ecoute.desktop.model.v1",
+    desktopTranslationModel: "ecoute.desktop.translation-model.v1",
     webdavActivity: "ecoute.webdav.activity.v1",
   };
+
+  const SUPPORTED_TRANSLATION_MODELS = new Set(["hymt-7b", "hymt-1.8b"]);
 
   const DEFAULT_SUBSCRIPTIONS = [
     {
@@ -117,6 +120,21 @@
         chooseFile: false,
       },
       preview: null,
+      bilingualModes: new Map(),
+      editorToken: 0,
+      editor: null,
+      translation: {
+        models: [],
+        modelsStatus: "idle",
+        modelsError: "",
+        modelsRequest: null,
+        selectedModelId: "",
+        downloadingModelId: "",
+        downloadError: "",
+        jobToken: 0,
+        status: "idle",
+        error: "",
+      },
       activity: {
         loaded: false,
         checkins: new Map(),
@@ -1348,6 +1366,11 @@
     return { format: "text", cues: [], paragraphs };
   }
 
+  function parseDesktopTranscriptText(rawText) {
+    const text = String(rawText || "");
+    return parseCaptionText(text, /-->|^\s*WEBVTT\b/i.test(text) ? "vtt" : "");
+  }
+
   function typeHintFromUrl(url) {
     if (typeof url !== "string") return "";
     if (/\.vtt(?:[?#]|$)/i.test(url)) return "vtt";
@@ -1915,6 +1938,92 @@
     return message.length > 280 ? `${message.slice(0, 277).trimEnd()}…` : message;
   }
 
+  function desktopCanUpdateTranscript() {
+    const api = desktopApi();
+    return Boolean(api && typeof api.updateTranscript === "function");
+  }
+
+  function sanitizeTranslationBlock(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const text = typeof raw.text === "string" ? raw.text.trim().slice(0, 20000) : "";
+    const startValue = raw.start === null || raw.start === undefined ? NaN : Number(raw.start);
+    const endValue = raw.end === null || raw.end === undefined ? NaN : Number(raw.end);
+    const timed =
+      Number.isFinite(startValue) &&
+      Number.isFinite(endValue) &&
+      startValue >= 0 &&
+      endValue >= startValue;
+    if (!text && timed) return null;
+    return {
+      start: timed ? startValue : null,
+      end: timed ? endValue : null,
+      text,
+    };
+  }
+
+  function sanitizeDesktopTranslation(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const source = Array.isArray(raw) ? raw : Array.isArray(raw.blocks) ? raw.blocks : [];
+    const blocks = source
+      .map(sanitizeTranslationBlock)
+      .filter(Boolean)
+      .slice(0, 4000);
+    if (!blocks.some((block) => block.text)) return null;
+    return {
+      blocks,
+      needsReview: raw.needsReview === true,
+    };
+  }
+
+  function sanitizeTranslationSourceBlock(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const text = typeof raw.text === "string" ? raw.text.trim() : "";
+    const startValue = raw.start === null || raw.start === undefined ? NaN : Number(raw.start);
+    const endValue = raw.end === null || raw.end === undefined ? NaN : Number(raw.end);
+    const timed =
+      Number.isFinite(startValue) &&
+      Number.isFinite(endValue) &&
+      startValue >= 0 &&
+      endValue >= startValue;
+    if (!timed && !text) return null;
+    return {
+      start: timed ? startValue : null,
+      end: timed ? endValue : null,
+      text,
+    };
+  }
+
+  function sanitizeTranslationModel(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = typeof raw.id === "string" ? raw.id.trim().slice(0, 80) : "";
+    if (!SUPPORTED_TRANSLATION_MODELS.has(id)) return null;
+    const size = Number(raw.sizeBytes);
+    return {
+      id,
+      name:
+        typeof raw.name === "string" && raw.name.trim()
+          ? raw.name.trim().slice(0, 160)
+          : id === "hymt-7b"
+            ? "Hy-MT2-7B"
+            : "Hy-MT2-1.8B",
+      sizeBytes: Number.isFinite(size) && size > 0 ? size : 0,
+      installed: raw.installed === true,
+    };
+  }
+
+  function formatModelSize(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric <= 0) return "";
+    if (numeric >= 1e9) return `${(numeric / 1e9).toFixed(2)} GB`;
+    if (numeric >= 1e6) return `${(numeric / 1e6).toFixed(0)} MB`;
+    return formatBytes(numeric);
+  }
+
+  function selectedTranslationModel() {
+    const translation = state.desktop.translation;
+    return translation.models.find((model) => model.id === translation.selectedModelId) || null;
+  }
+
   function cancelDesktopTranscription() {
     const api = window.ecouteDesktop;
     if (!api || typeof api.cancelTranscription !== "function") {
@@ -2038,6 +2147,139 @@
     }
   }
 
+  function setTranslationModels(rawModels) {
+    const translation = state.desktop.translation;
+    const list = Array.isArray(rawModels)
+      ? rawModels.map(sanitizeTranslationModel).filter(Boolean).slice(0, 12)
+      : [];
+    translation.models = list;
+    const stored = readJson(STORAGE.desktopTranslationModel, "");
+    const preferred = translation.selectedModelId || (typeof stored === "string" ? stored : "");
+    const installed = list.filter((model) => model.installed);
+    let chosen = list.find((model) => model.id === preferred) || null;
+    if (!chosen) {
+      if (installed.length === 1) {
+        chosen = installed[0];
+      } else {
+        chosen =
+          list.find((model) => model.id === "hymt-7b") ||
+          list.find((model) => model.id === "hymt-1.8b") ||
+          list[0] ||
+          null;
+      }
+    }
+    translation.selectedModelId = chosen ? chosen.id : "";
+    if (chosen) writeJson(STORAGE.desktopTranslationModel, chosen.id);
+  }
+
+  function translationModelsFromResponse(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (raw && Array.isArray(raw.models)) return raw.models;
+    if (raw && typeof raw === "object" && typeof raw.id === "string") return [raw];
+    return [];
+  }
+
+  function loadTranslationModels(options = {}) {
+    const api = desktopApi();
+    const translation = state.desktop.translation;
+    if (!api || typeof api.translationModels !== "function") {
+      translation.modelsStatus = "error";
+      translation.modelsError = "当前桌面版本还不支持中文翻译模型。";
+      refreshTranslationEditor();
+      return Promise.resolve();
+    }
+    if (translation.modelsRequest && options.force !== true) {
+      return translation.modelsRequest;
+    }
+    translation.modelsStatus = "loading";
+    translation.modelsError = "";
+    refreshTranslationEditor();
+
+    const request = Promise.resolve()
+      .then(() => api.translationModels())
+      .then((rawModels) => {
+        setTranslationModels(translationModelsFromResponse(rawModels));
+        translation.modelsStatus = "ready";
+        translation.modelsError = "";
+      })
+      .catch((error) => {
+        translation.modelsStatus = "error";
+        translation.modelsError = desktopErrorText(error, "无法读取翻译模型。");
+        console.warn("écoute: translation models failed", error);
+      })
+      .finally(() => {
+        translation.modelsRequest = null;
+        refreshTranslationEditor();
+      });
+
+    translation.modelsRequest = request;
+    return request;
+  }
+
+  function selectTranslationModel(modelId) {
+    const translation = state.desktop.translation;
+    const model = translation.models.find((item) => item.id === modelId);
+    if (!model || !SUPPORTED_TRANSLATION_MODELS.has(model.id)) return;
+    if (translation.selectedModelId === model.id) return;
+    translation.selectedModelId = model.id;
+    translation.downloadError = "";
+    writeJson(STORAGE.desktopTranslationModel, model.id);
+  }
+
+  async function downloadTranslationModel(modelId) {
+    const api = desktopApi();
+    const translation = state.desktop.translation;
+    const model = translation.models.find((item) => item.id === modelId);
+    if (
+      !api ||
+      typeof api.downloadTranslationModel !== "function" ||
+      !model ||
+      translation.downloadingModelId
+    ) {
+      return;
+    }
+    translation.downloadingModelId = model.id;
+    translation.downloadError = "";
+    refreshTranslationEditor();
+    try {
+      const raw = await api.downloadTranslationModel(model.id);
+      const returned = translationModelsFromResponse(raw)
+        .map(sanitizeTranslationModel)
+        .filter(Boolean);
+      if (returned.length) setTranslationModels(returned);
+      if (typeof api.translationModels === "function") {
+        try {
+          const refreshed = await api.translationModels();
+          setTranslationModels(translationModelsFromResponse(refreshed));
+        } catch (error) {
+          console.warn("écoute: translation model refresh failed", error);
+        }
+      }
+      if (!translation.models.some((item) => item.id === model.id && item.installed)) {
+        const index = translation.models.findIndex((item) => item.id === model.id);
+        if (index >= 0) translation.models[index] = { ...translation.models[index], installed: true };
+        else translation.models.push({ ...model, installed: true });
+      }
+      translation.selectedModelId = model.id;
+      translation.modelsStatus = "ready";
+      translation.modelsError = "";
+      writeJson(STORAGE.desktopTranslationModel, model.id);
+      showToast(`翻译模型「${model.name}」已下载，可以生成中文了。`, { duration: 5000 });
+    } catch (error) {
+      translation.downloadError = desktopErrorText(error, "翻译模型下载没有完成，请稍后再试。");
+      showToast(translation.downloadError, { tone: "error", duration: 6500 });
+      console.warn("écoute: translation model download failed", error);
+    } finally {
+      translation.downloadingModelId = "";
+      refreshTranslationEditor();
+    }
+  }
+
+  function translationModelNote(model) {
+    if (model.id === "hymt-7b") return "翻译质量更好，适合这台电脑。";
+    return "体积更小，低资源设备也能运行。";
+  }
+
   function sanitizeSavedDesktopTranscript(raw, fallback = {}) {
     if (!raw || typeof raw !== "object") return null;
     const text =
@@ -2054,8 +2296,23 @@
           ? fallback.id
           : "";
     if (!id) return null;
+    const fallbackTranslation =
+      fallback && fallback.translation
+        ? sanitizeDesktopTranslation(fallback.translation)
+        : null;
+    const translation =
+      raw.translation === undefined
+        ? fallbackTranslation
+        : sanitizeDesktopTranslation(raw.translation);
+    const revision =
+      typeof raw.revision === "string" && raw.revision.trim()
+        ? raw.revision.trim().slice(0, 200)
+        : typeof fallback.revision === "string"
+          ? fallback.revision.trim().slice(0, 200)
+          : "";
     return {
       id,
+      revision,
       title:
         typeof raw.title === "string" && raw.title.trim()
           ? raw.title.trim().slice(0, 200)
@@ -2072,6 +2329,7 @@
         trustedDesktopAudioUrl(raw.audioUrl) ||
         trustedDesktopAudioUrl(fallback.audioUrl),
       text,
+      translation,
       savedAt:
         typeof raw.savedAt === "string" && parseDate(raw.savedAt)
           ? raw.savedAt
@@ -2086,7 +2344,7 @@
     if (state.captions[practice.key]) return false;
     let parsed;
     try {
-      parsed = parseCaptionText(saved.text, "vtt");
+      parsed = parseDesktopTranscriptText(saved.text);
     } catch (error) {
       console.warn("écoute: saved desktop transcript unreadable", error);
       return false;
@@ -2105,6 +2363,8 @@
     record.importedAt = saved.savedAt || null;
     record.desktopId = saved.id;
     record.desktopSavedAt = saved.savedAt || null;
+    record.desktopRevision = saved.revision || "";
+    record.translation = saved.translation || null;
     record.audioUrl = trustedDesktopAudioUrl(saved.audioUrl);
     record.transcriptUrl = null;
     record.language = parsed.cues.length ? "fr" : "";
@@ -2493,6 +2753,1740 @@
     }
   }
 
+  /* ------------------------------------------------------------------
+     Saved desktop transcript: bilingual reading and correction
+     ------------------------------------------------------------------ */
+
+  function cloneTranslationBlocks(blocks) {
+    return (Array.isArray(blocks) ? blocks : []).map((block) => ({
+      start: block.start === null || block.start === undefined ? null : Number(block.start),
+      end: block.end === null || block.end === undefined ? null : Number(block.end),
+      text: typeof block.text === "string" ? block.text : "",
+    }));
+  }
+
+  function cloneDesktopTranslation(translation) {
+    if (!translation || !Array.isArray(translation.blocks) || !translation.blocks.length) {
+      return null;
+    }
+    return {
+      blocks: cloneTranslationBlocks(translation.blocks),
+      needsReview: translation.needsReview === true,
+    };
+  }
+
+  function desktopBilingualMode(record) {
+    if (!record || !record.translation || !record.translation.blocks.length) return "french";
+    const id = record.desktopId || "";
+    return state.desktop.bilingualModes.get(id) === "french" ? "french" : "bilingual";
+  }
+
+  function setDesktopTranscriptView(view) {
+    const record = state.transcriptRecords.get(state.active.key);
+    if (!record || record.status !== "ready" || record.source !== "desktop") return;
+    if (view === "bilingual" && !record.translation) {
+      void openTranscriptEditor({ focus: "translation" });
+      return;
+    }
+    const id = record.desktopId || desktopIdForPractice(state.active);
+    if (!id) return;
+    state.desktop.bilingualModes.set(id, view === "french" ? "french" : "bilingual");
+    refreshTranscriptPanel();
+  }
+
+  function formatVttTimestamp(value) {
+    const numeric = Number(value);
+    const milliseconds = Math.max(0, Math.round((Number.isFinite(numeric) ? numeric : 0) * 1000));
+    const hours = Math.floor(milliseconds / 3600000);
+    const minutes = Math.floor((milliseconds % 3600000) / 60000);
+    const seconds = Math.floor((milliseconds % 60000) / 1000);
+    const millis = milliseconds % 1000;
+    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+  }
+
+  function cleanEditorCueText(value) {
+    return String(value || "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/-->/g, "→")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{2,}/g, "\n")
+      .trim();
+  }
+
+  function serializeEditorCues(cues) {
+    const blocks = cues
+      .map((cue) => {
+        const text = cleanEditorCueText(cue.text);
+        if (!text) return "";
+        return `${formatVttTimestamp(cue.start)} --> ${formatVttTimestamp(cue.end)}\n${text}`;
+      })
+      .filter(Boolean);
+    return blocks.length ? `WEBVTT\n\n${blocks.join("\n\n")}\n` : "";
+  }
+
+  function serializeEditorText(editor) {
+    if (!editor) return "";
+    if (editor.cues.length) return serializeEditorCues(editor.cues);
+    return editor.paragraphs
+      .map((paragraph) => String(paragraph || "").trim())
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  function editorFrenchSignature(editor) {
+    if (!editor) return "";
+    return JSON.stringify({
+      cues: editor.cues.map((cue) => [
+        Math.round(Number(cue.start) * 1000),
+        Math.round(Number(cue.end) * 1000),
+        String(cue.text || "").trim(),
+      ]),
+      paragraphs: editor.paragraphs.map((paragraph) => String(paragraph || "").trim()),
+    });
+  }
+
+  function translationSignature(translation) {
+    if (!translation || !Array.isArray(translation.blocks) || !translation.blocks.length) {
+      return "";
+    }
+    return JSON.stringify({
+      needsReview: translation.needsReview === true,
+      blocks: translation.blocks.map((block) => [
+        block.start === null || block.start === undefined
+          ? null
+          : Math.round(Number(block.start) * 1000),
+        block.end === null || block.end === undefined ? null : Math.round(Number(block.end) * 1000),
+        String(block.text || "").trim(),
+      ]),
+    });
+  }
+
+  function translationBlockRangeLabel(block) {
+    if (!block || block.start === null || block.end === null) return "无时间轴";
+    return `${formatTime(block.start)}–${formatTime(block.end)}`;
+  }
+
+  function groupCuesByTranslationBlocks(cues, blocks) {
+    const groups = [];
+    if (!Array.isArray(blocks) || !blocks.length) return groups;
+    if (!Array.isArray(cues) || !cues.length) {
+      return blocks.map((block, blockIndex) => ({
+        block,
+        blockIndex,
+        cueItems: [],
+        sharedItems: [],
+        sourceItems: [],
+      }));
+    }
+    let cursor = 0;
+    const epsilon = 0.001;
+    for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+      const block = blocks[blockIndex];
+      if (block.start === null || block.end === null) {
+        groups.push({
+          block,
+          blockIndex,
+          cueItems: [],
+          sharedItems: [],
+          sourceItems: [],
+        });
+        continue;
+      }
+      if (cursor < cues.length && cues[cursor].start < block.start - 0.02) {
+        const orphanItems = [];
+        while (cursor < cues.length && cues[cursor].start < block.start - 0.02) {
+          orphanItems.push({ cue: cues[cursor], index: cursor });
+          cursor += 1;
+        }
+        if (orphanItems.length) {
+          groups.push({
+            block: null,
+            blockIndex: -1,
+            cueItems: orphanItems,
+            sharedItems: [],
+            sourceItems: orphanItems,
+          });
+        }
+      }
+      // Two Chinese segments can share one French cue when the cue contains
+      // more than one speaker turn. Show that cue as read-only context under
+      // each segment, while the first occurrence keeps the real .cue button
+      // so the cue list still has exactly one indexed button per cue.
+      const sharedItems = [];
+      for (let index = 0; index < cursor; index += 1) {
+        const cue = cues[index];
+        if (cue.start < block.end - epsilon && cue.end > block.start + 0.02) {
+          sharedItems.push({ cue, index });
+        }
+      }
+      const cueItems = [];
+      while (cursor < cues.length && cues[cursor].start < block.end - epsilon) {
+        cueItems.push({ cue: cues[cursor], index: cursor });
+        cursor += 1;
+      }
+      const sourceByIndex = new Map();
+      for (const item of [...sharedItems, ...cueItems]) sourceByIndex.set(item.index, item);
+      groups.push({
+        block,
+        blockIndex,
+        cueItems,
+        sharedItems,
+        sourceItems: [...sourceByIndex.values()].sort((a, b) => a.index - b.index),
+      });
+    }
+    if (cursor < cues.length) {
+      const orphanItems = [];
+      while (cursor < cues.length) {
+        orphanItems.push({ cue: cues[cursor], index: cursor });
+        cursor += 1;
+      }
+      groups.push({
+        block: null,
+        blockIndex: -1,
+        cueItems: orphanItems,
+        sharedItems: [],
+        sourceItems: orphanItems,
+      });
+    }
+    return groups;
+  }
+
+  async function requestTranslationSourceBlocks(editor) {
+    const api = desktopApi();
+    if (!api || typeof api.translationParagraphs !== "function") {
+      throw new Error("当前桌面版本还不能按段落拆分手动中文。请更新桌面应用后再试。");
+    }
+    const cues = editor.cues.map((cue) => ({
+      start: cue.start,
+      end: cue.end,
+      text: String(cue.text || "").trim(),
+    }));
+    const paragraphs = editor.paragraphs.map((paragraph) => String(paragraph || "").trim());
+    const raw = await api.translationParagraphs({ cues, paragraphs });
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && Array.isArray(raw.blocks)
+        ? raw.blocks
+        : raw && Array.isArray(raw.paragraphs)
+          ? raw.paragraphs
+          : [];
+    const blocks = list.map(sanitizeTranslationSourceBlock).filter(Boolean).slice(0, 4000);
+    if (!blocks.length) throw new Error("没有找到可填写中文的法语段落。");
+    return blocks;
+  }
+
+  function firstEmptyFrenchField(editor) {
+    if (!editor) return null;
+    for (let index = 0; index < editor.cues.length; index += 1) {
+      if (!String(editor.cues[index].text || "").trim()) {
+        return { kind: "cue", index };
+      }
+    }
+    for (let index = 0; index < editor.paragraphs.length; index += 1) {
+      if (!String(editor.paragraphs[index] || "").trim()) {
+        return { kind: "paragraph", index };
+      }
+    }
+    return null;
+  }
+
+  function translationFilledCount(translation) {
+    if (!translation || !Array.isArray(translation.blocks)) return 0;
+    return translation.blocks.filter((block) => String(block.text || "").trim()).length;
+  }
+
+  function editorReviewAffordance(editor) {
+    if (!editor || !editor.translation) {
+      return { show: false, badge: "未添加", isReview: false };
+    }
+    const blocks = editor.translation.blocks;
+    const filled = translationFilledCount(editor.translation);
+    const currentSignature = editorFrenchSignature(editor);
+    const reviewedForCurrent = Boolean(
+      editor.translationFreshSignature &&
+        editor.translationFreshSignature === currentSignature,
+    );
+    const show = Boolean(
+      editor.translation.needsReview === true ||
+        (currentSignature !== editor.originalFrenchSignature && !reviewedForCurrent),
+    );
+    return {
+      show,
+      badge: editor.translation.needsReview
+        ? "待复核"
+        : filled === 0
+          ? "待填写"
+          : filled < blocks.length
+            ? `已填 ${filled}/${blocks.length}`
+            : "已保存",
+      isReview: editor.translation.needsReview === true,
+    };
+  }
+
+  function matchingSourceBlock(block, source) {
+    const blockTimed = block.start !== null && block.end !== null;
+    const sourceTimed = source.start !== null && source.end !== null;
+    if (blockTimed !== sourceTimed) return false;
+    if (!blockTimed) return false;
+    return (
+      Math.round(block.start * 1000) === Math.round(source.start * 1000) &&
+      Math.round(block.end * 1000) === Math.round(source.end * 1000)
+    );
+  }
+
+  function mergeTranslationSourceRanges(editor, sourceBlocks) {
+    const persisted = editor.translation ? editor.translation.blocks.map((block) => ({ ...block })) : [];
+    const used = new Set();
+    const merged = [];
+    const untimedSources = sourceBlocks.every((block) => block.start === null);
+
+    if (untimedSources) {
+      if (persisted.length === sourceBlocks.length) {
+        sourceBlocks.forEach((source, index) => {
+          merged.push({ start: null, end: null, text: persisted[index].text || "" });
+        });
+        return merged;
+      }
+      // Untimed paragraphs carry no timestamp to match on. Keep the saved
+      // order and add blank ranges after it; never guess that an empty field
+      // belongs to a particular paragraph.
+      persisted.forEach((block) => merged.push(block));
+      for (let index = persisted.length; index < sourceBlocks.length; index += 1) {
+        merged.push({ start: null, end: null, text: "" });
+      }
+      return merged;
+    }
+
+    sourceBlocks.forEach((source) => {
+      const matchIndex = persisted.findIndex(
+        (block, index) => !used.has(index) && matchingSourceBlock(block, source),
+      );
+      if (matchIndex >= 0) {
+        used.add(matchIndex);
+        merged.push({
+          start: source.start,
+          end: source.end,
+          text: persisted[matchIndex].text || "",
+        });
+      } else {
+        merged.push({ start: source.start, end: source.end, text: "" });
+      }
+    });
+    persisted.forEach((block, index) => {
+      if (!used.has(index)) merged.push(block);
+    });
+    return merged;
+  }
+
+  async function fillEditorSourceRanges(editor) {
+    if (!editor || editor.translation) return;
+    const sourceBlocks = await requestTranslationSourceBlocks(editor);
+    if (!state.desktop.editor || state.desktop.editor !== editor) return;
+    syncEditorFromDom();
+    const signature = editorFrenchSignature(editor);
+    editor.translation = {
+      blocks: sourceBlocks.map((block) => ({
+        start: block.start === undefined ? null : block.start,
+        end: block.end === undefined ? null : block.end,
+        text: "",
+      })),
+      needsReview: false,
+    };
+    editor.translationFreshSignature = signature;
+    editor.sourceRangesLoaded = true;
+  }
+
+  async function loadEditorSourceRanges(editor) {
+    if (
+      !editor ||
+      editor.loading ||
+      editor.translating ||
+      editor.saving ||
+      !editor.translation ||
+      editor.sourceRangesLoaded ||
+      editor.sourceRangesLoading
+    ) {
+      return;
+    }
+    editor.sourceRangesLoading = true;
+    editor.translationRangesError = "";
+    try {
+      const sourceBlocks = await requestTranslationSourceBlocks(editor);
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      if (editor.translating || editor.saving) {
+        editor.sourceRangesLoading = false;
+        return;
+      }
+      syncEditorFromDom();
+      editor.sourceRangesLoaded = true;
+      editor.sourceRangesLoading = false;
+      editor.translation = {
+        blocks: mergeTranslationSourceRanges(editor, sourceBlocks),
+        needsReview: editor.translation.needsReview === true,
+      };
+      renderEditor();
+    } catch (error) {
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      editor.sourceRangesLoading = false;
+      editor.translationRangesError = desktopErrorText(
+        error,
+        "暂时无法读取空白段落，但已保存的中文仍然可以修改。",
+      );
+      renderEditor();
+    }
+  }
+
+
+  function editorFieldNode(kind, index) {
+    if (!dom.desktopEditorBody) return null;
+    const selector =
+      kind === "translation"
+        ? `[data-editor-field="translation"][data-index="${escapeSelectorValue(index)}"]`
+        : `[data-editor-field="${kind}"][data-index="${escapeSelectorValue(index)}"]`;
+    return $(selector, dom.desktopEditorBody);
+  }
+
+  function focusEditorField(kind, index) {
+    const node = editorFieldNode(kind, index);
+    if (!node) return;
+    try {
+      node.scrollIntoView({
+        block: "center",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+    } catch {
+      /* noop */
+    }
+    try {
+      node.focus({ preventScroll: true });
+    } catch {
+      node.focus();
+    }
+  }
+
+  function clearEditorError() {
+    if (!dom.desktopEditorError) return;
+    dom.desktopEditorError.hidden = true;
+    dom.desktopEditorError.textContent = "";
+    for (const node of $all("[aria-invalid='true']", dom.desktopEditorBody)) {
+      node.removeAttribute("aria-invalid");
+    }
+  }
+
+  function showEditorError(message, fieldKind = "", fieldIndex = -1) {
+    if (!dom.desktopEditorError) return;
+    dom.desktopEditorError.textContent = message;
+    dom.desktopEditorError.hidden = false;
+    if (fieldKind) {
+      const field = editorFieldNode(fieldKind, fieldIndex);
+      if (field) {
+        field.setAttribute("aria-invalid", "true");
+        focusEditorField(fieldKind, fieldIndex);
+      }
+    }
+  }
+
+  function isStaleRevisionError(error) {
+    if (!error) return false;
+    if (error.conflict === true || error.stale === true) return true;
+    const text = [error.code, error.type, error.name, error.message]
+      .filter((value) => value !== undefined && value !== null)
+      .join(" ");
+    return /revision|digest|conflict|stale|precondition|412|409|版本|冲突|已更新|同步更新|重新保存|请重新打开后再修改|覆盖/i.test(
+      text,
+    );
+  }
+
+  function buildEditorFrenchSection(editor) {
+    const section = h(
+      "section",
+      { class: "editor-section", id: "desktop-editor-french-section" },
+      h(
+        "div",
+        { class: "editor-section__head" },
+        h("h3", { text: "法语字幕" }),
+        h("span", {
+          class: "editor-section__count",
+          text: editor.cues.length ? `${editor.cues.length} 句` : `${editor.paragraphs.length} 段`,
+        }),
+      ),
+      h("p", {
+        class: "editor-hint",
+        text: "直接修改文字即可，时间轴不会改变。点时间可以跳到音频或视频的对应位置。",
+      }),
+    );
+
+    if (editor.cues.length) {
+      const list = h("div", { class: "editor-cue-list" });
+      editor.cues.forEach((cue, index) => {
+        list.appendChild(
+          h(
+            "div",
+            { class: "editor-cue" },
+            h(
+              "button",
+              {
+                class: "editor-time",
+                type: "button",
+                "data-editor-seek": String(cue.start),
+                title: `跳到 ${formatTime(cue.start)}`,
+              },
+              formatTime(cue.start),
+            ),
+            h(
+              "textarea",
+              {
+                class: "editor-textarea",
+                rows: "2",
+                lang: "fr",
+                spellcheck: "false",
+                "data-editor-field": "cue",
+                "data-index": String(index),
+                "aria-label": `第 ${index + 1} 句法语`,
+              },
+              cue.text,
+            ),
+          ),
+        );
+      });
+      section.appendChild(list);
+    } else {
+      const list = h("div", { class: "editor-cue-list" });
+      editor.paragraphs.forEach((paragraph, index) => {
+        list.appendChild(
+          h(
+            "div",
+            { class: "editor-cue editor-cue--paragraph" },
+            h("span", {
+              class: "editor-time editor-time--static",
+              text: String(index + 1).padStart(2, "0"),
+            }),
+            h(
+              "textarea",
+              {
+                class: "editor-textarea",
+                rows: "3",
+                lang: "fr",
+                spellcheck: "false",
+                "data-editor-field": "paragraph",
+                "data-index": String(index),
+                "aria-label": `第 ${index + 1} 段法语`,
+              },
+              paragraph,
+            ),
+          ),
+        );
+      });
+      section.appendChild(list);
+    }
+    return section;
+  }
+
+  function buildEditorTranslationTools(editor) {
+    const translation = state.desktop.translation;
+    const model = selectedTranslationModel();
+    const installedModels = translation.models.filter((item) => item.installed);
+    const onlyLightInstalled =
+      installedModels.length === 1 && installedModels[0].id === "hymt-1.8b";
+    const downloading = translation.downloadingModelId === (model && model.id);
+    const controls = h("div", { class: "editor-model" });
+
+    controls.appendChild(
+      h(
+        "div",
+        { class: "editor-model__head" },
+        h("span", { class: "editor-model__label", text: "翻译模型" }),
+        model && model.installed
+          ? h("span", { class: "editor-model__ready" }, icon("check"), "已下载")
+          : model
+            ? h("span", { class: "editor-model__pending", text: "需要下载" })
+            : null,
+      ),
+    );
+
+    if (translation.modelsStatus === "loading" && !translation.models.length) {
+      controls.appendChild(
+        h(
+          "p",
+          { class: "editor-model__status", role: "status" },
+          h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+          "正在读取翻译模型…",
+        ),
+      );
+    } else if (translation.modelsStatus === "error" && !translation.models.length) {
+      controls.appendChild(
+        h(
+          "div",
+          { class: "editor-model__error", role: "alert" },
+          h("p", { text: translation.modelsError || "无法读取翻译模型。" }),
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-editor-action": "retry-models",
+            },
+            "重试",
+          ),
+        ),
+      );
+    } else if (!translation.models.length) {
+      controls.appendChild(
+        h("p", {
+          class: "editor-model__status",
+          text: "当前桌面版本没有可用的翻译模型。仍然可以手动填写中文。",
+        }),
+      );
+    } else {
+      const select = h(
+        "select",
+        {
+          class: "editor-select",
+          "data-editor-translation-model": true,
+          "aria-label": "中文翻译模型",
+          disabled: Boolean(translation.downloadingModelId) || editor.translating,
+        },
+        translation.models.map((item) =>
+          h(
+            "option",
+            {
+              value: item.id,
+              selected: item.id === translation.selectedModelId || undefined,
+              text: `${item.name}${item.installed ? "" : " · 需下载"}`,
+            },
+          ),
+        ),
+      );
+      controls.appendChild(select);
+      if (model) {
+        const size = formatModelSize(model.sizeBytes);
+        controls.appendChild(
+          h(
+            "p",
+            { class: "editor-model__detail" },
+            model.id === "hymt-7b" && !onlyLightInstalled
+              ? h("span", { class: "editor-model__badge", text: "推荐" })
+              : null,
+            h("span", {
+              text: `${translationModelNote(model)}${size ? ` 文件约 ${size}。` : ""}`,
+            }),
+          ),
+        );
+        if (!model.installed) {
+          controls.appendChild(
+            h(
+              "button",
+              {
+                class: "button button--small editor-download",
+                type: "button",
+                "data-editor-action": "download-model",
+                "data-id": model.id,
+                disabled: Boolean(translation.downloadingModelId) || editor.translating,
+              },
+              icon("download"),
+              downloading ? "正在下载…" : `下载翻译模型${size ? ` · ${size}` : ""}`,
+            ),
+          );
+          controls.appendChild(
+            h("p", {
+              class: "editor-model__hint",
+              text: "模型只在这台电脑上运行，首次使用时才需要下载；下载期间可以继续使用其他功能。",
+            }),
+          );
+        }
+      }
+    }
+
+    if (translation.downloadError) {
+      controls.appendChild(
+        h("p", { class: "editor-model__download-error", role: "alert" }, translation.downloadError),
+      );
+    }
+
+    const canGenerate = Boolean(
+      model &&
+        model.installed &&
+        !translation.downloadingModelId &&
+        !editor.translating &&
+        !editor.saving &&
+        !editor.manualBusy,
+    );
+    controls.appendChild(
+      h(
+        "div",
+        { class: "editor-model__actions" },
+        h(
+          "button",
+          {
+            class: "button button--primary button--small",
+            type: "button",
+            "data-editor-action": "generate",
+            disabled: !canGenerate,
+            title: !model
+              ? "先选择或下载一个翻译模型"
+              : !model.installed
+                ? "先下载选中的翻译模型"
+                : editor.translation
+                  ? "再次生成会替换当前中文草稿，保存后才生效"
+                  : "在本机生成中文草稿，生成后仍需保存",
+          },
+          icon("translate"),
+          "生成中文",
+        ),
+        !editor.translation
+          ? h(
+              "button",
+              {
+                class: "button button--small",
+                type: "button",
+                "data-editor-action": "manual",
+                disabled: editor.translating || editor.saving || editor.manualBusy,
+              },
+              icon("plus"),
+              editor.manualBusy ? "正在拆分段落…" : "手动填写中文",
+            )
+          : null,
+      ),
+    );
+    return controls;
+  }
+
+  function buildEditorTranslationSection(editor) {
+    const translationBlocks = editor.translation ? editor.translation.blocks : [];
+    const filledCount = translationFilledCount(editor.translation);
+    const review = editorReviewAffordance(editor);
+    const translationBadge = review.badge;
+    const section = h(
+      "section",
+      {
+        class: "editor-section editor-section--translation",
+        id: "desktop-editor-translation-section",
+      },
+      h(
+        "div",
+        { class: "editor-section__head" },
+        h("h3", { text: "中文译文" }),
+        h(
+          "div",
+          { class: "editor-section__aside" },
+          editor.translation
+            ? h(
+                "button",
+                {
+                  class: "text-button editor-review-clear",
+                  type: "button",
+                  "data-editor-action": "mark-reviewed",
+                  hidden: !review.show,
+                  title: "确认已对照当前法语检查过译文；点保存修改后才会写入",
+                },
+                "标为已复核",
+              )
+            : null,
+          h("span", {
+            class: `editor-translation-badge${review.isReview ? " is-review" : ""}`,
+            text: translationBadge,
+          }),
+        ),
+      ),
+      h("p", {
+        class: "editor-hint",
+        text: "中文按意思完整的法语段落对应。生成只会产生草稿；空白段落不会保存，可以先填一部分。检查后点「保存修改」才写入本机。",
+      }),
+      buildEditorTranslationTools(editor),
+    );
+
+    if (editor.translating) {
+      section.appendChild(
+        h(
+          "div",
+          { class: "editor-generation", role: "status", "aria-live": "polite" },
+          h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+          h("span", { text: "正在生成中文草稿，已保存的译文不会改动。" }),
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-editor-action": "cancel-translation",
+            },
+            "取消翻译",
+          ),
+        ),
+      );
+    } else if (editor.manualBusy) {
+      section.appendChild(
+        h(
+          "div",
+          { class: "editor-generation", role: "status", "aria-live": "polite" },
+          h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+          h("span", { text: "正在按语义段落拆分法语字幕…" }),
+        ),
+      );
+    }
+
+    if (editor.translationError) {
+      section.appendChild(
+        h("p", { class: "editor-inline-error", role: "alert" }, editor.translationError),
+      );
+    }
+    if (editor.translationRangesError) {
+      section.appendChild(
+        h(
+          "p",
+          { class: "editor-inline-note", role: "status" },
+          editor.translationRangesError,
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-editor-action": "load-ranges",
+            },
+            "重试补全空白段落",
+          ),
+        ),
+      );
+    }
+    if (editor.sourceRangesLoading) {
+      section.appendChild(
+        h(
+          "p",
+          { class: "editor-inline-note", role: "status" },
+          h("span", { class: "spinner spinner--small", "aria-hidden": "true" }),
+          "正在补全可填写的法语段落…",
+        ),
+      );
+    }
+
+    if (editor.translation) {
+      if (editor.translation.needsReview) {
+        section.appendChild(
+          h(
+            "div",
+            { class: "editor-review-banner", role: "status" },
+            icon("alert"),
+            h("p", {
+              text: "法语字幕改过，旧中文仍然保留，但可能已经对不上。重新生成并保存后才会更新译文。",
+            }),
+          ),
+        );
+      }
+      if (filledCount < translationBlocks.length) {
+        section.appendChild(
+          h("p", {
+            class: "editor-blank-note",
+            text: "空白的中文段落会保持未保存状态，不会阻止保存法语修改。",
+          }),
+        );
+      }
+      const groups = groupCuesByTranslationBlocks(editor.cues, editor.translation.blocks);
+      const list = h("div", { class: "editor-translation-list" });
+      for (const group of groups) {
+        if (!group.block) {
+          if (!group.cueItems.length) continue;
+          list.appendChild(
+            h(
+              "div",
+              { class: "editor-translation-orphan" },
+              h("span", { text: "这些法语句子还没有对应的中文段落" }),
+            ),
+          );
+          continue;
+        }
+        const sourceItems = group.sourceItems || group.cueItems || [];
+        const sourceText = sourceItems.length
+          ? sourceItems.map((item) => item.cue.text).join(" ")
+          : editor.paragraphs.length === editor.translation.blocks.length
+            ? String(editor.paragraphs[group.blockIndex] || "")
+            : "";
+        const timed = group.block.start !== null && group.block.end !== null;
+        const empty = !String(group.block.text || "").trim();
+        list.appendChild(
+          h(
+            "div",
+            {
+              class: `editor-block${
+                editor.translation.needsReview ? " is-review" : ""
+              }${timed ? "" : " is-untimed"}${empty ? " is-empty" : ""}`,
+            },
+            h(
+              "div",
+              { class: "editor-block__head" },
+              timed
+                ? h(
+                    "button",
+                    {
+                      class: "editor-block__range",
+                      type: "button",
+                      "data-editor-seek": String(group.block.start),
+                      title: `跳到 ${formatTime(group.block.start)}`,
+                    },
+                    formatTime(group.block.start),
+                    h("span", { text: "–" }),
+                    formatTime(group.block.end),
+                  )
+                : h("span", { class: "editor-block__range", text: "无时间轴" }),
+              h("span", {
+                class: "editor-block__count",
+                text: sourceItems.length
+                  ? `对应 ${sourceItems.length} 句法语`
+                  : timed
+                    ? "没有匹配到法语句子"
+                    : `第 ${group.blockIndex + 1} 段`,
+              }),
+            ),
+            sourceText
+              ? h("p", {
+                  class: "editor-block__source",
+                  lang: "fr",
+                  title: sourceText,
+                  text: truncateText(sourceText, 180),
+                })
+              : null,
+            h(
+              "textarea",
+              {
+                class: "editor-textarea editor-textarea--zh",
+                rows: "2",
+                lang: "zh-CN",
+                spellcheck: "false",
+                "data-editor-field": "translation",
+                "data-index": String(group.blockIndex),
+                "aria-label": `第 ${group.blockIndex + 1} 段中文译文`,
+              },
+              group.block.text,
+            ),
+          ),
+        );
+      }
+      section.appendChild(list);
+    } else {
+      section.appendChild(
+        h(
+          "div",
+          { class: "editor-empty" },
+          h("p", { text: "还没有中文译文。" }),
+          h("p", {
+            text: "可以点「生成中文」在本机生成草稿，也可以点「手动填写中文」按段落自己写。两种方式都不需要一次填完，空白段落不会被保存。",
+          }),
+        ),
+      );
+    }
+    return section;
+  }
+
+  function buildEditorBody(editor) {
+    const fragment = document.createDocumentFragment();
+    fragment.appendChild(buildEditorFrenchSection(editor));
+    fragment.appendChild(buildEditorTranslationSection(editor));
+    return fragment;
+  }
+
+  function renderEditor() {
+    const editor = state.desktop.editor;
+    if (!editor || !dom.desktopEditorBody) return;
+    if (!Array.isArray(editor.cues)) editor.cues = [];
+    if (!Array.isArray(editor.paragraphs)) editor.paragraphs = [];
+    if (editor.loading) {
+      dom.desktopEditorMeta.textContent =
+        state.desktop.translation.modelsStatus === "loading"
+          ? "正在读取已保存的字幕和翻译模型…"
+          : "正在读取最新保存的字幕…";
+      dom.desktopEditorBody.replaceChildren(
+        h(
+          "div",
+          { class: "desktop-editor-loading", role: "status", "aria-live": "polite" },
+          h("span", { class: "spinner", "aria-hidden": "true" }),
+          h("p", { text: "正在读取这条已保存的字幕…" }),
+        ),
+      );
+      dom.desktopEditorSave.disabled = true;
+      dom.desktopEditorSave.textContent = "保存修改";
+      dom.desktopEditorError.hidden = true;
+      dom.desktopEditorConflict.hidden = true;
+      setDialogStatus(dom.desktopEditorStatus, "正在读取最新版本…");
+      return;
+    }
+
+    const count = editor.cues.length
+      ? `${editor.cues.length} 句`
+      : `${editor.paragraphs.length} 段`;
+    dom.desktopEditorMeta.textContent = [
+      editor.title,
+      count,
+      editor.savedAt ? `保存于 ${formatShortDate(editor.savedAt)}` : "",
+      "时间轴原样保留",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    dom.desktopEditorBody.replaceChildren(buildEditorBody(editor));
+    dom.desktopEditorBody.setAttribute(
+      "aria-busy",
+      editor.translating || editor.manualBusy ? "true" : "false",
+    );
+
+    dom.desktopEditorError.hidden = editor.conflict || !editor.error;
+    dom.desktopEditorError.textContent = editor.conflict ? "" : editor.error || "";
+    dom.desktopEditorConflict.hidden = !editor.conflict;
+    if (editor.conflict) {
+      dom.desktopEditorConflictText.textContent =
+        editor.conflictMessage ||
+        "这条字幕已经在别处更新，本次修改没有保存。请重新载入最新版本后再改。";
+      dom.desktopEditorReload.disabled = Boolean(editor.reloading);
+      dom.desktopEditorReload.textContent = editor.reloading
+        ? "正在重新载入…"
+        : "重新载入最新版本（放弃本次修改）";
+    }
+
+    const saveDisabled =
+      editor.loading ||
+      editor.saving ||
+      editor.translating ||
+      editor.manualBusy ||
+      editor.conflict ||
+      !editor.revision;
+    dom.desktopEditorSave.disabled = saveDisabled;
+    dom.desktopEditorSave.textContent = editor.saving ? "正在保存…" : "保存修改";
+    dom.desktopEditorSave.title = !editor.revision
+      ? "还没有读到这条字幕的版本标识，无法安全保存"
+      : editor.conflict
+        ? "请先重新载入最新版本"
+        : "";
+
+    setDialogStatus(
+      dom.desktopEditorStatus,
+      editor.saving ? "正在保存修改，完成后会同步…" : "",
+    );
+
+    if (editor.focus === "translation" && !editor.focusApplied) {
+      editor.focusApplied = true;
+      window.requestAnimationFrame(() => {
+        const target = document.getElementById("desktop-editor-translation-section");
+        if (!target) return;
+        try {
+          target.scrollIntoView({
+            block: "start",
+            behavior: prefersReducedMotion() ? "auto" : "smooth",
+          });
+        } catch {
+          /* noop */
+        }
+        const first = editorFieldNode("translation", 0);
+        if (first) focusWithoutScroll(first);
+        else {
+          const generate = $('[data-editor-action="generate"]', dom.desktopEditorBody);
+          if (generate) focusWithoutScroll(generate);
+        }
+      });
+    }
+  }
+
+  function refreshTranslationEditor() {
+    if (!state.desktop.editor || !dom.desktopEditorDialog || !dom.desktopEditorDialog.open) {
+      return;
+    }
+    syncEditorFromDom();
+    renderEditor();
+  }
+
+  function syncEditorFromDom() {
+    const editor = state.desktop.editor;
+    if (!editor || editor.loading || !dom.desktopEditorBody) return;
+    for (const field of $all("[data-editor-field]", dom.desktopEditorBody)) {
+      const kind = field.dataset.editorField;
+      const index = Number(field.dataset.index);
+      if (!Number.isInteger(index) || index < 0) continue;
+      if (kind === "cue" && editor.cues[index]) {
+        editor.cues[index].text = field.value;
+      } else if (kind === "paragraph" && editor.paragraphs[index] !== undefined) {
+        editor.paragraphs[index] = field.value;
+      } else if (kind === "translation" && editor.translation && editor.translation.blocks[index]) {
+        editor.translation.blocks[index].text = field.value;
+      }
+    }
+  }
+
+  function createEditorStateFromSaved(saved, options = {}) {
+    const parsed = parseDesktopTranscriptText(saved.text);
+    if (!parsed.cues.length && !parsed.paragraphs.length) {
+      throw new Error("保存的字幕没有可编辑的文本。");
+    }
+    const translation = cloneDesktopTranslation(saved.translation);
+    const editor = {
+      token: options.token || 0,
+      loading: false,
+      id: saved.id,
+      practiceKey: options.practiceKey || state.active.key,
+      title: saved.title || "本机生成字幕",
+      source: saved.source || "",
+      savedAt: saved.savedAt || null,
+      revision: saved.revision || "",
+      audioUrl: trustedDesktopAudioUrl(saved.audioUrl) || null,
+      format: parsed.format,
+      cues: parsed.cues.map((cue) => ({ start: cue.start, end: cue.end, text: cue.text })),
+      paragraphs: parsed.paragraphs.slice(),
+      originalText: saved.text,
+      translation,
+      originalTranslation: cloneDesktopTranslation(translation),
+      translationFreshSignature: "",
+      translationError: "",
+      translationRangesError: "",
+      sourceRangesLoaded: false,
+      sourceRangesLoading: false,
+      error: "",
+      conflict: false,
+      conflictMessage: "",
+      saving: false,
+      translating: false,
+      manualBusy: false,
+      reloading: false,
+      dirty: false,
+      focus: options.focus || "",
+      focusApplied: false,
+    };
+    editor.originalFrenchSignature = editorFrenchSignature(editor);
+    return editor;
+  }
+
+  async function fetchLatestDesktopSaved(id, fallback = {}) {
+    const api = desktopApi();
+    if (!api) throw new Error("桌面功能暂时不可用。");
+    const raw = await api.getTranscript(id);
+    if (!raw) throw new Error("找不到这条已保存的字幕。");
+    const saved = sanitizeSavedDesktopTranscript(raw, fallback);
+    if (!saved) throw new Error("已保存的字幕内容不完整。");
+    return saved;
+  }
+
+  async function openTranscriptEditor(options = {}) {
+    const practice = state.active;
+    const record = transcriptRecordFor(practice);
+    const id = desktopIdForPractice(practice);
+    if (!desktopCanUpdateTranscript()) {
+      showToast("当前桌面版本还不支持修改已保存的字幕，请更新桌面应用。", {
+        tone: "error",
+        duration: 6000,
+      });
+      return;
+    }
+    if (
+      !record ||
+      record.status !== "ready" ||
+      record.source !== "desktop" ||
+      record.desktopId !== id ||
+      state.captions[practice.key]
+    ) {
+      showToast("只有本机已经确认保存的字幕才能在这里修改。", { tone: "error" });
+      return;
+    }
+
+    const token = (state.desktop.editorToken += 1);
+    const cached = state.desktop.saved.get(id) || null;
+    state.desktop.editor = {
+      token,
+      loading: true,
+      id,
+      practiceKey: practice.key,
+      title: record.name || practice.title || "本机生成字幕",
+      focus: options.focus || "",
+    };
+    dom.desktopEditorError.hidden = true;
+    dom.desktopEditorError.textContent = "";
+    dom.desktopEditorConflict.hidden = true;
+    dom.desktopEditorBody.replaceChildren();
+    openModal(dom.desktopEditorDialog);
+    renderEditor();
+    focusWithoutScroll(dom.desktopEditorTitle);
+
+    try {
+      const saved = await fetchLatestDesktopSaved(id, {
+        id,
+        title: record.name,
+        source: record.sourceLabel,
+        audioUrl: cached ? cached.audioUrl : record.audioUrl,
+        revision: (cached && cached.revision) || record.desktopRevision || "",
+      });
+      if (!state.desktop.editor || state.desktop.editor.token !== token) return;
+      state.desktop.saved.set(saved.id, saved);
+      state.desktop.editor = createEditorStateFromSaved(saved, {
+        token,
+        focus: options.focus || "",
+        practiceKey: practice.key,
+      });
+      renderEditor();
+      if (state.desktop.editor.translation) {
+        void loadEditorSourceRanges(state.desktop.editor);
+      }
+      const translation = state.desktop.translation;
+      if (
+        translation.modelsStatus === "idle" ||
+        (translation.modelsStatus === "error" && !translation.models.length)
+      ) {
+        void loadTranslationModels();
+      }
+    } catch (error) {
+      if (!state.desktop.editor || state.desktop.editor.token !== token) return;
+      state.desktop.editor.loading = false;
+      state.desktop.editor.revision = "";
+      state.desktop.editor.cues = [];
+      state.desktop.editor.paragraphs = [];
+      state.desktop.editor.translation = null;
+      state.desktop.editor.originalTranslation = null;
+      state.desktop.editor.saving = false;
+      state.desktop.editor.translating = false;
+      state.desktop.editor.manualBusy = false;
+      state.desktop.editor.reloading = false;
+      state.desktop.editor.dirty = false;
+      state.desktop.editor.error = desktopErrorText(error, "读取已保存的字幕失败。");
+      renderEditor();
+      showToast(state.desktop.editor.error, { tone: "error", duration: 6500 });
+      console.warn("écoute: open transcript editor failed", error);
+    }
+  }
+
+  function cancelTranslationJob(options = {}) {
+    const translation = state.desktop.translation;
+    const editor = state.desktop.editor;
+    const wasRunning = editor ? editor.translating : false;
+    translation.jobToken += 1;
+    translation.status = "idle";
+    translation.error = "";
+    const api = desktopApi();
+    if (api && typeof api.cancelTranslation === "function") {
+      try {
+        Promise.resolve(api.cancelTranslation()).catch((error) => {
+          console.warn("écoute: cancel translation failed", error);
+        });
+      } catch (error) {
+        console.warn("écoute: cancel translation failed", error);
+      }
+    }
+    if (editor) {
+      editor.translating = false;
+      editor.translationError = "";
+    }
+    if (!options.quiet && wasRunning) {
+      showToast("已取消翻译，已保存的中文没有改动。");
+    }
+    if (!options.quiet) refreshTranslationEditor();
+  }
+
+  async function generateChineseDraft() {
+    const api = desktopApi();
+    const editor = state.desktop.editor;
+    if (
+      !api ||
+      typeof api.translateTranscript !== "function" ||
+      !editor ||
+      editor.loading ||
+      editor.saving ||
+      editor.translating ||
+      editor.manualBusy
+    ) {
+      return;
+    }
+    syncEditorFromDom();
+    const empty = firstEmptyFrenchField(editor);
+    if (empty) {
+      const label = empty.kind === "cue" ? "句" : "段";
+      showEditorError(
+        `第 ${empty.index + 1} ${label}法语还是空的，请先补上原文。`,
+        empty.kind,
+        empty.index,
+      );
+      return;
+    }
+    const model = selectedTranslationModel();
+    if (!model) {
+      showEditorError("还没有可用的翻译模型。可以手动填写中文，或先下载一个模型。");
+      return;
+    }
+    if (!model.installed) {
+      showEditorError(`翻译模型「${model.name}」还没有下载，请先下载模型。`);
+      return;
+    }
+
+    const translation = state.desktop.translation;
+    const sourceSignature = editorFrenchSignature(editor);
+    const cues = editor.cues.map((cue) => ({
+      start: cue.start,
+      end: cue.end,
+      text: String(cue.text || "").trim(),
+    }));
+    const paragraphs = editor.paragraphs.map((paragraph) => String(paragraph || "").trim());
+    const token = (translation.jobToken += 1);
+    translation.status = "loading";
+    translation.error = "";
+    editor.translating = true;
+    editor.translationError = "";
+    clearEditorError();
+    renderEditor();
+
+    try {
+      const raw = await api.translateTranscript({
+        modelId: model.id,
+        cues,
+        paragraphs,
+      });
+      if (
+        translation.jobToken !== token ||
+        !state.desktop.editor ||
+        state.desktop.editor !== editor
+      ) {
+        return;
+      }
+      syncEditorFromDom();
+      const clean = sanitizeDesktopTranslation(
+        raw && Array.isArray(raw.blocks)
+          ? raw
+          : Array.isArray(raw)
+            ? { blocks: raw, needsReview: false }
+            : null,
+      );
+      if (!clean) throw new Error("没有生成可用的中文译文，请稍后再试。");
+      editor.translation = clean;
+      editor.translationFreshSignature = sourceSignature;
+      editor.translationError = "";
+      editor.translating = false;
+      editor.dirty = true;
+      translation.status = "idle";
+      translation.error = "";
+      renderEditor();
+      window.requestAnimationFrame(() => {
+        const first = editorFieldNode("translation", 0);
+        if (first) focusWithoutScroll(first);
+      });
+      showToast("中文草稿已生成，检查后点「保存修改」才会保存。", { duration: 5600 });
+    } catch (error) {
+      if (translation.jobToken !== token) return;
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      editor.translating = false;
+      translation.status = "error";
+      translation.error = desktopErrorText(error, "中文翻译没有完成，请稍后再试。");
+      editor.translationError = translation.error;
+      syncEditorFromDom();
+      renderEditor();
+      showToast(editor.translationError, { tone: "error", duration: 6500 });
+      console.warn("écoute: translate transcript failed", error);
+    }
+  }
+
+  async function addManualChineseBlocks() {
+    const editor = state.desktop.editor;
+    if (!editor || editor.loading || editor.saving || editor.translating || editor.manualBusy) {
+      return;
+    }
+    if (editor.translation) return;
+    syncEditorFromDom();
+    const empty = firstEmptyFrenchField(editor);
+    if (empty) {
+      const label = empty.kind === "cue" ? "句" : "段";
+      showEditorError(
+        `第 ${empty.index + 1} ${label}法语还是空的，请先补上原文。`,
+        empty.kind,
+        empty.index,
+      );
+      return;
+    }
+    editor.manualBusy = true;
+    clearEditorError();
+    renderEditor();
+    try {
+      await fillEditorSourceRanges(editor);
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      if (!editor.translation) throw new Error("没有可用来填写中文的段落。");
+      editor.translationError = "";
+      editor.manualBusy = false;
+      editor.dirty = true;
+      renderEditor();
+      window.requestAnimationFrame(() => {
+        const first = editorFieldNode("translation", 0);
+        if (first) focusWithoutScroll(first);
+      });
+      showToast("已按法语段落添加中文空行，填写后点「保存修改」。", { duration: 5200 });
+    } catch (error) {
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      editor.manualBusy = false;
+      const message = desktopErrorText(error, "没有添加中文段落。");
+      editor.translationError = message;
+      syncEditorFromDom();
+      renderEditor();
+      showToast(message, { tone: "error", duration: 6000 });
+    }
+  }
+
+  async function saveTranscriptEdits() {
+    const api = desktopApi();
+    const editor = state.desktop.editor;
+    if (
+      !api ||
+      typeof api.updateTranscript !== "function" ||
+      !editor ||
+      editor.loading ||
+      editor.saving ||
+      editor.translating ||
+      editor.manualBusy
+    ) {
+      return;
+    }
+    syncEditorFromDom();
+    clearEditorError();
+    if (editor.conflict) return;
+
+    const emptyFrench = firstEmptyFrenchField(editor);
+    if (emptyFrench) {
+      const label = emptyFrench.kind === "cue" ? "句" : "段";
+      showEditorError(
+        `第 ${emptyFrench.index + 1} ${label}法语不能为空。`,
+        emptyFrench.kind,
+        emptyFrench.index,
+      );
+      return;
+    }
+    if (!editor.revision) {
+      showEditorError("还没有读到这条字幕的版本标识，无法安全保存。请关闭后重新打开。");
+      return;
+    }
+    const serialized = serializeEditorText(editor);
+    if (!serialized.trim()) {
+      showEditorError("字幕内容为空，不能保存。");
+      return;
+    }
+
+    const currentFrenchSignature = editorFrenchSignature(editor);
+    const frenchChanged = currentFrenchSignature !== editor.originalFrenchSignature;
+    const untimedTranscript = editor.cues.length === 0;
+    const hasAnyTranslationText = Boolean(
+      editor.translation &&
+        editor.translation.blocks.some((block) => String(block.text || "").trim()),
+    );
+    let filledTranslationBlocks = editor.translation
+      ? editor.translation.blocks
+          .map((block) => ({
+            start: block.start,
+            end: block.end,
+            text: String(block.text || "").trim(),
+          }))
+          .filter((block) => block.text)
+      : [];
+    if (untimedTranscript && hasAnyTranslationText && editor.translation) {
+      filledTranslationBlocks = editor.translation.blocks.map((block) => ({
+        start: null,
+        end: null,
+        text: String(block.text || "").trim(),
+      }));
+    }
+    let translationForSave = null;
+    if (filledTranslationBlocks.length) {
+      translationForSave = {
+        blocks: filledTranslationBlocks,
+        needsReview: editor.translation.needsReview === true,
+      };
+    } else if (editor.originalTranslation && editor.originalTranslation.blocks.length) {
+      // Empty drafts never replace a saved translation with nothing.
+      translationForSave = cloneDesktopTranslation(editor.originalTranslation);
+    }
+    const generatedFromCurrentFrench = Boolean(
+      editor.translationFreshSignature &&
+        editor.translationFreshSignature === currentFrenchSignature,
+    );
+    if (translationForSave && frenchChanged && !generatedFromCurrentFrench) {
+      translationForSave.needsReview = true;
+    }
+    const translationChanged =
+      translationSignature(translationForSave) !== translationSignature(editor.originalTranslation);
+    if (!frenchChanged && !translationChanged) {
+      showToast(
+        editor.translation && translationFilledCount(editor.translation) < editor.translation.blocks.length
+          ? "没有填写完整的中文段落可保存；空白的段落会保持未保存。"
+          : "没有需要保存的修改。",
+      );
+      return;
+    }
+
+    const payload = { id: editor.id, revision: editor.revision };
+    if (frenchChanged) payload.text = serialized;
+    if (translationChanged) payload.translation = translationForSave;
+
+    editor.saving = true;
+    editor.error = "";
+    dom.desktopEditorError.hidden = true;
+    dom.desktopEditorSave.disabled = true;
+    dom.desktopEditorSave.textContent = "正在保存…";
+    setDialogStatus(dom.desktopEditorStatus, "正在保存修改…");
+    dom.desktopEditorBody.setAttribute("aria-busy", "true");
+
+    try {
+      const raw = await api.updateTranscript(payload);
+      if (raw && (raw.conflict === true || raw.stale === true || raw.code === "stale-revision")) {
+        const conflictError = new Error(
+          typeof raw.message === "string" ? raw.message : "这条字幕的版本已经更新。",
+        );
+        conflictError.conflict = true;
+        throw conflictError;
+      }
+      if (!raw) throw new Error("保存后没有收到字幕记录。");
+      let saved = sanitizeSavedDesktopTranscript(raw, {
+        id: editor.id,
+        title: editor.title,
+        source: editor.source,
+        text: frenchChanged ? serialized : editor.originalText,
+        revision: editor.revision,
+        audioUrl: editor.audioUrl,
+        createdAt: editor.savedAt,
+        translation: translationForSave,
+      });
+      if (!saved) throw new Error("保存后没有收到可用的字幕记录。");
+      if (!saved.revision) {
+        try {
+          saved = await fetchLatestDesktopSaved(editor.id, {
+            id: editor.id,
+            title: saved.title,
+            source: saved.source,
+            audioUrl: saved.audioUrl,
+            text: saved.text,
+            translation: saved.translation,
+          });
+        } catch (error) {
+          console.warn("écoute: refresh saved revision failed", error);
+        }
+      }
+
+      state.desktop.saved.set(saved.id, saved);
+      const active = state.active;
+      const applied = Boolean(
+        active &&
+          active.key === editor.practiceKey &&
+          desktopIdForPractice(active) === saved.id &&
+          !state.captions[active.key] &&
+          applyDesktopSavedTranscript(active, saved),
+      );
+      state.desktop.bilingualModes.delete(saved.id);
+      if (saved.translation) state.desktop.bilingualModes.set(saved.id, "bilingual");
+      state.desktop.editorToken += 1;
+      state.desktop.editor = null;
+      closeModal(dom.desktopEditorDialog);
+      refreshDesktopSurfaces();
+      if (state.view === "today" && applied) refreshTranscriptPanel();
+      const needsReview = Boolean(saved.translation && saved.translation.needsReview);
+      showToast(
+        needsReview
+          ? "字幕修改已保存。中文译文待复核，可点「双语对照」查看。"
+          : "字幕修改已保存。若已开启 WebDAV，会在后台同步。",
+        { duration: 5400 },
+      );
+      void requestWebdavAutoSync();
+    } catch (error) {
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      editor.saving = false;
+      dom.desktopEditorBody.setAttribute("aria-busy", "false");
+      if (isStaleRevisionError(error)) {
+        editor.conflict = true;
+        editor.error = "";
+        editor.conflictMessage = `这条字幕已经在别处更新，为避免覆盖其他修改，本次没有保存。${desktopErrorText(
+          error,
+          "",
+        )}`.trim();
+      } else {
+        editor.error = desktopErrorText(error, "修改没有保存成功，请稍后再试。");
+      }
+      setDialogStatus(dom.desktopEditorStatus, "");
+      renderEditor();
+      showToast(editor.conflict ? editor.conflictMessage : editor.error, {
+        tone: "error",
+        duration: 7000,
+      });
+      console.warn("écoute: saved transcript update failed", error);
+    }
+  }
+
+  async function reloadEditorFromConflict() {
+    const editor = state.desktop.editor;
+    if (!editor || editor.loading || editor.saving || editor.reloading) return;
+    const cached = state.desktop.saved.get(editor.id) || null;
+    editor.loading = true;
+    editor.reloading = true;
+    editor.error = "";
+    renderEditor();
+    const token = (state.desktop.editorToken += 1);
+    try {
+      const saved = await fetchLatestDesktopSaved(editor.id, {
+        id: editor.id,
+        title: editor.title,
+        source: editor.source,
+        audioUrl: (cached && cached.audioUrl) || editor.audioUrl,
+      });
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      state.desktop.saved.set(saved.id, saved);
+      const practice = state.active;
+      if (
+        practice &&
+        practice.key === editor.practiceKey &&
+        desktopIdForPractice(practice) === saved.id &&
+        !state.captions[practice.key]
+      ) {
+        applyDesktopSavedTranscript(practice, saved);
+      }
+      state.desktop.editor = createEditorStateFromSaved(saved, {
+        token,
+        focus: "translation",
+        practiceKey: editor.practiceKey,
+      });
+      renderEditor();
+      if (state.desktop.editor.translation) {
+        void loadEditorSourceRanges(state.desktop.editor);
+      }
+      if (state.view === "today") refreshTranscriptPanel();
+      showToast("已重新载入最新保存的字幕，未保存的修改已丢弃。", { duration: 5200 });
+    } catch (error) {
+      if (!state.desktop.editor || state.desktop.editor !== editor) return;
+      editor.loading = false;
+      editor.reloading = false;
+      editor.conflict = true;
+      editor.conflictMessage = desktopErrorText(error, "重新载入最新版本失败。");
+      renderEditor();
+      showToast(editor.conflictMessage, { tone: "error", duration: 6500 });
+    }
+  }
+
+  function handleEditorDialogClose() {
+    const editor = state.desktop.editor;
+    state.desktop.editorToken += 1;
+    state.desktop.editor = null;
+    cancelTranslationJob({ quiet: true });
+    if (dom.desktopEditorBody) {
+      dom.desktopEditorBody.replaceChildren();
+      dom.desktopEditorBody.removeAttribute("aria-busy");
+    }
+    if (dom.desktopEditorMeta) dom.desktopEditorMeta.textContent = "";
+    if (dom.desktopEditorError) {
+      dom.desktopEditorError.hidden = true;
+      dom.desktopEditorError.textContent = "";
+    }
+    if (dom.desktopEditorConflict) dom.desktopEditorConflict.hidden = true;
+    if (dom.desktopEditorStatus) dom.desktopEditorStatus.hidden = true;
+    if (dom.desktopEditorSave) {
+      dom.desktopEditorSave.disabled = false;
+      dom.desktopEditorSave.textContent = "保存修改";
+      dom.desktopEditorSave.title = "";
+    }
+    if (editor && editor.dirty) {
+      showToast("已关闭编辑，未保存的修改已丢弃。", { duration: 4200 });
+    }
+  }
+
+  function seekEditorTime(seconds) {
+    const editor = state.desktop.editor;
+    if (!editor) return;
+    if (!state.active || state.active.key !== editor.practiceKey) {
+      showToast("当前节目已经切换，已停止跳转。", { tone: "error" });
+      return;
+    }
+    seekToMediaTime(Math.max(0, Number(seconds) || 0), true);
+  }
+
+  function handleEditorInput(event) {
+    const target = event.target;
+    if (!target || !target.matches("[data-editor-field]")) return;
+    const editor = state.desktop.editor;
+    if (!editor || editor.loading || editor.saving) return;
+    const kind = target.dataset.editorField;
+    const index = Number(target.dataset.index);
+    if (!Number.isInteger(index) || index < 0) return;
+    if (kind === "cue" && editor.cues[index]) {
+      editor.cues[index].text = target.value;
+    } else if (kind === "paragraph" && editor.paragraphs[index] !== undefined) {
+      editor.paragraphs[index] = target.value;
+    } else if (kind === "translation" && editor.translation && editor.translation.blocks[index]) {
+      editor.translation.blocks[index].text = target.value;
+    } else {
+      return;
+    }
+    target.removeAttribute("aria-invalid");
+    editor.dirty = true;
+    if (dom.desktopEditorError && !dom.desktopEditorError.hidden && !editor.conflict) {
+      dom.desktopEditorError.hidden = true;
+      dom.desktopEditorError.textContent = "";
+    }
+    updateEditorReviewControls();
+  }
+
+  function updateEditorReviewControls() {
+    const editor = state.desktop.editor;
+    if (!editor || !editor.translation || !dom.desktopEditorBody) return;
+    const review = editorReviewAffordance(editor);
+    const badge = $(".editor-translation-badge", dom.desktopEditorBody);
+    if (badge) {
+      badge.textContent = review.badge;
+      badge.classList.toggle("is-review", review.isReview);
+    }
+    const button = $('[data-editor-action="mark-reviewed"]', dom.desktopEditorBody);
+    if (button) button.hidden = !review.show;
+  }
+
+  function handleEditorClick(event) {
+    const seek = event.target.closest("[data-editor-seek]");
+    if (seek && dom.desktopEditorBody && dom.desktopEditorBody.contains(seek)) {
+      event.preventDefault();
+      seekEditorTime(seek.dataset.editorSeek);
+      return;
+    }
+    const trigger = event.target.closest("[data-editor-action]");
+    if (!trigger || !dom.desktopEditorBody.contains(trigger) || trigger.disabled) return;
+    const action = trigger.dataset.editorAction;
+    if (!action) return;
+    event.preventDefault();
+    switch (action) {
+      case "generate":
+        void generateChineseDraft();
+        break;
+      case "manual":
+        void addManualChineseBlocks();
+        break;
+      case "cancel-translation":
+        cancelTranslationJob();
+        break;
+      case "mark-reviewed": {
+        const editor = state.desktop.editor;
+        if (!editor || !editor.translation) break;
+        editor.translation.needsReview = false;
+        editor.translationFreshSignature = editorFrenchSignature(editor);
+        editor.dirty = true;
+        clearEditorError();
+        renderEditor();
+        showToast("已标记为已复核；点「保存修改」才会保存。");
+        window.requestAnimationFrame(() => {
+          if (dom.desktopEditorSave && !dom.desktopEditorSave.disabled) {
+            focusWithoutScroll(dom.desktopEditorSave);
+          }
+        });
+        break;
+      }
+      case "download-model":
+        void downloadTranslationModel(trigger.dataset.id);
+        break;
+      case "retry-models":
+        void loadTranslationModels({ force: true });
+        break;
+      case "load-ranges":
+        void loadEditorSourceRanges(state.desktop.editor);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function handleEditorChange(event) {
+    const target = event.target;
+    if (!target || !target.matches("[data-editor-translation-model]")) return;
+    selectTranslationModel(target.value);
+    refreshTranslationEditor();
+    window.requestAnimationFrame(() => {
+      const select = $("[data-editor-translation-model]", dom.desktopEditorBody);
+      if (select) focusWithoutScroll(select);
+    });
+  }
+
   function useOfficialTranscriptForActive() {
     const practice = state.active;
     if (!practice) return;
@@ -2507,6 +4501,8 @@
     record.paragraphs = [];
     record.desktopId = null;
     record.desktopSavedAt = null;
+    record.desktopRevision = "";
+    record.translation = null;
     record.audioUrl = null;
     record.error = "";
     if (!practice.transcripts || !practice.transcripts.length) {
@@ -3342,6 +5338,8 @@
         transcriptUrl: null,
         language: "",
         audioUrl: null,
+        translation: null,
+        desktopRevision: "",
       });
     }
     return state.transcriptRecords.get(practice.key);
@@ -3360,6 +5358,8 @@
     record.slow = false;
     record.transcriptUrl = null;
     record.audioUrl = null;
+    record.translation = null;
+    record.desktopRevision = "";
     syncAudioForActivePractice();
   }
 
@@ -3440,6 +5440,8 @@
     record.transcriptUrl = candidate.url;
     record.language = candidate.language || "";
     record.audioUrl = null;
+    record.translation = null;
+    record.desktopRevision = "";
     record.controller = new AbortController();
     const controller = record.controller;
     let timedOut = false;
@@ -3534,6 +5536,8 @@
     record.cues = [];
     record.paragraphs = [];
     record.audioUrl = null;
+    record.translation = null;
+    record.desktopRevision = "";
     const imported = state.captions[practice.key];
     if (imported) {
       applyImportedCaptionToRecord(record, imported);
@@ -5307,12 +7311,237 @@
     );
   }
 
+  function buildBilingualCueButton(item) {
+    return h(
+      "button",
+      {
+        class: "cue cue--bilingual",
+        type: "button",
+        "data-action": "seek-cue",
+        "data-index": String(item.index),
+        title: `跳转到 ${formatTime(item.cue.start)}`,
+      },
+      h("span", { class: "cue__time", text: formatTime(item.cue.start) }),
+      h("span", { class: "cue__text", lang: "fr", text: item.cue.text }),
+    );
+  }
+
+  function buildBilingualSharedCue(item) {
+    return h(
+      "button",
+      {
+        class: "bilingual-cue-shared",
+        type: "button",
+        "data-action": "seek-cue",
+        "data-index": String(item.index),
+        title: `这句法语同时对应相邻的中文段落 · 跳到 ${formatTime(item.cue.start)}`,
+      },
+      h("span", {
+        class: "bilingual-cue-shared__time",
+        text: formatTime(item.cue.start),
+      }),
+      h("span", {
+        class: "bilingual-cue-shared__text",
+        lang: "fr",
+        text: item.cue.text,
+      }),
+    );
+  }
+
+  function buildBilingualTranscript(record) {
+    const groups = groupCuesByTranslationBlocks(record.cues, record.translation.blocks);
+    const list = h("div", {
+      class: "transcript-list bilingual-list",
+      "data-bilingual-list": true,
+    });
+    for (const group of groups) {
+      if (!group.block) {
+        if (!group.cueItems.length) continue;
+        list.appendChild(
+          h(
+            "article",
+            { class: "bilingual-block bilingual-block--orphan" },
+            h("p", {
+              class: "bilingual-block__orphan-label",
+              text: "这些法语句子还没有对应的中文段落",
+            }),
+            h(
+              "div",
+              { class: "bilingual-block__fr" },
+              group.cueItems.map(buildBilingualCueButton),
+            ),
+          ),
+        );
+        continue;
+      }
+      const timed = group.block.start !== null && group.block.end !== null;
+      const frenchNodes = [
+        ...(group.sharedItems || []).map(buildBilingualSharedCue),
+        ...(group.cueItems || []).map(buildBilingualCueButton),
+      ];
+      const blockNode = h(
+        "article",
+        {
+          class: `bilingual-block${timed ? "" : " is-untimed"}`,
+          "data-translation-index": String(group.blockIndex),
+        },
+        timed
+          ? h(
+              "button",
+              {
+                class: "bilingual-block__zh",
+                type: "button",
+                "data-action": "seek-time",
+                "data-time": String(group.block.start),
+                title: `跳到 ${formatTime(group.block.start)}`,
+              },
+              h("span", {
+                class: "bilingual-block__range",
+                text: translationBlockRangeLabel(group.block),
+              }),
+              h("span", {
+                class: "bilingual-block__text",
+                lang: "zh-CN",
+                text: group.block.text,
+              }),
+            )
+          : h(
+              "div",
+              { class: "bilingual-block__zh is-static" },
+              h("span", {
+                class: "bilingual-block__range",
+                text: "无时间轴",
+              }),
+              h("span", {
+                class: "bilingual-block__text",
+                lang: "zh-CN",
+                text: group.block.text,
+              }),
+            ),
+        frenchNodes.length
+          ? h("div", { class: "bilingual-block__fr" }, frenchNodes)
+          : null,
+      );
+      list.appendChild(blockNode);
+    }
+    return list;
+  }
+
+  function buildUntimedBilingualTranscript(record) {
+    const list = h("div", {
+      class: "transcript-list bilingual-list bilingual-list--untimed",
+      "data-bilingual-list": true,
+    });
+    const blocks = record.translation.blocks;
+    const complete = record.paragraphs.length === blocks.length;
+    if (!complete) {
+      list.appendChild(
+        h("p", {
+          class: "bilingual-block__mismatch-note",
+          text: "法语段落与中文段落数量不同：下面分别保留原文和已有译文，不猜测它们的一一对应。",
+        }),
+      );
+      blocks.forEach((block) => {
+        const text = String(block.text || "").trim();
+        if (!text) return;
+        list.appendChild(
+          h(
+            "article",
+            { class: "bilingual-block is-untimed is-chinese-only" },
+            h(
+              "div",
+              { class: "bilingual-block__zh is-static" },
+              h("span", { class: "bilingual-block__range", text: "无时间轴" }),
+              h("span", { class: "bilingual-block__text", lang: "zh-CN", text }),
+            ),
+          ),
+        );
+      });
+      record.paragraphs.forEach((paragraph) => {
+        list.appendChild(
+          h(
+            "article",
+            { class: "bilingual-block is-untimed is-french-only" },
+            h("p", { class: "bilingual-block__orphan-label", text: "法语原文" }),
+            h("p", { class: "bilingual-block__paragraph", lang: "fr", text: paragraph }),
+          ),
+        );
+      });
+      return list;
+    }
+    blocks.forEach((block, index) => {
+      const french = record.paragraphs[index];
+      const text = String(block.text || "").trim();
+      if (!text) {
+        if (!french) return;
+        list.appendChild(
+          h(
+            "article",
+            { class: "bilingual-block is-untimed is-french-only" },
+            h("p", { class: "bilingual-block__paragraph", lang: "fr", text: french }),
+          ),
+        );
+        return;
+      }
+      list.appendChild(
+        h(
+          "article",
+          { class: "bilingual-block is-untimed" },
+          h(
+            "div",
+            { class: "bilingual-block__zh is-static" },
+            h("span", { class: "bilingual-block__range", text: "无时间轴" }),
+            h("span", { class: "bilingual-block__text", lang: "zh-CN", text }),
+          ),
+          french
+            ? h("p", { class: "bilingual-block__paragraph", lang: "fr", text: french })
+            : null,
+        ),
+      );
+    });
+    return list;
+  }
+
+  function buildBilingualReviewNotice(record) {
+    if (!record.translation || !record.translation.needsReview) return null;
+    return h(
+      "div",
+      {
+        class: "bilingual-review",
+        role: "status",
+        "data-bilingual-review": true,
+      },
+      icon("alert"),
+      h("p", { text: "法语字幕改过，中文译文仍然保留，但可能已经对不上。" }),
+      h(
+        "button",
+        {
+          class: "text-button",
+          type: "button",
+          "data-desktop-action": "open-translation",
+        },
+        "重新生成中文",
+      ),
+    );
+  }
+
   function buildDesktopTranscriptNote(record, practice) {
     const matchedAudio = trustedDesktopAudioUrl(record.audioUrl);
     const unverifiedAudio = desktopAudioIsUnverified(record, practice);
+    const translation =
+      record.translation && record.translation.blocks.length ? record.translation : null;
+    const mode = desktopBilingualMode(record);
+    const filledTranslation = translation ? translationFilledCount(translation) : 0;
+    const translationTag = translation
+      ? translation.needsReview
+        ? "中文待复核"
+        : filledTranslation === translation.blocks.length
+          ? `中文 · ${filledTranslation} 段`
+          : `中文 · ${filledTranslation}/${translation.blocks.length} 段`
+      : "中文未添加";
     return h(
       "div",
-      { class: "imported-note imported-note--desktop" },
+      { class: "imported-note imported-note--desktop imported-note--saved" },
       h(
         "span",
         { class: "imported-note__label" },
@@ -5323,11 +7552,69 @@
       ),
       h(
         "div",
-        { class: "imported-note__actions" },
+        { class: "imported-note__actions desktop-saved-actions" },
+        h("span", {
+          class: `desktop-note-tag desktop-note-tag--translation${
+            translation && translation.needsReview ? " is-review" : ""
+          }`,
+          text: translationTag,
+        }),
         h("span", {
           class: "desktop-note-tag",
           text: matchedAudio ? "本机音频已匹配" : unverifiedAudio ? "音频未核对" : "已保存",
         }),
+        translation
+          ? h(
+              "div",
+              {
+                class: "desktop-view-toggle",
+                role: "group",
+                "aria-label": "字幕显示方式",
+              },
+              h(
+                "button",
+                {
+                  class: "desktop-view-toggle__button",
+                  type: "button",
+                  "data-desktop-action": "set-transcript-view",
+                  "data-view": "bilingual",
+                  "aria-pressed": mode === "bilingual" ? "true" : "false",
+                },
+                "双语对照",
+              ),
+              h(
+                "button",
+                {
+                  class: "desktop-view-toggle__button",
+                  type: "button",
+                  "data-desktop-action": "set-transcript-view",
+                  "data-view": "french",
+                  "aria-pressed": mode === "french" ? "true" : "false",
+                },
+                "法语原文",
+              ),
+            )
+          : h(
+              "button",
+              {
+                class: "button button--small desktop-saved-action",
+                type: "button",
+                "data-desktop-action": "open-translation",
+                title: "添加中文译文",
+              },
+              icon("translate"),
+              "双语对照",
+            ),
+        h(
+          "button",
+          {
+            class: "button button--small desktop-edit-button",
+            type: "button",
+            "data-desktop-action": "edit-transcript",
+          },
+          icon("edit"),
+          "编辑字幕",
+        ),
         practice.transcripts && practice.transcripts.length
           ? h(
               "button",
@@ -5343,7 +7630,6 @@
       unverifiedAudio
         ? h("p", {
             class: "desktop-audio-note",
-            style: "flex: 1 1 100%; margin: 0; white-space: normal; color: #8a5a2b;",
             text: "当前音频版本未核对，广告可能导致时间不准。可在这台电脑重新生成。",
           })
         : null,
@@ -5368,7 +7654,12 @@
         : "纯文本";
       const lang = record.language && /^fr/i.test(record.language) ? "法语 · " : "";
       if (record.source === "desktop") {
-        return `本机生成 · ${lang}${count} · ${(record.format || "text").toUpperCase()}`;
+        const bilingual = record.translation
+          ? record.translation.needsReview
+            ? " · 中文待复核"
+            : " · 双语"
+          : "";
+        return `本机生成 · ${lang}${count}${bilingual} · ${(record.format || "text").toUpperCase()}`;
       }
       return `${lang}${count} · ${(record.format || "text").toUpperCase()}`;
     }
@@ -5492,6 +7783,18 @@
     }
 
     if (record.status === "ready" && record.cues.length) {
+      if (
+        record.source === "desktop" &&
+        record.translation &&
+        desktopBilingualMode(record) === "bilingual"
+      ) {
+        return h(
+          "div",
+          { class: "bilingual-transcript" },
+          buildBilingualReviewNotice(record),
+          buildBilingualTranscript(record),
+        );
+      }
       return h(
         "div",
         { class: "transcript-list" },
@@ -5513,6 +7816,18 @@
     }
 
     if (record.status === "ready") {
+      if (
+        record.source === "desktop" &&
+        record.translation &&
+        desktopBilingualMode(record) === "bilingual"
+      ) {
+        return h(
+          "div",
+          { class: "bilingual-transcript" },
+          buildBilingualReviewNotice(record),
+          buildUntimedBilingualTranscript(record),
+        );
+      }
       return h(
         "div",
         { class: "transcript-copy" },
@@ -5544,7 +7859,16 @@
         h(
           "div",
           { class: "panel-head__main" },
-          h("p", { class: "panel-kicker", text: "原文对照" }),
+          h("p", {
+            class: "panel-kicker",
+            text:
+              record &&
+              record.source === "desktop" &&
+              record.translation &&
+              desktopBilingualMode(record) === "bilingual"
+                ? "双语对照"
+                : "原文对照",
+          }),
           h("h3", { class: "panel-title", id: "transcript-title", text: "字幕与逐句" }),
           h("p", {
             class: "panel-status",
@@ -5770,6 +8094,8 @@
     const hadFocus = old.contains(activeElement);
     const focusAction = hadFocus ? activeElement.dataset.action : "";
     const focusIndex = hadFocus ? activeElement.dataset.index : "";
+    const focusDesktopAction = hadFocus ? activeElement.dataset.desktopAction || "" : "";
+    const focusView = hadFocus ? activeElement.dataset.view || "" : "";
     const next = buildTranscriptPanel(state.active);
     old.replaceWith(next);
     lastActiveCueIndex = -1;
@@ -5779,6 +8105,16 @@
       if (focusAction === "seek-cue" && focusIndex !== "") {
         target = next.querySelector(
           `[data-action="seek-cue"][data-index="${escapeSelectorValue(focusIndex)}"]`,
+        );
+      }
+      if (!target && focusDesktopAction === "set-transcript-view" && focusView) {
+        target = next.querySelector(
+          `[data-desktop-action="set-transcript-view"][data-view="${escapeSelectorValue(focusView)}"]`,
+        );
+      }
+      if (!target && focusDesktopAction) {
+        target = next.querySelector(
+          `[data-desktop-action="${escapeSelectorValue(focusDesktopAction)}"]`,
         );
       }
       if (!target && focusAction) {
@@ -7017,6 +9353,13 @@
     ) {
       return;
     }
+    if (
+      dialog === dom.desktopEditorDialog &&
+      state.desktop.editor &&
+      (state.desktop.editor.saving || state.desktop.editor.manualBusy)
+    ) {
+      return;
+    }
     dialog.close();
   }
 
@@ -7647,6 +9990,15 @@
       case "use-official":
         useOfficialTranscriptForActive();
         break;
+      case "set-transcript-view":
+        setDesktopTranscriptView(trigger.dataset.view);
+        break;
+      case "open-translation":
+        void openTranscriptEditor({ focus: "translation" });
+        break;
+      case "edit-transcript":
+        void openTranscriptEditor({ focus: trigger.dataset.focus || "" });
+        break;
       default:
         break;
     }
@@ -7759,6 +10111,22 @@
           if (discardedAudio) discardDesktopAudioSnapshot(discardedAudio);
         }
       });
+    }
+
+    if (dom.desktopEditorDialog) {
+      dom.desktopEditorBody?.addEventListener("click", handleEditorClick);
+      dom.desktopEditorBody?.addEventListener("input", handleEditorInput);
+      dom.desktopEditorBody?.addEventListener("change", handleEditorChange);
+      dom.desktopEditorSave?.addEventListener("click", () => {
+        void saveTranscriptEdits();
+      });
+      dom.desktopEditorReload?.addEventListener("click", () => {
+        void reloadEditorFromConflict();
+      });
+      dom.desktopEditorDialog.addEventListener("cancel", (event) => {
+        if (state.desktop.editor && state.desktop.editor.saving) event.preventDefault();
+      });
+      dom.desktopEditorDialog.addEventListener("close", handleEditorDialogClose);
     }
   }
 
@@ -7930,6 +10298,9 @@
       case "seek-cue":
         seekToCueIndex(Number(trigger.dataset.index));
         break;
+      case "seek-time":
+        seekToMediaTime(Math.max(0, Number(trigger.dataset.time) || 0), true);
+        break;
       case "toggle-play":
         toggleAudioPlayback();
         break;
@@ -8027,6 +10398,16 @@
       previewError: document.getElementById("desktop-preview-error"),
       previewStatus: document.getElementById("desktop-preview-status"),
       previewSave: document.getElementById("desktop-preview-save"),
+      desktopEditorDialog: document.getElementById("desktop-transcript-editor-dialog"),
+      desktopEditorTitle: document.getElementById("desktop-editor-title"),
+      desktopEditorMeta: document.getElementById("desktop-editor-meta"),
+      desktopEditorBody: document.getElementById("desktop-editor-body"),
+      desktopEditorError: document.getElementById("desktop-editor-error"),
+      desktopEditorConflict: document.getElementById("desktop-editor-conflict"),
+      desktopEditorConflictText: document.getElementById("desktop-editor-conflict-text"),
+      desktopEditorStatus: document.getElementById("desktop-editor-status"),
+      desktopEditorSave: document.getElementById("desktop-editor-save"),
+      desktopEditorReload: document.getElementById("desktop-editor-reload"),
     };
     audio = dom.audio;
   }

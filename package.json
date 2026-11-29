@@ -1,6 +1,6 @@
 {
   "name": "french-listening",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "French listening practice with local transcription and WebDAV subtitle sync",
   "author": "écoute contributors",
   "private": true,
@@ -12,7 +12,7 @@
   "scripts": {
     "start": "node server.mjs",
     "dev": "node --watch server.mjs",
-    "desktop:prepare": "node desktop/prepare-vibe.mjs",
+    "desktop:prepare": "node desktop/prepare-vibe.mjs && node desktop/prepare-translation.mjs",
     "desktop": "npm run desktop:prepare && node node_modules/electron/install.js && electron .",
     "desktop:build": "npm run desktop:prepare && electron-builder --win portable --x64 --publish never"
   },
@@ -37,10 +37,12 @@
       "server.mjs",
       "package.json",
       "!desktop/prepare-vibe.mjs",
+      "!desktop/prepare-translation.mjs",
       "!desktop/*.test.mjs"
     ],
     "extraResources": [
       { "from": "build/vibe", "to": "vibe" },
+      { "from": "build/translation", "to": "translation" },
       { "from": "public/demo-fr.mp3", "to": "demo-fr.mp3" }
     ],
     "win": {

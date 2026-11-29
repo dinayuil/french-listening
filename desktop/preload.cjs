@@ -6,6 +6,8 @@ const allowedOrigin = originArg?.slice('--ecoute-origin='.length);
 if (allowedOrigin && window.location.origin === allowedOrigin && window.location.pathname === '/') {
   const methods = [
     'models', 'downloadModel', 'transcribe', 'cancelTranscription', 'getTranscript', 'saveTranscript',
+    'updateTranscript', 'translationModels', 'downloadTranslationModel', 'translationParagraphs',
+    'translateTranscript', 'cancelTranslation',
     'getWebdavSettings', 'setWebdavSettings', 'testWebdav', 'syncWebdav',
     'discardAudioSnapshot',
   ];

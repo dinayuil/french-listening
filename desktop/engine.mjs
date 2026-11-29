@@ -816,5 +816,11 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     return closePromise;
   }
 
-  return { listModels, downloadModel, transcribe, close };
+  async function releaseModel() {
+    ensureOpen();
+    if (busy) throw new EngineError('busy', '请等字幕转录完成后再翻译。');
+    await discardSession();
+  }
+
+  return { listModels, downloadModel, transcribe, releaseModel, close };
 }

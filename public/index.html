@@ -26,6 +26,7 @@
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8.6 8.6"/><path d="M18 14.5V19a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4.5"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.8h6V7M6.5 7l.8 12.2a1 1 0 0 0 1 .8h7.4a1 1 0 0 0 1-.8L17.5 7M10 11v5M14 11v5"/></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 20 4.2-1 10.6-10.6a2.1 2.1 0 0 0-3-3L5.2 16zM13.9 6.3l3 3M4 20h5"/></symbol>
+    <symbol id="i-translate" viewBox="0 0 24 24"><path d="M3.5 5h8M7.5 5v1.8c0 3.2-1.8 5.8-4.4 7M5.6 9.2c1.1 2.2 2.8 3.9 5.1 4.9M12.5 20l4.1-9.6L20.7 20M14 16.2h5.2"/></symbol>
     <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
     <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
     <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7"/></symbol>
@@ -401,6 +402,38 @@
       <footer class="dialog__actions">
         <button class="button button--ghost" type="button" data-close-dialog="desktop-preview-dialog">取消，不保存</button>
         <button class="button button--primary" type="button" id="desktop-preview-save">确认保存</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="dialog dialog--editor" id="desktop-transcript-editor-dialog" aria-labelledby="desktop-editor-title" aria-describedby="desktop-editor-intro">
+    <div class="dialog__form desktop-editor" id="desktop-transcript-editor">
+      <header class="dialog__head">
+        <div>
+          <p class="eyebrow">本机字幕 · 修改</p>
+          <h2 id="desktop-editor-title" tabindex="-1">编辑字幕</h2>
+        </div>
+        <button class="icon-button dialog__close" type="button" data-close-dialog="desktop-transcript-editor-dialog" aria-label="取消并关闭编辑">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </header>
+      <p class="dialog__intro" id="desktop-editor-intro">
+        逐句校对法语字幕，或补充和修改中文译文。时间轴会原样保留，不需要手动填写字幕格式；点「保存修改」才会写入本机。
+      </p>
+      <p class="desktop-editor__meta" id="desktop-editor-meta"></p>
+      <div class="desktop-editor__body" id="desktop-editor-body"></div>
+      <p class="form-error" id="desktop-editor-error" role="alert" hidden></p>
+      <div class="desktop-editor__conflict" id="desktop-editor-conflict" hidden>
+        <p id="desktop-editor-conflict-text"></p>
+        <button class="text-button" type="button" id="desktop-editor-reload">
+          重新载入最新版本（放弃本次修改）
+        </button>
+      </div>
+      <p class="dialog__status" id="desktop-editor-status" role="status" hidden></p>
+      <p class="desktop-editor__cancel-note">点「取消」或关闭窗口不会改动已经保存的字幕。</p>
+      <footer class="dialog__actions">
+        <button class="button button--ghost" type="button" data-close-dialog="desktop-transcript-editor-dialog">取消</button>
+        <button class="button button--primary" type="button" id="desktop-editor-save">保存修改</button>
       </footer>
     </div>
   </dialog>

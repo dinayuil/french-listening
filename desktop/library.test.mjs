@@ -204,7 +204,7 @@ test('confirmed records persist locally and settings never expose the password',
 
   assert.deepEqual(Object.keys(client).sort(), [
     'getTranscript', 'getWebdavSettings', 'saveTranscript',
-    'setWebdavSettings', 'syncTranscripts', 'testWebdav',
+    'setWebdavSettings', 'syncTranscripts', 'testWebdav', 'updateTranscript',
   ]);
   assert.equal('saveDraft' in client, false);
   assert.equal(await client.getTranscript('missing'), null);
@@ -218,7 +218,13 @@ test('confirmed records persist locally and settings never expose the password',
     text: 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nBonjour',
   });
   assert.deepEqual(await client.getTranscript(saved.id), saved);
-  assert.deepEqual(Object.keys(saved).sort(), ['id', 'savedAt', 'source', 'text', 'title']);
+  assert.deepEqual(Object.keys(saved).sort(), ['id', 'revision', 'savedAt', 'source', 'text', 'title']);
+  assert.equal(saved.revision, record(saved).digest);
+  assert.equal('translation' in saved, false, 'a French-only record keeps the v1 shape');
+  assert.equal(
+    JSON.parse(await readFile(join(dataDir, 'transcripts', `${sha256(saved.id)}.json`), 'utf8')).v,
+    1,
+  );
 
   assert.deepEqual(await client.getWebdavSettings(), {
     url: '', username: '', hasPassword: false, enabled: false,
@@ -710,4 +716,238 @@ test('activity payloads are validated before any network access', async t => {
     }),
     /credentials/,
   );
+});
+
+/* --------------------------------------------------------------------------
+   Bilingual revisions and manual edits
+   -------------------------------------------------------------------------- */
+
+test('existing v1 records keep their digest, shape and record version', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const savedAt = '2026-01-02T03:04:05.000Z';
+  const legacy = record({ id: 'legacy', title: 'Ancien', source: 'rss', text: 'Bonjour', savedAt });
+  // A historical v1 record may hold blank French text; it must still be read.
+  const blank = record({ id: 'blank', title: 'Vide', source: 'rss', text: '', savedAt });
+  const folder = '/dav/french-listening/transcripts/';
+  server.files.set(`${folder}${legacy.digest}.json`, Buffer.from(JSON.stringify(legacy)));
+  server.files.set(`${folder}${blank.digest}.json`, Buffer.from(JSON.stringify(blank)));
+
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  assert.deepEqual(await client.syncTranscripts(), { uploaded: 0, downloaded: 2, conflicts: 0 });
+  assert.equal((await client.getTranscript('blank')).text, '');
+  assert.equal((await client.getTranscript('blank')).revision, blank.digest);
+
+  const pulled = await client.getTranscript('legacy');
+  assert.deepEqual(pulled, {
+    id: 'legacy',
+    title: 'Ancien',
+    source: 'rss',
+    text: 'Bonjour',
+    savedAt,
+    revision: legacy.digest,
+  });
+  const currentFile = join(dataDir, 'transcripts', `${sha256('legacy')}.json`);
+  assert.equal(await readFile(currentFile, 'utf8'), JSON.stringify(legacy),
+    'the v1 bytes are unchanged, so the digest still matches');
+
+  // A French-only manual edit also stays v1 and keeps digesting the same shape.
+  const edited = await client.updateTranscript({
+    id: 'legacy', revision: legacy.digest, text: 'Bonjour !',
+  });
+  assert.equal('translation' in edited, false);
+  assert.equal(edited.revision, record(edited).digest);
+  assert.equal(JSON.parse(await readFile(currentFile, 'utf8')).v, 1);
+  assert.deepEqual(await client.syncTranscripts(), { uploaded: 1, downloaded: 0, conflicts: 0 });
+});
+
+test('a confirmed transcript can be edited and a stale editor is blocked', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  const saved = await client.saveTranscript({
+    id: 'editable', title: 'Editable', source: 'rss', text: 'Bonjour',
+  });
+
+  const calls = [];
+  const edited = await client.updateTranscript(
+    { id: 'editable', revision: saved.revision, text: 'Bonjour tout le monde' },
+    { beforeWrite: async (previous, next) => { calls.push([previous, next]); } },
+  );
+  assert.deepEqual(calls, [[saved, edited]]);
+  assert.equal(edited.text, 'Bonjour tout le monde');
+  assert.notEqual(edited.revision, saved.revision);
+  assert.equal(edited.revision, record(edited).digest);
+  assert.ok(Date.parse(edited.savedAt) >= Date.parse(saved.savedAt));
+  assert.equal((await client.getTranscript('editable')).revision, edited.revision);
+
+  // The replaced revision is archived, not lost.
+  const archive = await listFiles(join(dataDir, 'transcripts', 'archive'));
+  assert.equal(archive.some(file => file.endsWith(`${saved.revision}.json`)), true);
+
+  // A second editor still holding the first revision is refused, and nothing
+  // is written or paired.
+  let staleCalls = 0;
+  await assert.rejects(
+    client.updateTranscript(
+      { id: 'editable', revision: saved.revision, text: 'stale write' },
+      { beforeWrite: async () => { staleCalls += 1; } },
+    ),
+    error => {
+      assert.match(error.message, /重新打开/);
+      return true;
+    },
+  );
+  assert.equal(staleCalls, 0);
+  assert.equal((await client.getTranscript('editable')).text, 'Bonjour tout le monde');
+
+  // Two edits inside the same millisecond still publish an ordered timestamp.
+  const editedAt = Date.parse(edited.savedAt);
+  const clock = Date.now;
+  try {
+    Date.now = () => editedAt;
+    const again = await client.updateTranscript({
+      id: 'editable', revision: edited.revision, text: 'Encore une fois',
+    });
+    assert.equal(Date.parse(again.savedAt), editedAt + 1);
+    assert.notEqual(again.revision, edited.revision);
+  } finally {
+    Date.now = clock;
+  }
+
+  // A failing beforeWrite leaves the confirmed revision public and untouched.
+  const current = await client.getTranscript('editable');
+  await assert.rejects(
+    client.updateTranscript(
+      { id: 'editable', revision: current.revision, text: 'lost' },
+      { beforeWrite: async () => { throw new Error('pairing failed'); } },
+    ),
+    /pairing failed/,
+  );
+  assert.deepEqual(await client.getTranscript('editable'), current);
+  await assert.rejects(client.updateTranscript({ id: 'missing', revision: current.revision, text: 'x' }),
+    /还没有保存/);
+});
+
+test('a bilingual revision round-trips through WebDAV v2 and a restart', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const translation = {
+    blocks: [
+      { start: 0, end: 1.5, text: '你好，欢迎收听。' },
+      { start: 1.5, end: 3, text: '今天的话题：巴黎。' },
+      { start: null, end: null, text: '（未计时的补充说明）' },
+    ],
+    needsReview: true,
+  };
+  const text = 'WEBVTT\n\n00:00:00.000 --> 00:00:03.000\nBonjour.';
+
+  const dirA = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  await settings(clientA, server);
+  const saved = await clientA.saveTranscript({
+    id: 'bilingual', title: 'Bilingue', source: 'rss', text, translation,
+  });
+  assert.deepEqual(saved.translation, translation);
+  assert.notEqual(saved.revision, record({ ...saved }).digest, 'the digest covers the translation');
+  assert.deepEqual(await clientA.syncTranscripts(), { uploaded: 1, downloaded: 0, conflicts: 0 });
+
+  const remote = [...server.files.entries()]
+    .find(([path]) => path.endsWith(`${saved.revision}.json`));
+  const raw = JSON.parse(remote[1].toString('utf8'));
+  assert.equal(raw.v, 2);
+  assert.deepEqual(raw.translation, translation);
+  const { digest, ...payload } = raw;
+  assert.equal(sha256(JSON.stringify(payload)), digest, 'the digest covers the translation');
+
+  // A fresh device reads the same bilingual revision, and so does a restart.
+  const dirB = await temporaryDirectory(t);
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  await settings(clientB, server);
+  assert.deepEqual(await clientB.syncTranscripts(), { uploaded: 0, downloaded: 1, conflicts: 0 });
+  const pulled = await clientB.getTranscript('bilingual');
+  assert.deepEqual(pulled.translation, translation);
+  assert.equal(pulled.revision, saved.revision);
+
+  const restarted = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  assert.deepEqual(await restarted.getTranscript('bilingual'), pulled);
+
+  // Editing only the translation keeps the French text and the v2 record.
+  const retranslated = await restarted.updateTranscript({
+    id: 'bilingual',
+    revision: pulled.revision,
+    translation: { blocks: [{ start: 0, end: 3, text: '你好。' }], needsReview: false },
+  });
+  assert.equal(retranslated.text, text);
+  assert.deepEqual(retranslated.translation,
+    { blocks: [{ start: 0, end: 3, text: '你好。' }], needsReview: false });
+
+  // Omitting both fields is a no-op that keeps the revision.
+  assert.deepEqual(
+    await restarted.updateTranscript({ id: 'bilingual', revision: retranslated.revision }),
+    retranslated,
+  );
+
+  // A French edit carries the untouched translation over and marks it for
+  // review, because the blocks were aligned to the previous French text.
+  const frenchEdit = await restarted.updateTranscript({
+    id: 'bilingual', revision: retranslated.revision, text: `${text}\nFin.`,
+  });
+  assert.deepEqual(frenchEdit.translation, {
+    blocks: [{ start: 0, end: 3, text: '你好。' }],
+    needsReview: true,
+  });
+
+  // A translation supplied by the caller keeps its own needsReview value.
+  const supplied = await restarted.updateTranscript({
+    id: 'bilingual',
+    revision: frenchEdit.revision,
+    text: `${text}\nFin.`,
+    translation: { blocks: [{ start: 0, end: 3, text: '你好。' }], needsReview: false },
+  });
+  assert.equal(supplied.translation.needsReview, false);
+
+  // A manual edit cannot blank the French transcript.
+  await assert.rejects(restarted.updateTranscript({
+    id: 'bilingual', revision: supplied.revision, text: '   ',
+  }), /不能为空/);
+  assert.deepEqual(await restarted.getTranscript('bilingual'), supplied);
+
+  // `translation: null` removes the bilingual layer and returns to v1.
+  const stripped = await restarted.updateTranscript({
+    id: 'bilingual', revision: supplied.revision, translation: null,
+  });
+  assert.equal('translation' in stripped, false);
+  assert.equal(stripped.text, supplied.text);
+  assert.equal(
+    JSON.parse(await readFile(join(dirB, 'transcripts', `${sha256('bilingual')}.json`), 'utf8')).v,
+    1,
+  );
+});
+
+test('bilingual payloads are canonicalized and bounded', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  const base = { id: 'bounds', title: 'Bounds', source: 'rss', text: 'Bonjour' };
+  const make = translation => client.saveTranscript({ ...base, translation });
+
+  await assert.rejects(make({ blocks: [{ start: 1, end: 0, text: 'x' }] }), /ends before/);
+  await assert.rejects(make({ blocks: [{ start: 0, end: null, text: 'x' }] }), /both times/);
+  await assert.rejects(make({ blocks: [{ start: -1, end: 1, text: 'x' }] }), /non-negative/);
+  await assert.rejects(make({ blocks: [{ start: 0, end: Number.NaN, text: 'x' }] }), /non-negative/);
+  await assert.rejects(make({ blocks: [{ start: 0, end: 1, text: '\uD800' }] }), /unpaired/);
+  await assert.rejects(make({ blocks: [{ start: 0, end: 1, text: 'x', extra: 1 }] }), /unknown field/);
+  await assert.rejects(make({ blocks: [{ start: 0, end: 1, text: 'x'.repeat(9000) }] }), /too long/);
+  await assert.rejects(make({ blocks: 'nope' }), /must be an array/);
+  await assert.rejects(make({ blocks: [], needsReview: 'yes' }), /needsReview/);
+  await assert.rejects(make({ blocks: [], other: true }), /unknown field/);
+  assert.equal(await client.getTranscript('bounds'), null, 'nothing was written');
+
+  // Canonical form: needsReview defaults to false and -0 folds into 0.
+  const saved = await make({ blocks: [{ start: -0, end: 2, text: '你好 🌍' }] });
+  assert.deepEqual(saved.translation, {
+    blocks: [{ start: 0, end: 2, text: '你好 🌍' }],
+    needsReview: false,
+  });
 });
