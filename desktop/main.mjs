@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createListeningServer } from '../server.mjs';
@@ -7,6 +7,7 @@ import { downloadPodcastAudio } from '../lib/podcasts.mjs';
 import { createEngine } from './engine.mjs';
 import { createEpisodeAudioCache } from './audio-cache.mjs';
 import { createPodcastDownloads } from '../lib/downloads.mjs';
+import { createUpdateService, normalizeAppInfo } from '../lib/updates.mjs';
 import { createTranscriptLibrary } from './library.mjs';
 import { createTranslation, translationParagraphs } from './translation.mjs';
 
@@ -33,6 +34,8 @@ let downloads;
 let transcription;
 let translator;
 let translationJob;
+let updateService;
+let appInfo = normalizeAppInfo({});
 let closing = false;
 app.setName('Ecoute');
 
@@ -42,6 +45,27 @@ const profileDir = isAbsolute(requestedDataDir) ? requestedDataDir
 if (profileDir) {
   await mkdir(profileDir, { recursive: true });
   app.setPath('userData', profileDir);
+}
+
+/**
+ * The packaged app reads its own version and the CI build number embedded by
+ * electron-builder `extraMetadata.ecouteBuildNumber` from the app's
+ * package.json. A local `electron .` run is always unnumbered. Reading happens
+ * in the main process (no renderer file access) and failure degrades to an
+ * unknown version instead of blocking startup.
+ */
+async function loadDesktopAppInfo() {
+  let manifest = null;
+  try {
+    manifest = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'));
+  } catch {
+    manifest = null;
+  }
+  const version = manifest && typeof manifest.version === 'string'
+    ? manifest.version
+    : app.getVersion();
+  const build = app.isPackaged && manifest ? manifest.ecouteBuildNumber : null;
+  return normalizeAppInfo({ version, build });
 }
 
 function belongsToApp(url) {
@@ -91,6 +115,8 @@ function registerDesktopHandlers(library) {
     setWebdavSettings: (settings) => library.setWebdavSettings(settings),
     testWebdav: () => library.testWebdav(),
     syncWebdav: (activity) => library.syncTranscripts(activity),
+    getUpdateInfo: () => ({ ...appInfo }),
+    checkForUpdates: () => updateService.check(),
   };
 
   for (const [name, action] of Object.entries(actions)) {
@@ -205,6 +231,13 @@ async function start() {
   translator = createTranslation({ dataDir, resourceDir: translationResources });
   const library = createTranscriptLibrary({ dataDir, safeStorage });
   downloads = createPodcastDownloads({ dataDir, episodeAudio, library });
+  appInfo = await loadDesktopAppInfo();
+  updateService = typeof globalThis.fetch === 'function'
+    ? createUpdateService({ current: appInfo, platform: 'windows' })
+    : {
+      getInfo: () => ({ ...appInfo }),
+      check: async () => ({ current: { ...appInfo }, latest: null, updateAvailable: false }),
+    };
   registerDesktopHandlers(library);
   server = createListeningServer({ desktop: true, resolveDesktopAudio: pathname => episodeAudio.resolveRequest(pathname) });
   await new Promise((resolve, reject) => {

@@ -34,6 +34,7 @@ import { createTranscriptLibrary } from '../desktop/library.mjs';
 import { translationParagraphs } from '../desktop/translation.mjs';
 import { createPodcastDownloads } from '../lib/downloads.mjs';
 import { downloadPodcastAudio } from '../lib/podcasts.mjs';
+import { createUpdateService, normalizeAppInfo } from '../lib/updates.mjs';
 import { createListeningServer } from '../server.mjs';
 
 const HOST_ADDRESS = '127.0.0.1';
@@ -49,6 +50,36 @@ const APP_SCRIPT = /<script\b[^>]*\bsrc\s*=\s*["'](?:\.\/)?app\.js["'][^>]*>\s*<
 
 const pageFile = fileURLToPath(new URL('../public/index.html', import.meta.url));
 const bridgeFile = fileURLToPath(new URL('./bridge.js', import.meta.url));
+const manifestFile = fileURLToPath(new URL('../package.json', import.meta.url));
+const buildInfoFile = fileURLToPath(new URL('./build-info.json', import.meta.url));
+
+/**
+ * Read the staged app version and optional CI build number. The version comes
+ * from the exact package.json shipped in the APK; `android/prepare.mjs` writes
+ * `mobile/build-info.json` only when `ECOUTE_ANDROID_VERSION_CODE` is set.
+ * A missing build-info file (local build) or unreadable metadata degrades to
+ * an unknown build instead of failing startup.
+ */
+export async function loadAndroidAppInfo({
+  manifestPath = manifestFile,
+  buildInfoPath = buildInfoFile,
+} = {}) {
+  const readJson = async (path) => {
+    try {
+      return JSON.parse(await readFile(path, 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const [manifest, buildInfo] = await Promise.all([
+    readJson(manifestPath),
+    readJson(buildInfoPath),
+  ]);
+  return normalizeAppInfo({
+    version: manifest && typeof manifest.version === 'string' ? manifest.version : null,
+    build: buildInfo && typeof buildInfo === 'object' ? buildInfo.build : null,
+  });
+}
 
 function readCookie(header, name) {
   if (typeof header !== 'string') return null;
@@ -152,6 +183,9 @@ export function createAndroidHost({
   bridgeFile: bridgeOverride,
   maxRpcBytes = MAX_RPC_BYTES,
   downloads: downloadsOverride = null,
+  appInfo: appInfoOverride = null,
+  fetchImpl = undefined,
+  updateTimeoutMs = undefined,
 } = {}) {
   if (typeof dataDir !== 'string' || !dataDir.trim()) {
     throw new TypeError('dataDir must be a non-empty string.');
@@ -181,6 +215,20 @@ export function createAndroidHost({
   const downloadsService = downloadsOverride
     ?? createPodcastDownloads({ dataDir, episodeAudio, library });
 
+  const appInfo = normalizeAppInfo(appInfoOverride ?? {});
+  const updateFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+  const updateService = typeof updateFetch === 'function'
+    ? createUpdateService({
+      current: appInfo,
+      platform: 'android',
+      fetchImpl: updateFetch,
+      timeoutMs: updateTimeoutMs,
+    })
+    : {
+      getInfo: () => ({ ...appInfo }),
+      check: async () => ({ current: { ...appInfo }, latest: null, updateAvailable: false }),
+    };
+
   // Linux/Android has no paired transcript audio snapshot; an exact retained
   // match is a bonus capability, never a shared-record requirement.
   async function matchedTranscript(id) {
@@ -202,6 +250,10 @@ export function createAndroidHost({
     ['translationParagraphs', input => translationParagraphs(input)],
     ['listDownloadedPodcasts', () => downloadsService.list()],
     ['downloadPodcast', episode => downloadsService.download(episode)],
+    // Version/build metadata comes from the staged package.json plus the
+    // optional build-info.json written by android/prepare.mjs.
+    ['getUpdateInfo', () => updateService.getInfo()],
+    ['checkForUpdates', () => updateService.check()],
   ]);
 
   function localHost(request) {
@@ -425,7 +477,8 @@ export function createAndroidHost({
 async function main(argv) {
   const [dataDir, token, key] = argv;
   await mkdir(dataDir, { recursive: true });
-  const host = createAndroidHost({ dataDir, token, key });
+  const appInfo = await loadAndroidAppInfo();
+  const host = createAndroidHost({ dataDir, token, key, appInfo });
   host.server.on('error', (error) => {
     console.error(`écoute Android host failed: ${error?.code ?? 'unknown error'}`);
     process.exitCode = 1;

@@ -84,6 +84,8 @@
     translationParagraphs: (input) => rpc("translationParagraphs", input),
     listDownloadedPodcasts: () => rpc("listDownloadedPodcasts"),
     downloadPodcast: (episode) => rpc("downloadPodcast", episode),
+    getUpdateInfo: () => rpc("getUpdateInfo"),
+    checkForUpdates: () => rpc("checkForUpdates"),
   });
 
   Object.defineProperty(window, "ecouteAndroid", {

@@ -5636,6 +5636,93 @@ button {
   border-left-color: var(--accent);
 }
 
+/* Client updates */
+
+.update-version {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-top: 12px;
+  padding: 11px 12px;
+  background: rgba(255, 255, 255, 0.28);
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--gold);
+  transition:
+    background-color 180ms ease,
+    border-color 180ms ease;
+}
+
+.update-card[data-update-state="available"] {
+  background: var(--surface);
+  border-color: rgba(168, 66, 42, 0.24);
+  border-left-color: var(--accent);
+}
+
+.update-card[data-update-state="error"] {
+  background: rgba(246, 225, 217, 0.42);
+  border-left-color: var(--accent);
+}
+
+.update-card__text {
+  flex: 1 1 230px;
+  min-width: 0;
+}
+
+.update-card__status {
+  color: var(--ink-soft);
+  font-size: 0.73rem;
+  line-height: 1.6;
+}
+
+.update-card[data-update-state="available"] .update-card__status {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.update-card[data-update-state="error"] .update-card__status {
+  color: var(--accent-deep);
+}
+
+.update-card__spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 7px;
+  vertical-align: -1px;
+  border: 1.5px solid rgba(168, 66, 42, 0.24);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+.update-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.update-card__release {
+  font-size: 0.68rem;
+}
+
+@media (max-width: 640px) {
+  .update-card__text {
+    flex-basis: 100%;
+  }
+
+  .update-card__actions {
+    width: 100%;
+  }
+}
+
 /* Generated transcript preview */
 
 .desktop-preview__meta {

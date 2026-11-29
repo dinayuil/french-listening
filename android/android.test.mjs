@@ -3,20 +3,24 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, stat, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, stat, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   ANDROID_DIR,
+  BUILD_INFO_FILE,
   LICENSES,
   NODE_MOBILE,
   REPO_ROOT,
   REQUIRED_APP_FILES,
+  androidBuildNumber,
   defaultAbis,
   elfLoadAlignments,
   planAssets,
   readZipDirectory,
   readZipEntry,
+  writeBuildInfo,
 } from './prepare.mjs';
 
 const appDir = join(ANDROID_DIR, 'app');
@@ -60,6 +64,7 @@ test('运行时资源清单覆盖共享模块且排除测试', async () => {
   assert.ok(REQUIRED_APP_FILES.includes('mobile/host.mjs'));
   assert.ok(REQUIRED_APP_FILES.includes('mobile/bridge.js'));
   assert.ok(REQUIRED_APP_FILES.includes('lib/downloads.mjs'));
+  assert.ok(REQUIRED_APP_FILES.includes('lib/updates.mjs'));
   assert.ok(REQUIRED_APP_FILES.includes('desktop/audio-cache.mjs'));
   assert.ok(REQUIRED_APP_FILES.includes('desktop/translation.mjs'));
 
@@ -126,6 +131,42 @@ test('应用构建固定 SDK/NDK/CMake 与版本来源', async () => {
   assert.ok(pkg.version);
   assert.match(gradle, /abiFilters\(\*abis\)/);
   assert.match(gradle, /useLegacyPackaging = false/);
+});
+
+test('Android 构建号只来自 CI 环境，并写入 staged build-info.json', async (t) => {
+  assert.equal(androidBuildNumber({}), null);
+  assert.equal(androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: '' }), null);
+  assert.equal(androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: '42' }), 42);
+  assert.equal(androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: ' 42 ' }), 42);
+  assert.throws(() => androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: '0' }), /正整数/);
+  assert.throws(() => androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: '1.5' }), /正整数/);
+  assert.throws(() => androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: 'abc' }), /正整数/);
+  assert.throws(
+    () => androidBuildNumber({ ECOUTE_ANDROID_VERSION_CODE: '9007199254740992' }),
+    /安全整数/,
+  );
+
+  const out = await mkdtemp(join(tmpdir(), 'ecoute-build-info-'));
+  t.after(() => rm(out, { recursive: true, force: true }));
+  const body = await writeBuildInfo({ out, build: 42 });
+  assert.equal(body, '{\n  "build": 42\n}\n');
+  assert.equal(BUILD_INFO_FILE, 'mobile/build-info.json');
+  const staged = JSON.parse(await readFile(join(out, 'assets', 'app', BUILD_INFO_FILE), 'utf8'));
+  assert.deepEqual(staged, { build: 42 });
+
+  await writeBuildInfo({ out, build: null });
+  const local = JSON.parse(await readFile(join(out, 'assets', 'app', BUILD_INFO_FILE), 'utf8'));
+  assert.deepEqual(local, { build: null });
+});
+
+test('Android 宿主读取 staged 版本与可选构建信息', async () => {
+  const host = await read(REPO_ROOT, 'mobile', 'host.mjs');
+  assert.match(host, /build-info\.json/);
+  assert.match(host, /loadAndroidAppInfo/);
+  assert.match(host, /getUpdateInfo/);
+  assert.match(host, /checkForUpdates/);
+  // 构建号来自 staged 文件，不在宿主里读取原生环境变量。
+  assert.doesNotMatch(host, /process\.env\.ECOUTE_ANDROID_VERSION_CODE/);
 });
 
 test('release 签名来自 .signing 或四个环境变量，且不打印密钥', async () => {

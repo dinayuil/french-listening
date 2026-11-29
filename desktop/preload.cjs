@@ -9,6 +9,7 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.location
     'updateTranscript', 'translationModels', 'downloadTranslationModel', 'translationParagraphs',
     'translateTranscript', 'cancelTranslation',
     'getWebdavSettings', 'setWebdavSettings', 'testWebdav', 'syncWebdav',
+    'getUpdateInfo', 'checkForUpdates',
     'discardAudioSnapshot',
     'listDownloadedPodcasts', 'downloadPodcast',
   ];

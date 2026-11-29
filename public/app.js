@@ -15,6 +15,8 @@
     desktopModel: "ecoute.desktop.model.v1",
     desktopTranslationModel: "ecoute.desktop.translation-model.v1",
     webdavActivity: "ecoute.webdav.activity.v1",
+    updateLastCheck: "ecoute.update.last-check.v1",
+    updateSeenTag: "ecoute.update.seen-tag.v1",
   };
 
   const SUPPORTED_TRANSLATION_MODELS = new Set(["hymt-7b", "hymt-1.8b"]);
@@ -38,6 +40,9 @@
   const TRANSCRIPT_TIMEOUT_MS = 25000;
   const TRANSCRIPT_SLOW_MS = 9000;
   const VIDEO_SLOW_MS = 6500;
+  const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+  const UPDATE_CHECK_START_DELAY_MS = 4000;
+  const UPDATE_CHECK_RETRY_GAP_MS = 60000;
   const YT_API_TIMEOUT_MS = 15000;
   const EPISODE_BATCH = 20;
   const RATES = [0.75, 1, 1.25, 1.5];
@@ -189,6 +194,21 @@
         historyLastSyncedAt: 0,
         initialSyncScheduled: false,
         lastSync: null,
+      },
+      updates: {
+        supported: false,
+        info: null,
+        infoStatus: "idle",
+        latest: null,
+        updateAvailable: false,
+        status: "idle",
+        error: "",
+        lastCheckAt: 0,
+        lastAttemptAt: 0,
+        retryOnReconnect: false,
+        seenTag: "",
+        timer: null,
+        requestToken: 0,
       },
     },
   };
@@ -6639,6 +6659,7 @@
     if (desktop.webdav.error) setWebdavFeedback(desktop.webdav.error, "error");
     else setWebdavFeedback("", "");
     openModal(dom.desktopSettingsDialog);
+    refreshUpdatesPanel();
     if (!isAndroidClient()) {
       renderDesktopModelList();
       renderTranslationModelList();
@@ -6710,9 +6731,401 @@
     if (!api) return;
     setupDesktopTaskProgress(api);
     loadDesktopActivity();
+    initClientUpdates();
     renderDesktopSidebarStatus();
     if (!isAndroidClient()) void loadDesktopModels();
     void loadDesktopWebdavSettings();
+  }
+
+  /* ------------------------------------------------------------------
+     Client updates (GitHub Releases)
+     ------------------------------------------------------------------ */
+
+  function clientUpdateApi() {
+    const api = clientApi();
+    return api && typeof api.checkForUpdates === "function" ? api : null;
+  }
+
+  function updateScalar(value, limit = 80) {
+    let text = "";
+    if (typeof value === "string") text = value;
+    else if (typeof value === "number" && Number.isFinite(value)) text = String(value);
+    if (!text) return "";
+    text = wellFormedText(text).replace(/\s+/g, " ").trim();
+    return text ? clipText(text, limit) : "";
+  }
+
+  function updateExternalUrl(value) {
+    const url = shareableHttpUrl(value);
+    return url && url.startsWith("https://") ? url : null;
+  }
+
+  function updateSettingsInfo(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const version = updateScalar(raw.version, 40);
+    const build = updateScalar(raw.build, 60);
+    return version || build ? { version, build } : null;
+  }
+
+  function updateReleaseInfo(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const version = updateScalar(raw.version, 40);
+    const tag = updateScalar(raw.tag, 80);
+    if (!version && !tag) return null;
+    const releaseUrl = updateExternalUrl(raw.releaseUrl);
+    const downloadUrl = updateExternalUrl(raw.downloadUrl);
+    // A release without an HTTPS page is not useful to show; the native side
+    // already reports those as latest: null.
+    if (!releaseUrl && !downloadUrl) return null;
+    return {
+      version,
+      build: updateScalar(raw.build, 60),
+      tag,
+      releaseUrl,
+      downloadUrl,
+    };
+  }
+
+  // `latest: null` means the native check could not produce usable release
+  // metadata (offline, rate limit, bad asset). It is not an up-to-date answer.
+  function parseUpdateResult(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const latest = updateReleaseInfo(raw.latest);
+    if (!latest) return null;
+    return {
+      current: updateSettingsInfo(raw.current),
+      latest,
+      updateAvailable: raw.updateAvailable === true,
+    };
+  }
+
+  function updateReleaseIdentity(release) {
+    if (!release) return "";
+    return release.tag || [release.version, release.build].filter(Boolean).join("-");
+  }
+
+  function updateDisplayVersion(release) {
+    if (!release) return "";
+    if (release.version) return /^\d/.test(release.version) ? `v${release.version}` : release.version;
+    return release.tag || "";
+  }
+
+  function updateReleaseLabel(release) {
+    if (!release) return "";
+    const version = updateDisplayVersion(release);
+    const build = release.build ? `构建 ${release.build}` : "";
+    if (version && build) return `${version}（${build}）`;
+    return version || build;
+  }
+
+  function updateVersionLine(info) {
+    if (info) {
+      const parts = [];
+      const version = updateDisplayVersion(info);
+      if (version) parts.push(version);
+      if (info.build) parts.push(`构建 ${info.build}`);
+      if (parts.length) {
+        return parts[0].startsWith("构建 ") ? `当前${parts[0]}` : `当前 ${parts.join(" · ")}`;
+      }
+      return "当前版本未知";
+    }
+    return state.desktop.updates.infoStatus === "loading" ||
+      state.desktop.updates.infoStatus === "idle"
+      ? "正在读取当前版本…"
+      : "当前版本未知";
+  }
+
+  function updateCheckedAtLabel(timestamp) {
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return "";
+    try {
+      return new Intl.DateTimeFormat("zh-CN", {
+        month: "long",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(date);
+    } catch {
+      return formatShortDate(date);
+    }
+  }
+
+  function updateStatusMessage() {
+    const updates = state.desktop.updates;
+    const knownLatest = updates.updateAvailable ? updates.latest : null;
+    switch (updates.status) {
+      case "checking":
+        return "正在向 GitHub Releases 检查新版本…";
+      case "error":
+        return knownLatest
+          ? "这次没有检查成功，仍可下载上次发现的新版本。"
+          : updates.error || "暂时无法检查更新，请稍后重试。";
+      case "current":
+        return "已是最新版本。";
+      case "available": {
+        const label = updateReleaseLabel(knownLatest);
+        return label
+          ? `发现新版本 ${label}。下载后按系统提示安装。`
+          : "发现新版本。下载后按系统提示安装。";
+      }
+      default: {
+        if (updates.lastCheckAt) {
+          const at = updateCheckedAtLabel(updates.lastCheckAt);
+          if (at) return `上次检查：${at}。`;
+        }
+        return "从 GitHub Releases 检查新版本。";
+      }
+    }
+  }
+
+  function renderUpdates() {
+    const updates = state.desktop.updates;
+    const section = dom.updateSection;
+    if (!section) return;
+    const visible = Boolean(state.desktop.available && updates.supported);
+    section.hidden = !visible;
+    if (!visible) return;
+
+    const checking = updates.status === "checking";
+    section.setAttribute("aria-busy", checking ? "true" : "false");
+    section.dataset.updateState = updates.status;
+    if (dom.updateCard) dom.updateCard.dataset.updateState = updates.status;
+    if (dom.updateVersion) dom.updateVersion.textContent = updateVersionLine(updates.info);
+
+    if (dom.updateStatus) {
+      dom.updateStatus.replaceChildren(
+        ...(checking ? [h("span", { class: "update-card__spinner", "aria-hidden": "true" })] : []),
+        h("span", { text: updateStatusMessage() }),
+      );
+    }
+
+    const knownLatest = updates.updateAvailable ? updates.latest : null;
+    if (dom.updateCheck) {
+      dom.updateCheck.disabled = checking;
+      dom.updateCheck.setAttribute("aria-busy", checking ? "true" : "false");
+      dom.updateCheck.textContent = checking
+        ? "正在检查…"
+        : updates.status === "error"
+          ? "重试检查"
+          : "检查更新";
+    }
+
+    const downloadUrl = knownLatest ? knownLatest.downloadUrl : "";
+    const releaseUrl = knownLatest ? knownLatest.releaseUrl : "";
+    const primaryUrl = downloadUrl || releaseUrl;
+    if (dom.updateDownload) {
+      dom.updateDownload.hidden = !primaryUrl;
+      if (primaryUrl) {
+        dom.updateDownload.href = primaryUrl;
+        dom.updateDownload.title = downloadUrl
+          ? "在浏览器中下载新版安装包"
+          : "在浏览器中打开新版发布页";
+        if (dom.updateDownloadLabel) {
+          dom.updateDownloadLabel.textContent = downloadUrl ? "下载新版" : "打开发布页";
+        }
+      } else {
+        dom.updateDownload.removeAttribute("href");
+      }
+    }
+    if (dom.updateRelease) {
+      const showNotesLink = Boolean(downloadUrl && releaseUrl);
+      dom.updateRelease.hidden = !showNotesLink;
+      if (showNotesLink) dom.updateRelease.href = releaseUrl;
+      else dom.updateRelease.removeAttribute("href");
+    }
+  }
+
+  function readUpdateLastCheck() {
+    const stored = readJson(STORAGE.updateLastCheck, null);
+    const date = typeof stored === "string" ? parseDate(stored) : null;
+    if (!date) return 0;
+    const time = date.getTime();
+    return time > 0 && time <= Date.now() ? time : 0;
+  }
+
+  function updateCheckDue() {
+    const updates = state.desktop.updates;
+    if (!updates.lastCheckAt) return true;
+    return Date.now() - updates.lastCheckAt >= UPDATE_CHECK_INTERVAL_MS;
+  }
+
+  function updateRetryGapRemaining() {
+    const updates = state.desktop.updates;
+    if (!updates.lastAttemptAt) return 0;
+    return Math.max(0, UPDATE_CHECK_RETRY_GAP_MS - (Date.now() - updates.lastAttemptAt));
+  }
+
+  function setupUpdateLinkTargets() {
+    const opensNewWindow = state.platform === PLATFORM.desktop;
+    for (const anchor of [dom.updateDownload, dom.updateRelease]) {
+      if (!anchor) continue;
+      if (opensNewWindow) {
+        anchor.setAttribute("target", "_blank");
+        anchor.setAttribute("rel", "noopener noreferrer");
+      } else {
+        // Android's WebViewClient opens main-frame http(s) links externally;
+        // a plain same-target anchor is what reaches shouldOverrideUrlLoading.
+        anchor.removeAttribute("target");
+        anchor.setAttribute("rel", "noreferrer");
+      }
+    }
+  }
+
+  function scheduleAutoUpdateCheck(delay = UPDATE_CHECK_START_DELAY_MS, options = {}) {
+    const updates = state.desktop.updates;
+    if (!updates.supported || updates.timer || updates.status === "checking") return;
+    const force = options.force === true || updates.retryOnReconnect === true;
+    if (!force && !updateCheckDue()) return;
+    const wait = Math.max(0, Number(delay) || 0);
+    // A reconnect/foreground trigger that lands inside the failed-check gap is
+    // still useful. Wait out the rest of the gap instead of dropping it.
+    const gap = updateRetryGapRemaining();
+    updates.timer = window.setTimeout(() => {
+      updates.timer = null;
+      void checkClientUpdates({ automatic: true, force });
+    }, gap > 0 ? Math.max(wait, gap) : wait);
+  }
+
+  async function loadUpdateInfo() {
+    const api = clientUpdateApi();
+    const updates = state.desktop.updates;
+    if (!api || typeof api.getUpdateInfo !== "function") {
+      if (!updates.info) updates.infoStatus = "error";
+      renderUpdates();
+      return;
+    }
+    if (updates.infoStatus === "loading") return;
+    updates.infoStatus = "loading";
+    try {
+      const info = updateSettingsInfo(await api.getUpdateInfo());
+      if (info) updates.info = info;
+      updates.infoStatus = updates.info ? "ready" : "error";
+    } catch (error) {
+      updates.infoStatus = updates.info ? "ready" : "error";
+      console.warn("écoute: update info failed", error);
+    }
+    renderUpdates();
+  }
+
+  function applyUpdateResult(result) {
+    const updates = state.desktop.updates;
+    const now = Date.now();
+    if (result.current) updates.info = result.current;
+    if (updates.info) updates.infoStatus = "ready";
+    updates.latest = result.latest;
+    updates.updateAvailable = result.updateAvailable === true;
+    updates.status = updates.updateAvailable ? "available" : "current";
+    updates.error = "";
+    updates.retryOnReconnect = false;
+    updates.lastAttemptAt = now;
+    // Only a usable release answer starts the 12 hour cooldown; a failed or
+    // rate-limited check must stay retryable.
+    updates.lastCheckAt = now;
+    writeJson(STORAGE.updateLastCheck, new Date(now).toISOString());
+
+    if (updates.updateAvailable) {
+      const identity = updateReleaseIdentity(result.latest);
+      if (identity && updates.seenTag !== identity) {
+        const settingsOpen = Boolean(dom.desktopSettingsDialog && dom.desktopSettingsDialog.open);
+        updates.seenTag = identity;
+        writeJson(STORAGE.updateSeenTag, identity);
+        if (!settingsOpen) {
+          showToast(
+            `发现新版本 ${updateReleaseLabel(result.latest) || identity}，可在「客户端设置」中下载。`,
+            { duration: 6500 },
+          );
+        }
+      }
+    }
+    renderUpdates();
+  }
+
+  async function checkClientUpdates(options = {}) {
+    const api = clientUpdateApi();
+    const updates = state.desktop.updates;
+    const manual = options.manual === true;
+    if (!api || !updates.supported || updates.status === "checking") return false;
+    if (manual && updates.timer) {
+      window.clearTimeout(updates.timer);
+      updates.timer = null;
+    }
+
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    if (offline) {
+      if (!manual) {
+        // Remember that this automatic check could not run, so the next online
+        // event can retry it even inside the 12 hour cooldown.
+        updates.retryOnReconnect = true;
+        return false;
+      }
+      updates.status = "error";
+      updates.error = "当前没有网络连接，联网后再试一次。";
+      renderUpdates();
+      return false;
+    }
+
+    if (!manual) {
+      if (!options.force && !updateCheckDue()) return false;
+      const now = Date.now();
+      if (updates.lastAttemptAt && now - updates.lastAttemptAt < UPDATE_CHECK_RETRY_GAP_MS) {
+        scheduleAutoUpdateCheck(updateRetryGapRemaining(), { force: options.force === true });
+        return false;
+      }
+    }
+
+    updates.requestToken += 1;
+    const token = updates.requestToken;
+    updates.status = "checking";
+    updates.error = "";
+    updates.lastAttemptAt = Date.now();
+    renderUpdates();
+
+    try {
+      const parsed = parseUpdateResult(await api.checkForUpdates());
+      if (token !== updates.requestToken) return false;
+      if (!parsed) {
+        updates.status = "error";
+        updates.error = "暂时无法获取新版本信息，请稍后重试。";
+        renderUpdates();
+        return false;
+      }
+      applyUpdateResult(parsed);
+      return true;
+    } catch (error) {
+      if (token !== updates.requestToken) return false;
+      updates.status = "error";
+      updates.error = "暂时无法检查更新，请稍后重试。";
+      console.warn("écoute: update check failed", error);
+      renderUpdates();
+      return false;
+    }
+  }
+
+  function initClientUpdates() {
+    const updates = state.desktop.updates;
+    updates.supported = Boolean(state.desktop.available && clientUpdateApi());
+    setupUpdateLinkTargets();
+    if (!updates.supported) {
+      renderUpdates();
+      return;
+    }
+    updates.lastCheckAt = readUpdateLastCheck();
+    const storedSeen = readJson(STORAGE.updateSeenTag, "");
+    updates.seenTag = typeof storedSeen === "string" ? updateScalar(storedSeen, 120) : "";
+    renderUpdates();
+    void loadUpdateInfo();
+    // A restart has the cooldown but not the previously found release, so make
+    // one non-blocking startup check instead of hiding a known update behind
+    // the cooldown. Online/foreground checks still respect the 12 hours.
+    scheduleAutoUpdateCheck(UPDATE_CHECK_START_DELAY_MS, { force: true });
+  }
+
+  function refreshUpdatesPanel() {
+    const updates = state.desktop.updates;
+    if (!updates.supported) return;
+    renderUpdates();
+    if (!updates.info && updates.infoStatus !== "loading") void loadUpdateInfo();
+    if (updateCheckDue()) scheduleAutoUpdateCheck(300);
   }
 
   /* ------------------------------------------------------------------
@@ -12254,6 +12667,9 @@
       case "retry-models":
         void loadDesktopModels();
         break;
+      case "check-updates":
+        void checkClientUpdates({ manual: true });
+        break;
       case "download-model":
         void downloadDesktopModel(trigger.dataset.id);
         break;
@@ -12754,6 +13170,16 @@
       confirmSubmit: document.getElementById("confirm-submit"),
       desktopSettingsDialog: document.getElementById("desktop-settings-dialog"),
       desktopSettingsForm: document.getElementById("desktop-settings-form"),
+      updateSection: document.getElementById("desktop-update-section"),
+      updateCard: document.getElementById("desktop-update-card"),
+      updateVersion: document.getElementById("desktop-update-version"),
+      updateStatus: document.getElementById("desktop-update-status"),
+      updateCheck: document.getElementById("desktop-update-check"),
+      updateDownload: document.getElementById("desktop-update-download"),
+      updateDownloadLabel: document.querySelector(
+        "#desktop-update-download [data-update-download-label]",
+      ),
+      updateRelease: document.getElementById("desktop-update-release"),
       desktopModelList: document.getElementById("desktop-model-list"),
       desktopModelSummary: document.getElementById("desktop-model-summary"),
       desktopTranslationModelList: document.getElementById("desktop-translation-model-list"),
@@ -12806,9 +13232,14 @@
       flushListeningHistory();
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") flushListeningHistory();
+      if (document.visibilityState === "hidden") {
+        flushListeningHistory();
+        return;
+      }
+      scheduleAutoUpdateCheck(1200);
     });
     window.addEventListener("online", () => {
+      scheduleAutoUpdateCheck(800);
       if (!state.desktop.available) return;
       const webdav = state.desktop.webdav;
       if (!webdav.settings || !webdav.settings.enabled) return;

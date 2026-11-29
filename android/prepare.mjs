@@ -56,10 +56,14 @@ export const REQUIRED_APP_FILES = Object.freeze([
   'mobile/bridge.js',
   'lib/podcasts.mjs',
   'lib/downloads.mjs',
+  'lib/updates.mjs',
   'desktop/library.mjs',
   'desktop/translation.mjs',
   'desktop/audio-cache.mjs',
 ]);
+
+/** 生成到 APK assets 的构建信息文件名（相对运行时根）。 */
+export const BUILD_INFO_FILE = 'mobile/build-info.json';
 
 /** 这些目录整体拷贝（保持相对路径）。 */
 export const REQUIRED_APP_DIRS = Object.freeze(['public']);
@@ -84,6 +88,37 @@ export function defaultAbis(env = process.env) {
     }
   }
   return [...new Set(abis)];
+}
+
+/**
+ * 仅当 CI/发布环境显式提供正整数构建号时才返回数字，本地构建返回 null。
+ * 这与 android/app/build.gradle 的 versionCode 同源（ECOUTE_ANDROID_VERSION_CODE）。
+ */
+export function androidBuildNumber(env = process.env) {
+  const raw = typeof env?.ECOUTE_ANDROID_VERSION_CODE === 'string'
+    ? env.ECOUTE_ANDROID_VERSION_CODE.trim()
+    : '';
+  if (!raw) return null;
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`ECOUTE_ANDROID_VERSION_CODE 必须是正整数，当前为「${raw}」`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`ECOUTE_ANDROID_VERSION_CODE 超出安全整数范围：「${raw}」`);
+  }
+  return value;
+}
+
+/**
+ * 写入 `mobile/build-info.json`。宿主只读取该文件，缺失时自然回退为未知构建号，
+ * 因此本地构建无需携带任何构建元数据。
+ */
+export async function writeBuildInfo({ out, build = null }) {
+  const directory = join(out, 'assets', 'app', 'mobile');
+  await mkdir(directory, { recursive: true });
+  const body = `${JSON.stringify({ build }, null, 2)}\n`;
+  await writeFile(join(directory, 'build-info.json'), body);
+  return body;
 }
 
 export async function sha256File(path) {
@@ -366,18 +401,22 @@ export async function stage({
   out = join(ANDROID_DIR, 'app', 'prepared'),
   cacheDir = join(ANDROID_DIR, '.cache'),
   abis = defaultAbis(),
+  env = process.env,
   log = message => console.log(`[prepare] ${message}`),
   fetchImpl = fetch,
   skipNative = false,
 } = {}) {
   assertSafeOutput(out);
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  // 先校验环境变量，避免在清理输出目录后才失败。
+  const build = androidBuildNumber(env);
   const files = await planAssets({ root });
 
   await rm(out, { recursive: true, force: true });
   await mkdir(join(out, 'assets', 'app'), { recursive: true });
 
   const assets = await copyAssets({ files, out, log });
+  await writeBuildInfo({ out, build });
   const licenses = await stageLicenses({ cacheDir, out, log, fetchImpl });
   let native = { libs: {}, includes: 0, bytes: 0, skipped: true };
   if (!skipNative) {
@@ -387,6 +426,8 @@ export async function stage({
 
   const summary = {
     appVersion: manifest.version,
+    build,
+    buildInfo: BUILD_INFO_FILE,
     nodeMobile: { version: NODE_MOBILE.version, asset: NODE_MOBILE.asset, sha256: NODE_MOBILE.sha256 },
     abis,
     assets,
@@ -395,7 +436,7 @@ export async function stage({
     generatedBy: 'android/prepare.mjs',
   };
   await writeFile(join(out, 'staging.json'), `${JSON.stringify(summary, null, 2)}\n`);
-  log(`完成：Ecoute ${manifest.version}，ABI ${abis.join(', ')}`);
+  log(`完成：Ecoute ${manifest.version}${build ? ` build ${build}` : ''}，ABI ${abis.join(', ')}`);
   return summary;
 }
 

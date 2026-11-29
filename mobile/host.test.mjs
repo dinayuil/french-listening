@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { createAndroidHost, createAndroidSafeStorage } from './host.mjs';
+import { createAndroidHost, createAndroidSafeStorage, loadAndroidAppInfo } from './host.mjs';
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -205,6 +205,8 @@ test('bridge script is public, deferred and contains no credential', async (t) =
   assert.match(script, /history\.replaceState/);
   assert.match(script, /listDownloadedPodcasts/);
   assert.match(script, /downloadPodcast/);
+  assert.match(script, /getUpdateInfo/);
+  assert.match(script, /checkForUpdates/);
   assert.ok(!script.includes(token));
   assert.ok(!script.includes(key));
   for (const engine of ['transcribe', 'downloadModel', 'translateTranscript', 'translationModels']) {
@@ -295,6 +297,98 @@ test('downloaded podcasts are listed and requested through the shared service', 
 
   await host.close();
   assert.equal(closed, true);
+});
+
+test('version and update checks use the injected fetch, not the real network', async (t) => {
+  const payload = {
+    tag_name: 'v0.2.0-build.3',
+    draft: false,
+    prerelease: false,
+    assets: [
+      { name: 'Ecoute-0.2.0-Android.apk', state: 'uploaded', size: 4096 },
+    ],
+  };
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    return { ok: true, status: 200, json: async () => payload };
+  };
+  const { token, port } = await startHost(t, {
+    appInfo: { version: '0.2.0', build: 2 },
+    fetchImpl,
+  });
+
+  assert.deepEqual(await rpcOk(port, token, 'getUpdateInfo'), { version: '0.2.0', build: 2 });
+
+  const result = await rpcOk(port, token, 'checkForUpdates');
+  assert.deepEqual(result.current, { version: '0.2.0', build: 2 });
+  assert.equal(result.updateAvailable, true);
+  assert.equal(result.latest.version, '0.2.0');
+  assert.equal(result.latest.build, 3);
+  assert.equal(result.latest.tag, 'v0.2.0-build.3');
+  assert.equal(result.latest.releaseUrl,
+    'https://github.com/dinayuil/french-listening/releases/tag/v0.2.0-build.3');
+  assert.equal(result.latest.downloadUrl,
+    'https://github.com/dinayuil/french-listening/releases/download/v0.2.0-build.3/Ecoute-0.2.0-Android.apk');
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url,
+    'https://api.github.com/repos/dinayuil/french-listening/releases/latest');
+  assert.equal(calls[0].options.credentials, 'omit');
+  assert.equal(calls[0].options.redirect, 'error');
+  assert.equal(calls[0].options.headers.Authorization, undefined);
+});
+
+test('an unknown local build reports null and does not nag on the same version', async (t) => {
+  const payload = {
+    tag_name: 'v0.2.0-build.3',
+    draft: false,
+    prerelease: false,
+    assets: [
+      { name: 'Ecoute-0.2.0-Android.apk', state: 'uploaded', size: 4096 },
+    ],
+  };
+  const { token, port } = await startHost(t, {
+    appInfo: { version: '0.2.0', build: null },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => payload }),
+  });
+
+  assert.deepEqual(await rpcOk(port, token, 'getUpdateInfo'), { version: '0.2.0', build: null });
+  const result = await rpcOk(port, token, 'checkForUpdates');
+  assert.deepEqual(result.current, { version: '0.2.0', build: null });
+  assert.equal(result.updateAvailable, false);
+  assert.equal(result.latest.build, 3);
+});
+
+test('loadAndroidAppInfo reads the staged manifest and optional build-info', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'ecoute-android-info-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const manifestPath = join(directory, 'package.json');
+  const buildInfoPath = join(directory, 'build-info.json');
+  await writeFile(manifestPath, JSON.stringify({ version: '0.2.0' }));
+
+  assert.deepEqual(await loadAndroidAppInfo({ manifestPath, buildInfoPath }),
+    { version: '0.2.0', build: null });
+
+  await writeFile(buildInfoPath, JSON.stringify({ build: 42 }));
+  assert.deepEqual(await loadAndroidAppInfo({ manifestPath, buildInfoPath }),
+    { version: '0.2.0', build: 42 });
+
+  await writeFile(buildInfoPath, JSON.stringify({ build: '43' }));
+  assert.deepEqual(await loadAndroidAppInfo({ manifestPath, buildInfoPath }),
+    { version: '0.2.0', build: 43 });
+
+  await writeFile(buildInfoPath, JSON.stringify({ build: 0 }));
+  assert.deepEqual(await loadAndroidAppInfo({ manifestPath, buildInfoPath }),
+    { version: '0.2.0', build: null });
+
+  await writeFile(buildInfoPath, '{not json');
+  assert.deepEqual(await loadAndroidAppInfo({ manifestPath, buildInfoPath }),
+    { version: '0.2.0', build: null });
+
+  await rm(manifestPath);
+  assert.deepEqual(await loadAndroidAppInfo({ manifestPath, buildInfoPath }),
+    { version: null, build: null });
 });
 
 test('RPC rejects wrong token, origin, host, method and oversize bodies', async (t) => {

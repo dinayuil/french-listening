@@ -68,19 +68,10 @@ jobs:
         run: npm ci
 
       - name: Run desktop tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          FILES=(desktop/audio-cache.test.mjs desktop/library.test.mjs desktop/translation.test.mjs)
-          if [ -f lib/downloads.test.mjs ]; then
-            FILES+=(lib/downloads.test.mjs)
-          else
-            echo "::warning::lib/downloads.test.mjs is not present; that suite is skipped."
-          fi
-          node --test "${FILES[@]}"
+        run: node --test desktop/audio-cache.test.mjs desktop/library.test.mjs desktop/translation.test.mjs lib/downloads.test.mjs lib/updates.test.mjs
 
       - name: Build portable executable
-        run: npm run desktop:build
+        run: npm run desktop:build -- "-c.extraMetadata.ecouteBuildNumber=$env:GITHUB_RUN_NUMBER"
 
       - name: Verify portable executable
         shell: bash
@@ -106,6 +97,7 @@ jobs:
           fi
           echo "Verified $EXE ($SIZE bytes)."
           sha256sum "$EXE"
+          node -e 'const assert = require("node:assert/strict"); const metadata = JSON.parse(require("@electron/asar").extractFile("dist/win-unpacked/resources/app.asar", "package.json")); assert.equal(metadata.version, process.env.VERSION); assert.equal(Number(metadata.ecouteBuildNumber), Number(process.env.GITHUB_RUN_NUMBER));'
 
       - name: Upload portable executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -148,6 +140,8 @@ jobs:
         run: node --test mobile/host.test.mjs
 
       - name: Prepare Android assets
+        env:
+          ECOUTE_ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: node android/prepare.mjs
 
       - name: Verify Android packaging inputs
@@ -296,6 +290,7 @@ jobs:
             exit 1
           fi
           "$ZIPALIGN" -c -P 16 -v 4 "$APK"
+          unzip -p "$APK" assets/app/mobile/build-info.json | node -e 'const assert = require("node:assert/strict"); const info = JSON.parse(require("node:fs").readFileSync(0)); assert.equal(info.build, Number(process.env.VERSION_CODE));'
 
           AAPT=""
           for candidate in "$BUILD_TOOLS_DIR/aapt2" "$BUILD_TOOLS_DIR/aapt"; do
