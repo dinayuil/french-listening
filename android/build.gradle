@@ -1,0 +1,4 @@
+// 固定版本，改动需同步 CI 缓存与 android/README 说明。
+plugins {
+    id 'com.android.application' version '8.7.3' apply false
+}

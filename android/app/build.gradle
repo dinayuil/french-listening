@@ -1,0 +1,158 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 版本号来自仓库根 package.json；versionCode 由 CI 环境提供，缺省 1。
+def repoPackage = new groovy.json.JsonSlurper().parse(file("$projectDir/../../package.json"))
+def appVersionName = repoPackage.version.toString()
+def versionCodeText = (System.getenv('ECOUTE_ANDROID_VERSION_CODE') ?: '1').trim()
+if (!(versionCodeText ==~ /\d+/)) {
+    throw new GradleException("ECOUTE_ANDROID_VERSION_CODE 必须是整数，当前为「${versionCodeText}」")
+}
+def appVersionCode = versionCodeText.toInteger()
+
+// prepare.mjs 生成的原生库、头文件与 assets。
+def preparedDir = file("$projectDir/prepared")
+def abis = (System.getenv('ECOUTE_ANDROID_ABIS') ?: 'arm64-v8a,x86_64,armeabi-v7a')
+        .split(',')*.trim().findAll { it }
+
+// 签名材料只保留在本仓库被忽略的 android/.signing/ 中，不提交到 Git、不写日志；
+// CI 由 GitHub Actions Secrets 提供四个 ECOUTE_ANDROID_* 环境变量。
+// 本地默认读取 release.p12 + signing.json（alias/storePassword/keyPassword）；
+// 环境变量可覆盖同名项；两者都没有时 release 构建为未签名（CI 可再用 apksigner 签名）。
+def signingDir = file("$rootDir/.signing")
+def localSigningFile = new File(signingDir, 'signing.json')
+def localSigning = [:]
+if (localSigningFile.isFile()) {
+    def parsed = new groovy.json.JsonSlurper().parse(localSigningFile)
+    if (parsed instanceof Map) localSigning = parsed
+}
+def signingValue = { String envName, String jsonKey ->
+    def fromEnv = System.getenv(envName)
+    if (fromEnv != null && !fromEnv.trim().isEmpty()) return fromEnv.trim()
+    def fromFile = localSigning[jsonKey]
+    return fromFile == null ? '' : fromFile.toString().trim()
+}
+def releaseStoreFileText = signingValue('ECOUTE_ANDROID_KEYSTORE', 'storeFile')
+def releaseStorePassword = signingValue('ECOUTE_ANDROID_STORE_PASSWORD', 'storePassword')
+def releaseKeyAlias = signingValue('ECOUTE_ANDROID_KEY_ALIAS', 'alias')
+if (!releaseKeyAlias) releaseKeyAlias = signingValue('ECOUTE_ANDROID_KEY_ALIAS', 'keyAlias')
+def releaseKeyPassword = signingValue('ECOUTE_ANDROID_KEY_PASSWORD', 'keyPassword')
+if (!releaseStoreFileText && new File(signingDir, 'release.p12').isFile()) {
+    releaseStoreFileText = 'release.p12'
+}
+def releaseSigningValues = [releaseStoreFileText, releaseStorePassword, releaseKeyAlias, releaseKeyPassword]
+def hasReleaseSigning = releaseSigningValues.every { it }
+if (!hasReleaseSigning && releaseSigningValues.any { it }) {
+    throw new GradleException('本地 release 签名配置不完整：需要 android/.signing/release.p12 与 signing.json（alias/storePassword/keyPassword），或同时设置四个 ECOUTE_ANDROID_* 变量；全部缺失时构建未签名 release')
+}
+def releaseStoreFile = null
+if (hasReleaseSigning) {
+    releaseStoreFile = new File(releaseStoreFileText).isAbsolute()
+            ? new File(releaseStoreFileText)
+            : new File(signingDir, releaseStoreFileText)
+    if (!releaseStoreFile.isFile()) {
+        throw new GradleException("找不到签名文件 ${releaseStoreFile.absolutePath}（放在 android/.signing/ 内）")
+    }
+}
+
+android {
+    namespace 'app.ecoute.frenchlistening'
+    compileSdk 35
+    ndkVersion '28.2.13676358'
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'app.ecoute.frenchlistening'
+        minSdk 24
+        targetSdk 35
+        versionCode appVersionCode
+        versionName appVersionName
+
+        ndk { abiFilters(*abis) }
+
+        buildConfigField 'String', 'LOCAL_ORIGIN', '"http://127.0.0.1:43973"'
+        buildConfigField 'int', 'LOCAL_PORT', '43973'
+
+        externalNativeBuild {
+            cmake {
+                // nodejs-mobile 的 libnode.so 依赖 libc++_shared.so。
+                arguments "-DECOUTE_NODE_ROOT=${preparedDir.absolutePath.replace('\\', '/')}",
+                        '-DANDROID_STL=c++_shared'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseStoreFile
+                storeType 'PKCS12'
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            // 保留正式 applicationId，便于用同一 AVD 数据目录做验证。
+            applicationIdSuffix ''
+            versionNameSuffix ''
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) signingConfig signingConfigs.release
+        }
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs = ['src/main/assets', file("$preparedDir/assets")]
+            jniLibs.srcDirs = ['src/main/jniLibs', file("$preparedDir/bin")]
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // 原生库保持未压缩且 16 KB 对齐，Android 15 起 16 KB 页设备需要。
+            useLegacyPackaging = false
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+tasks.register('verifyPreparedRuntime') {
+    description = '确认已运行 node android/prepare.mjs'
+    doFirst {
+        def entry = new File(preparedDir, 'assets/app/mobile/host.mjs')
+        if (!entry.isFile()) {
+            throw new GradleException("缺少 Android 运行时资源，请先运行：node android/prepare.mjs（目标目录 ${preparedDir.absolutePath}）")
+        }
+    }
+}
+
+preBuild.dependsOn verifyPreparedRuntime

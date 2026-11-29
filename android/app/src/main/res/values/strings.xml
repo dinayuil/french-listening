@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">écoute</string>
+    <string name="launch_title">écoute</string>
+    <string name="launch_preparing">正在准备离线运行环境…</string>
+    <string name="launch_starting">正在启动本地服务…</string>
+    <string name="launch_loading">正在载入练习…</string>
+    <string name="launch_error_title">启动失败</string>
+    <string name="launch_retry">重试</string>
+    <string name="launch_restart_hint">若仍失败，请重新打开应用。</string>
+    <string name="pick_file">选择文件</string>
+    <string name="launch_error_runtime">本地服务未能启动。</string>
+    <string name="launch_error_assets">运行时文件复制失败。</string>
+    <string name="launch_error_network">本地服务就绪检查超时。</string>
+    <string name="external_link_unavailable">没有可打开该链接的应用。</string>
+</resources>

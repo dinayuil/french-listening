@@ -3,3 +3,11 @@ node_modules/
 npm-debug.log*
 build/
 dist/
+/android/.signing/
+
+# Android
+android/.cache/
+android/.gradle/
+android/app/prepared/
+android/local.properties
+android/app/.cxx/

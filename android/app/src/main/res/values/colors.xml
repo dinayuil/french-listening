@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="launch_background">#F2ECDF</color>
+    <color name="launch_ink">#211D18</color>
+    <color name="launch_muted">#6F6658</color>
+    <color name="launch_accent">#A8422A</color>
+</resources>
