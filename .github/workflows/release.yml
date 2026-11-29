@@ -1,4 +1,4 @@
-name: Build and release Windows portable
+name: Build and release Windows portable and Android
 
 on:
   push:
@@ -10,11 +10,11 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build Windows portable
+  meta:
+    name: Resolve version and tag
     if: github.ref == 'refs/heads/main'
-    runs-on: windows-2025
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.meta.outputs.sha }}
       version: ${{ steps.meta.outputs.version }}
@@ -24,18 +24,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run desktop tests
-        run: node --test desktop/audio-cache.test.mjs desktop/library.test.mjs desktop/translation.test.mjs
 
       - name: Validate version and build tag
         id: meta
@@ -58,13 +46,46 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Building $TAG from $SHA (Ecoute $VERSION)."
 
+  build:
+    name: Build Windows portable
+    needs: meta
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run desktop tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILES=(desktop/audio-cache.test.mjs desktop/library.test.mjs desktop/translation.test.mjs)
+          if [ -f lib/downloads.test.mjs ]; then
+            FILES+=(lib/downloads.test.mjs)
+          else
+            echo "::warning::lib/downloads.test.mjs is not present; that suite is skipped."
+          fi
+          node --test "${FILES[@]}"
+
       - name: Build portable executable
         run: npm run desktop:build
 
       - name: Verify portable executable
         shell: bash
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
           EXE="dist/Ecoute-${VERSION}-Windows-x64-Portable.exe"
@@ -90,7 +111,226 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-portable
-          path: dist/Ecoute-${{ steps.meta.outputs.version }}-Windows-x64-Portable.exe
+          path: dist/Ecoute-${{ needs.meta.outputs.version }}-Windows-x64-Portable.exe
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+
+  android:
+    name: Build Android APK
+    needs: meta
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run mobile tests
+        run: node --test mobile/host.test.mjs
+
+      - name: Prepare Android assets
+        run: node android/prepare.mjs
+
+      - name: Ensure Android SDK components
+        shell: bash
+        env:
+          COMPILE_SDK: "35"
+          BUILD_TOOLS: "35.0.0"
+          NDK_VERSION: "28.2.13676358"
+          CMAKE_VERSION: "3.22.1"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK is not configured on this runner."
+            exit 1
+          fi
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager was not found; cannot provision Android SDK components."
+            exit 1
+          fi
+
+          install_component() {
+            local component="$1" path="$2"
+            if [ -n "$path" ] && [ -e "$SDK_ROOT/$path" ]; then
+              echo "$component is already installed."
+              return 0
+            fi
+            echo "Installing $component."
+            "$SDKMANAGER" --install "$component"
+          }
+
+          (yes | "$SDKMANAGER" --licenses >/dev/null 2>&1) || true
+          install_component "platforms;android-$COMPILE_SDK" "platforms/android-$COMPILE_SDK"
+          install_component "build-tools;$BUILD_TOOLS" "build-tools/$BUILD_TOOLS"
+          install_component "ndk;$NDK_VERSION" "ndk/$NDK_VERSION"
+          install_component "cmake;$CMAKE_VERSION" "cmake/$CMAKE_VERSION"
+
+          echo "Android SDK root: $SDK_ROOT"
+          echo "Installed platforms: $(ls "$SDK_ROOT/platforms" 2>/dev/null | tr '\n' ' ')"
+          echo "Installed build-tools: $(ls "$SDK_ROOT/build-tools" 2>/dev/null | tr '\n' ' ')"
+          echo "Targeting compileSdk $COMPILE_SDK, build-tools $BUILD_TOOLS, ndk $NDK_VERSION, cmake $CMAKE_VERSION."
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          ECOUTE_ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ ! -f android/gradlew ]; then
+            echo "::error::android/gradlew is missing; the Gradle wrapper must be committed."
+            exit 1
+          fi
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_STORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Required signing secret $name is not available to this workflow; the release APK would be unsigned."
+              exit 1
+            fi
+          done
+          KEYSTORE_DIR="$RUNNER_TEMP/android-signing"
+          KEYSTORE="$KEYSTORE_DIR/keystore.p12"
+          mkdir -p "$KEYSTORE_DIR"
+          cleanup_signing() {
+            rm -rf "$KEYSTORE_DIR"
+          }
+          trap cleanup_signing EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "::error::Decoded Android keystore is empty."
+            exit 1
+          fi
+          export ECOUTE_ANDROID_KEYSTORE="$KEYSTORE"
+          export ECOUTE_ANDROID_STORE_PASSWORD="$ANDROID_STORE_PASSWORD"
+          export ECOUTE_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          export ECOUTE_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+          export ECOUTE_ANDROID_ABIS="arm64-v8a,x86_64,armeabi-v7a"
+          chmod +x android/gradlew
+          ./android/gradlew -p android --no-daemon :app:assembleRelease
+
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/android-signing"
+
+      - name: Verify and stage release APK
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION_CODE: ${{ github.run_number }}
+          BUILD_TOOLS: "35.0.0"
+        run: |
+          set -euo pipefail
+          APK_OUTPUT="android/app/build/outputs/apk/release"
+          if [ ! -d "$APK_OUTPUT" ]; then
+            echo "::error::Release APK output directory is missing: $APK_OUTPUT"
+            exit 1
+          fi
+          APKS=()
+          while IFS= read -r -d '' candidate; do
+            APKS+=("$candidate")
+          done < <(find "$APK_OUTPUT" -maxdepth 1 -type f -name '*.apk' -print0)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK in $APK_OUTPUT, found ${#APKS[@]}."
+            find "$APK_OUTPUT" -maxdepth 1 -type f -print || true
+            exit 1
+          fi
+          APK="${APKS[0]}"
+          SIZE="$(wc -c < "$APK" | tr -d ' ')"
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "::error::Release APK is suspiciously small: $SIZE bytes."
+            exit 1
+          fi
+          if [[ "$(basename "$APK")" == *unsigned* ]]; then
+            echo "::error::Release APK $(basename "$APK") is unsigned; the signing secrets did not reach Gradle."
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$BUILD_TOOLS"
+          if [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            echo "::error::Android build-tools $BUILD_TOOLS are missing at $BUILD_TOOLS_DIR."
+            exit 1
+          fi
+
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found in build-tools $BUILD_TOOLS."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          if [ ! -x "$ZIPALIGN" ]; then
+            echo "::error::zipalign was not found in build-tools $BUILD_TOOLS."
+            exit 1
+          fi
+          "$ZIPALIGN" -c -P 16 -v 4 "$APK"
+
+          AAPT=""
+          for candidate in "$BUILD_TOOLS_DIR/aapt2" "$BUILD_TOOLS_DIR/aapt"; do
+            if [ -x "$candidate" ]; then
+              AAPT="$candidate"
+              break
+            fi
+          done
+          if [ -n "$AAPT" ]; then
+            BADGING="$("$AAPT" dump badging "$APK" | head -1)"
+            echo "APK manifest: $BADGING"
+            APK_VERSION_NAME="$(printf '%s\n' "$BADGING" | grep -oE "versionName='[^']*'" | cut -d"'" -f2 || true)"
+            APK_VERSION_CODE="$(printf '%s\n' "$BADGING" | grep -oE "versionCode='[^']*'" | cut -d"'" -f2 || true)"
+            if [ "$APK_VERSION_NAME" != "$VERSION" ]; then
+              echo "::error::APK versionName is '$APK_VERSION_NAME', expected $VERSION."
+              exit 1
+            fi
+            if [ "$APK_VERSION_CODE" != "$VERSION_CODE" ]; then
+              echo "::error::APK versionCode is '$APK_VERSION_CODE', expected $VERSION_CODE."
+              exit 1
+            fi
+          else
+            echo "::warning::No aapt2/aapt in build-tools $BUILD_TOOLS; skipping the manifest version check."
+          fi
+          ABIS="$(unzip -l "$APK" | grep -oE 'lib/[^/]+/' | cut -d/ -f2 | sort -u | tr '\n' ' ' || true)"
+          echo "APK native ABIs: ${ABIS:-none (no native libraries)}"
+
+          mkdir -p dist
+          STAGED="dist/Ecoute-${VERSION}-Android.apk"
+          cp "$APK" "$STAGED"
+          echo "Staged $STAGED ($SIZE bytes)."
+          sha256sum "$STAGED"
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk
+          path: dist/Ecoute-${{ needs.meta.outputs.version }}-Android.apk
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -98,57 +338,66 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: build
-    if: github.ref == 'refs/heads/main' && needs.build.result == 'success'
+    needs:
+      - meta
+      - build
+      - android
+    if: github.ref == 'refs/heads/main' && needs.build.result == 'success' && needs.android.result == 'success'
     runs-on: windows-2025
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Download portable executable
+      - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-portable
           path: dist
+          merge-multiple: true
 
-      - name: Verify downloaded executable
+      - name: Verify downloaded artifacts
         shell: bash
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          EXE="dist/Ecoute-${VERSION}-Windows-x64-Portable.exe"
-          if [ ! -f "$EXE" ]; then
-            echo "::error::Downloaded executable is missing: $EXE"
-            find dist -maxdepth 2 -type f -print || true
-            exit 1
-          fi
-          SIZE="$(wc -c < "$EXE" | tr -d ' ')"
-          if [ "$SIZE" -lt 1000000 ]; then
-            echo "::error::Downloaded executable is suspiciously small: $SIZE bytes."
-            exit 1
-          fi
-          echo "Verified downloaded $EXE ($SIZE bytes)."
-          sha256sum "$EXE"
+          ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe" "dist/Ecoute-${VERSION}-Android.apk")
+          MIN_BYTES=(1000000 100000)
+          for i in "${!ASSET_FILES[@]}"; do
+            ASSET="${ASSET_FILES[$i]}"
+            if [ ! -f "$ASSET" ]; then
+              echo "::error::Downloaded release artifact is missing: $ASSET"
+              find dist -maxdepth 2 -type f -print || true
+              exit 1
+            fi
+            SIZE="$(wc -c < "$ASSET" | tr -d ' ')"
+            if [ "$SIZE" -lt "${MIN_BYTES[$i]}" ]; then
+              echo "::error::Downloaded $(basename "$ASSET") is suspiciously small: $SIZE bytes."
+              exit 1
+            fi
+            echo "Verified downloaded $ASSET ($SIZE bytes)."
+            sha256sum "$ASSET"
+          done
 
       - name: Publish release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.build.outputs.tag }}
-          TARGET_SHA: ${{ needs.build.outputs.sha }}
-          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          TARGET_SHA: ${{ needs.meta.outputs.sha }}
+          VERSION: ${{ needs.meta.outputs.version }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          EXE="dist/Ecoute-${VERSION}-Windows-x64-Portable.exe"
-          ASSET_NAME="$(basename "$EXE")"
-          if [ ! -f "$EXE" ]; then
-            echo "::error::Release asset is missing: $EXE"
-            exit 1
-          fi
-          SIZE="$(wc -c < "$EXE" | tr -d ' ')"
+          ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe" "dist/Ecoute-${VERSION}-Android.apk")
+          ASSET_NAMES=()
+          for ASSET in "${ASSET_FILES[@]}"; do
+            if [ ! -f "$ASSET" ]; then
+              echo "::error::Release asset is missing: $ASSET"
+              exit 1
+            fi
+            ASSET_NAMES+=("$(basename "$ASSET")")
+          done
 
           latest_flag() {
             local current_main
@@ -162,22 +411,27 @@ jobs:
           }
 
           verify_published() {
-            local mode="$1" release_sha asset_size
+            local mode="$1" release_sha name expected_size asset_size
             release_sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
             if [ "$release_sha" != "$TARGET_SHA" ]; then
               echo "::error::Release $TAG points to $release_sha, not built commit $TARGET_SHA."
               exit 1
             fi
-            asset_size="$(ASSET_NAME="$ASSET_NAME" gh release view "$TAG" --json assets --jq '.assets[] | select(.name == env.ASSET_NAME) | .size')"
-            if [ -z "$asset_size" ] || [ "$asset_size" -lt 1000000 ]; then
-              echo "::error::Release $TAG is missing a nonempty $ASSET_NAME (found ${asset_size:-none})."
-              exit 1
-            fi
-            if [ "$mode" = "exact" ] && [ "$asset_size" -ne "$SIZE" ]; then
-              echo "::error::Release $TAG has $ASSET_NAME with $asset_size bytes, expected $SIZE."
-              exit 1
-            fi
-            echo "Release $TAG is published at $TARGET_SHA with $ASSET_NAME ($asset_size bytes)."
+            for i in "${!ASSET_NAMES[@]}"; do
+              name="${ASSET_NAMES[$i]}"
+              expected_size="$(wc -c < "${ASSET_FILES[$i]}" | tr -d ' ')"
+              asset_size="$(ASSET_NAME="$name" gh release view "$TAG" --json assets --jq '.assets[] | select(.name == env.ASSET_NAME) | .size')"
+              if [ -z "$asset_size" ] || [ "$asset_size" -le 0 ]; then
+                echo "::error::Release $TAG is missing $name (found ${asset_size:-none})."
+                exit 1
+              fi
+              if [ "$mode" = "exact" ] && [ "$asset_size" -ne "$expected_size" ]; then
+                echo "::error::Release $TAG has $name with $asset_size bytes, expected $expected_size."
+                exit 1
+              fi
+              echo "Release $TAG carries $name ($asset_size bytes)."
+            done
+            echo "Release $TAG is published at $TARGET_SHA with ${ASSET_NAMES[*]}."
           }
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -188,8 +442,8 @@ jobs:
                 echo "::error::Draft release $TAG targets $DRAFT_SHA, not built commit $TARGET_SHA; refusing to reuse it."
                 exit 1
               fi
-              echo "Draft release $TAG exists for $TARGET_SHA; uploading $ASSET_NAME and publishing."
-              gh release upload --clobber "$TAG" "$EXE"
+              echo "Draft release $TAG exists for $TARGET_SHA; uploading ${ASSET_NAMES[*]} and publishing."
+              gh release upload --clobber "$TAG" "${ASSET_FILES[@]}"
               LATEST_FLAG="$(latest_flag)"
               gh release edit "$TAG" --draft=false "$LATEST_FLAG"
               verify_published exact
@@ -206,5 +460,5 @@ jobs:
             --title "Ecoute ${VERSION} build ${RUN_NUMBER}" \
             --generate-notes \
             "$LATEST_FLAG" \
-            "$EXE"
+            "${ASSET_FILES[@]}"
           verify_published exact
