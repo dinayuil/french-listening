@@ -10,7 +10,7 @@
 ## 下载客户端
 
 - Windows 下载 `Ecoute-*-Windows-x64-Portable.exe`，双击运行。升级时，把新版 EXE 放到原来的 `Ecoute-data` 旁边。
-- Android 下载与设备架构对应的 APK。近年的安卓手机和平板通常选 `arm64-v8a`。从 0.2.2 或更早的通用 APK 升级时，用对应的 APK 覆盖安装一次。最新版会按架构查找更新。
+- Android 提供 `arm64-v8a` 和 `x86_64` 两种 64 位 APK。大多数手机和平板选 `arm64-v8a`。从 0.2.2 或更早的通用 APK 升级时，用对应的 APK 覆盖安装一次。最新版会按架构查找更新。
 
 [下载最新版本](https://github.com/dinayuil/french-listening/releases/latest)
 

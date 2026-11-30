@@ -13,8 +13,12 @@ def appVersionCode = versionCodeText.toInteger()
 
 // prepare.mjs 生成的原生库、头文件与 assets。
 def preparedDir = file("$projectDir/prepared")
-def abis = (System.getenv('ECOUTE_ANDROID_ABIS') ?: 'arm64-v8a,x86_64,armeabi-v7a')
+def supportedAbis = ['arm64-v8a', 'x86_64']
+def abis = (System.getenv('ECOUTE_ANDROID_ABIS')?.trim() ?: supportedAbis.join(','))
         .split(',')*.trim().findAll { it }
+if (!abis || !supportedAbis.containsAll(abis)) {
+    throw new GradleException("ECOUTE_ANDROID_ABIS 只支持 ${supportedAbis.join(', ')}")
+}
 
 // 签名材料只保留在本仓库被忽略的 android/.signing/ 中，不提交到 Git、不写日志；
 // CI 由 GitHub Actions Secrets 提供四个 ECOUTE_ANDROID_* 环境变量。
@@ -97,7 +101,7 @@ android {
         }
     }
 
-    // 官方发布是三个自包含 APK：每个 APK 只带自己 ABI 的原生库，不生成 universal 包。
+    // 官方发布按两种 64 位 ABI 单独打包，每个 APK 只带对应架构的原生库。
     // 本地只调一个 ABI 时设 ECOUTE_ANDROID_ABIS=x86_64；需要恢复单包构建时设
     // ECOUTE_ANDROID_ABI_SPLITS=0（仅本地排查用，发布不得如此）。
     splits {

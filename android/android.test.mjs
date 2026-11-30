@@ -49,15 +49,15 @@ test('nodejs-mobile 版本与 SOURCE 校验固定', () => {
   assert.equal(NODE_MOBILE.sha256, 'f5ffbaf4f2679fa9180b0758c637c2f8fc8828300f95129badf213a028fb37bb');
   assert.match(NODE_MOBILE.sha256, /^[0-9a-f]{64}$/);
   assert.match(NODE_MOBILE.url, new RegExp(`/download/v${NODE_MOBILE.version}/${NODE_MOBILE.asset}$`));
-  assert.deepEqual([...NODE_MOBILE.abis], ['arm64-v8a', 'x86_64', 'armeabi-v7a']);
+  assert.deepEqual([...NODE_MOBILE.abis], ['arm64-v8a', 'x86_64']);
   assert.equal(NODE_MOBILE.minLoadAlign, 0x4000);
 });
 
-test('ABI 选择只接受官方发布的三个 ABI', () => {
+test('ABI 选择只接受官方发布的两种 64 位 ABI', () => {
   assert.deepEqual(defaultAbis({}), [...NODE_MOBILE.abis]);
   assert.deepEqual(defaultAbis({ ECOUTE_ANDROID_ABIS: 'x86_64' }), ['x86_64']);
   assert.deepEqual(defaultAbis({ ECOUTE_ANDROID_ABIS: 'x86_64, arm64-v8a' }), ['x86_64', 'arm64-v8a']);
-  assert.throws(() => defaultAbis({ ECOUTE_ANDROID_ABIS: 'mips' }), /不支持的 ABI/);
+  assert.throws(() => defaultAbis({ ECOUTE_ANDROID_ABIS: 'arm64-v8a,armeabi-v7a' }), /不支持的 ABI/);
 });
 
 test('运行时资源清单覆盖共享模块且排除测试', async () => {
@@ -509,10 +509,9 @@ test('每个 APK 只含一个 ABI，原生库可解压且 16 KB 对齐（构建�
     const abis = new Set(libraries.map(name => name.split('/')[1]));
     assert.equal(abis.size, 1, `${label} 混入了多个 ABI：${[...abis].join(', ')}`);
     const [abi] = [...abis];
+    assert.ok(NODE_MOBILE.abis.includes(abi), `${label} 含不支持的 ABI：${abi}`);
     assert.ok(libraries.includes(`lib/${abi}/libnodejni.so`), `${label} 缺少 libnodejni.so`);
     assert.ok(libraries.includes(`lib/${abi}/libnode.so`), `${label} 缺少 libnode.so`);
-    // 32 位 ARM 只用 4 KB 页；64 位 ABI 必须 16 KB 段对齐。
-    const minLoadAlign = abi === 'armeabi-v7a' ? 0x1000 : NODE_MOBILE.minLoadAlign;
 
     for (const name of libraries) {
       const entry = directory.get(name);
@@ -524,7 +523,7 @@ test('每个 APK 只含一个 ABI，原生库可解压且 16 KB 对齐（构建�
         assert.equal(dataOffset % 0x4000, 0, `${label}:${name} 数据偏移 ${dataOffset} 不是 16 KB 对齐`);
       }
       const aligns = elfLoadAlignments(readZipEntry(zip, entry));
-      assert.ok(aligns.every(align => align >= minLoadAlign),
+      assert.ok(aligns.every(align => align >= NODE_MOBILE.minLoadAlign),
         `${label}:${name} 的 LOAD 段对齐不足 16 KB：${aligns.map(a => '0x' + a.toString(16)).join(',')}`);
     }
   }

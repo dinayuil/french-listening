@@ -9,7 +9,7 @@
 //
 // 用法：node android/prepare.mjs
 // 环境变量：
-//   ECOUTE_ANDROID_ABIS              限定 ABI（逗号分隔），默认全部三个
+//   ECOUTE_ANDROID_ABIS              限定 ABI（逗号分隔），默认 arm64-v8a 与 x86_64
 //   ECOUTE_ANDROID_VERSION_CODE      CI 构建号，写入 assets/app/mobile/build-info.json
 
 import { createHash } from 'node:crypto';
@@ -32,7 +32,7 @@ export const NODE_MOBILE = Object.freeze({
   url: 'https://github.com/digidem/nodejs-mobile/releases/download/v24.20.0-0/nodejs-mobile-android-24.20.0-0.zip',
   sha256: 'f5ffbaf4f2679fa9180b0758c637c2f8fc8828300f95129badf213a028fb37bb',
   bytes: 77677749,
-  abis: Object.freeze(['arm64-v8a', 'x86_64', 'armeabi-v7a']),
+  abis: Object.freeze(['arm64-v8a', 'x86_64']),
   minLoadAlign: 0x4000,
 });
 

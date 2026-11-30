@@ -232,7 +232,7 @@ jobs:
           export ECOUTE_ANDROID_STORE_PASSWORD="$ANDROID_STORE_PASSWORD"
           export ECOUTE_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
           export ECOUTE_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
-          export ECOUTE_ANDROID_ABIS="arm64-v8a,x86_64,armeabi-v7a"
+          export ECOUTE_ANDROID_ABIS="arm64-v8a,x86_64"
           chmod +x android/gradlew
           ./android/gradlew -p android --no-daemon :app:assembleRelease
 
@@ -262,12 +262,12 @@ jobs:
           trap 'rm -rf "$ELF_DIR"' EXIT
           shopt -s nullglob
           APKS=("$APK_OUTPUT"/*.apk)
-          if [ "${#APKS[@]}" -ne 3 ]; then
-            echo "::error::Expected three signed Android APKs, found ${#APKS[@]}."
+          if [ "${#APKS[@]}" -ne 2 ]; then
+            echo "::error::Expected two signed Android APKs, found ${#APKS[@]}."
             exit 1
           fi
           mkdir -p dist
-          for ABI in arm64-v8a armeabi-v7a x86_64; do
+          for ABI in arm64-v8a x86_64; do
             APK="$APK_OUTPUT/app-${ABI}-release.apk"
             if [ ! -f "$APK" ] || [ "$(wc -c < "$APK")" -lt 1000000 ]; then
               echo "::error::Missing or incomplete release APK for $ABI: $APK"
@@ -291,22 +291,20 @@ jobs:
               echo "::error::Unexpected native ABIs in $APK: ${ABIS:-none} (expected $ABI)."
               exit 1
             fi
-            if [ "$ABI" = arm64-v8a ] || [ "$ABI" = x86_64 ]; then
-              for LIB in libnode.so libnodejni.so libc++_shared.so; do
-                unzip -p "$APK" "lib/$ABI/$LIB" > "$ELF_DIR/$LIB"
-                ALIGNS="$("$READELF" -lW "$ELF_DIR/$LIB" | awk '$1 == "LOAD" { print $NF }')"
-                if [ -z "$ALIGNS" ]; then
-                  echo "::error::$ABI/$LIB has no ELF LOAD segments."
+            for LIB in libnode.so libnodejni.so libc++_shared.so; do
+              unzip -p "$APK" "lib/$ABI/$LIB" > "$ELF_DIR/$LIB"
+              ALIGNS="$("$READELF" -lW "$ELF_DIR/$LIB" | awk '$1 == "LOAD" { print $NF }')"
+              if [ -z "$ALIGNS" ]; then
+                echo "::error::$ABI/$LIB has no ELF LOAD segments."
+                exit 1
+              fi
+              while IFS= read -r ALIGN; do
+                if (( ALIGN < 0x4000 )); then
+                  echo "::error::$ABI/$LIB has an ELF LOAD segment aligned below 16 KB."
                   exit 1
                 fi
-                while IFS= read -r ALIGN; do
-                  if (( ALIGN < 0x4000 )); then
-                    echo "::error::$ABI/$LIB has an ELF LOAD segment aligned below 16 KB."
-                    exit 1
-                  fi
-                done <<< "$ALIGNS"
-              done
-            fi
+              done <<< "$ALIGNS"
+            done
             STAGED="dist/Ecoute-${VERSION}-Android-${ABI}.apk"
             cp "$APK" "$STAGED"
             sha256sum "$STAGED"
@@ -347,7 +345,7 @@ jobs:
         run: |
           set -euo pipefail
           ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe")
-          for ABI in arm64-v8a armeabi-v7a x86_64; do ASSET_FILES+=("dist/Ecoute-${VERSION}-Android-${ABI}.apk"); done
+          for ABI in arm64-v8a x86_64; do ASSET_FILES+=("dist/Ecoute-${VERSION}-Android-${ABI}.apk"); done
           for ASSET in "${ASSET_FILES[@]}"; do
             if [ ! -f "$ASSET" ]; then
               echo "::error::Downloaded release artifact is missing: $ASSET"
@@ -375,7 +373,7 @@ jobs:
         run: |
           set -euo pipefail
           ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe")
-          for ABI in arm64-v8a armeabi-v7a x86_64; do ASSET_FILES+=("dist/Ecoute-${VERSION}-Android-${ABI}.apk"); done
+          for ABI in arm64-v8a x86_64; do ASSET_FILES+=("dist/Ecoute-${VERSION}-Android-${ABI}.apk"); done
           ASSET_NAMES=()
           for ASSET in "${ASSET_FILES[@]}"; do
             if [ ! -f "$ASSET" ]; then
@@ -445,7 +443,7 @@ jobs:
             --target "$TARGET_SHA" \
             --title "Ecoute ${VERSION} build ${RUN_NUMBER}" \
             --generate-notes \
-            --notes "Android: choose the APK for your device (arm64-v8a for most phones, armeabi-v7a for older 32-bit ARM devices, or x86_64 for compatible devices and emulators). If upgrading from a universal APK, download the matching APK here once." \
+            --notes "Android: choose arm64-v8a for most phones or x86_64 for compatible devices and emulators. If upgrading from a universal APK, download the matching APK here once." \
             "$LATEST_FLAG" \
             "${ASSET_FILES[@]}"
           verify_published exact
