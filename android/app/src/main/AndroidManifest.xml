@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- WebView 自身不会对 Wi-Fi/蜂窝切换派发 JS online 事件，需由外壳调用 ConnectivityManager 补发。 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 音频播放时用前台服务承载系统媒体会话与通知；Android 14 起还需声明媒体类型权限。
+         Android 13+ 的媒体会话通知已豁免通知权限，因此不申请通知运行时权限。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <application
         android:allowBackup="false"
@@ -27,5 +31,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 只在应用内启动：把 WebView 的音频映射到系统媒体会话与媒体通知。 -->
+        <service
+            android:name=".MediaPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback"
+            android:stopWithTask="true" />
     </application>
 </manifest>

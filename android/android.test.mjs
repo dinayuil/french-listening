@@ -183,10 +183,17 @@ test('release 签名来自 .signing 或四个环境变量，且不打印密钥',
   assert.match(gitignore, /android\/\.signing\//);
 });
 
-test('Manifest 只申请网络相关权限且禁止外部文件访问', async () => {
+test('Manifest 只申请网络与媒体播放所需权限且禁止外部文件访问', async () => {
   const manifest = await read(appDir, 'src', 'main', 'AndroidManifest.xml');
   const permissions = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(permissions, ['android.permission.INTERNET', 'android.permission.ACCESS_NETWORK_STATE']);
+  assert.deepEqual(permissions, [
+    'android.permission.INTERNET',
+    'android.permission.ACCESS_NETWORK_STATE',
+    'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+  ]);
+  // 媒体会话通知在 Android 13+ 免 POST_NOTIFICATIONS，不弹通知权限。
+  assert.doesNotMatch(manifest, /POST_NOTIFICATIONS/);
   assert.match(manifest, /android:allowBackup="false"/);
   assert.match(manifest, /android:enableOnBackInvokedCallback="false"/);
   assert.match(manifest, /android:networkSecurityConfig="@xml\/network_security_config"/);
@@ -333,6 +340,82 @@ test('离线→在线时向本机页面补发 JS online 事件', async () => {
   // 不因此放宽其它权限（麦克风/摄像头/存储）。
   assert.doesNotMatch(manifest, /RECORD_AUDIO|CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE/);
   assert.doesNotMatch(source, /PermissionRequest request\) \{\s*request\.grant\(\)/);
+});
+
+test('媒体会话由内部前台服务承载，通知含进度与播放控制', async () => {
+  const manifest = await read(appDir, 'src', 'main', 'AndroidManifest.xml');
+  assert.match(manifest, /android:name="\.MediaPlaybackService"/);
+  assert.match(manifest, /android:exported="false"/);
+  assert.match(manifest, /android:foregroundServiceType="mediaPlayback"/);
+  assert.match(manifest, /android:stopWithTask="true"/);
+  assert.doesNotMatch(manifest, /android\.permission\.RECORD_AUDIO/);
+
+  const service = await read(javaDir, 'MediaPlaybackService.java');
+  assert.match(service, /new MediaSession\(this, "ecoute"\)/);
+  assert.match(service, /FLAG_HANDLES_MEDIA_BUTTONS/);
+  assert.match(service, /PlaybackState\.Builder/);
+  assert.match(service, /PlaybackState\.ACTION_SEEK_TO/);
+  assert.match(service, /PlaybackState\.ACTION_FAST_FORWARD/);
+  assert.match(service, /PlaybackState\.ACTION_REWIND/);
+  // Android 13+ 媒体卡片按钮位来自 CustomAction，而非 REWIND/FAST_FORWARD。
+  assert.match(service, /new PlaybackState\.CustomAction\.Builder\(/);
+  assert.match(service, /\.addCustomAction\(/);
+  assert.match(service, /ACTION_SEEK_BACKWARD, getString\(R\.string\.media_rewind\)/);
+  assert.match(service, /ACTION_SEEK_FORWARD, getString\(R\.string\.media_forward\)/);
+  assert.match(service, /android\.R\.drawable\.ic_media_rew/);
+  assert.match(service, /android\.R\.drawable\.ic_media_ff/);
+  assert.match(service, /onCustomAction\(String action, Bundle extras\)/);
+  assert.match(service, /Notification\.MediaStyle/);
+  assert.match(service, /setShowActionsInCompactView\(0, 1, 2\)/);
+  assert.match(service, /FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK/);
+  assert.match(service, /IMPORTANCE_LOW/);
+  assert.match(service, /startForeground\(/);
+  assert.match(service, /stopForeground\(STOP_FOREGROUND_REMOVE\)/);
+  assert.match(service, /onTaskRemoved\(Intent rootIntent\)/);
+  // 通知动作交回页面执行，原生不创建第二个播放器。
+  assert.match(service, /dispatch\("seek-backward", 0d\)/);
+  assert.match(service, /dispatch\("seek-forward", 0d\)/);
+  assert.match(service, /dispatch\("seek", Math\.max\(0L, positionMs\) \/ 1000d\)/);
+  // 服务存活时快照直接落到主线程实例；只有首次播放才 startForegroundService。
+  assert.match(service, /MediaPlaybackService live = instance\.get\(\);/);
+  assert.match(service, /live\.applySnapshot\(snapshot\)/);
+  assert.match(service, /if \(!shouldStart\) return;/);
+  assert.match(service, /live\.stopPlayback\(\)/);
+  assert.equal((service.match(/startForegroundService\(/g) || []).length, 1);
+  assert.doesNotMatch(service, /MediaPlayer|ExoPlayer|AudioTrack|addJavascriptInterface/);
+});
+
+test('媒体快照桥只在解析后派发动作，且不引入 JavaScriptInterface', async () => {
+  const source = await read(javaDir, 'MainActivity.java');
+  assert.match(source, /MEDIA_BRIDGE_PATH = "\/android\/media-session\/"/);
+  assert.match(source, /window\.ecouteAndroidNative/);
+  assert.match(source, /updateMediaSession/);
+  assert.match(source, /shouldInterceptRequest/);
+  assert.match(source, /new JSONObject\(Uri\.decode\(encodedPayload\)\)/);
+  // 桥接请求必须同源 GET、非主框架、带自定义头与每次进程随机令牌；
+  // 预检/伪造请求只得到不带 CORS 头的 403，不进入 Node。
+  assert.match(source, /X-Ecoute-Android-Media/);
+  assert.match(source, /"GET"\.equalsIgnoreCase\(request\.getMethod\(\)\)/);
+  assert.match(source, /request\.isForMainFrame\(\)/);
+  assert.match(source, /mediaBridgeToken\.equals\(remainder\.substring\(0, separator\)\)/);
+  assert.match(source, /403, "Forbidden"/);
+  assert.doesNotMatch(source, /Access-Control-Allow-Origin/);
+  assert.doesNotMatch(source, /Log\.[a-z]\([^)]*(mediaBridgeToken|encodedPayload|remainder)/);
+  assert.match(source, /ecoute:media-action/);
+  assert.match(source, /new JSONObject\(\)\.put\("action", action\)/);
+  // 只在已加载的本机页面派发，WebView 不在或换页后直接丢弃。
+  assert.match(source, /destroyed \|\| webView == null \|\| !pageLoaded/);
+  assert.match(source, /!isLocal\(Uri\.parse\(current\)\)/);
+  assert.match(source, /onMediaAction\(String action, double seekTimeSeconds\)/);
+  // 快照字段按白名单解析，状态只接受三种值。
+  assert.match(source, /"playing"\.equals\(state\) && !"paused"\.equals\(state\) && !"none"\.equals\(state\)/);
+  assert.match(source, /mediaText\(snapshot, "title"\)/);
+  assert.match(source, /mediaNumber\(snapshot, "duration"\)/);
+  assert.match(source, /mediaNumber\(snapshot, "position"\)/);
+  assert.match(source, /snapshot\.optDouble\("playbackRate", 1d\)/);
+  // Activity 销毁时注销接收方并停止服务。
+  assert.match(source, /protected void onDestroy\(\) \{[\s\S]*?MediaPlaybackService\.setListener\(null\);[\s\S]*?MediaPlaybackService\.stop\(this\);/);
+  assert.doesNotMatch(source, /addJavascriptInterface/);
 });
 
 test('APK 内原生库未压缩且 16 KB 对齐（构建后检查）', async (t) => {

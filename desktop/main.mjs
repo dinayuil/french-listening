@@ -38,6 +38,7 @@ let updateService;
 let appInfo = normalizeAppInfo({});
 let closing = false;
 app.setName('Ecoute');
+if (process.platform === 'win32') app.setAppUserModelId('app.ecoute.frenchlistening');
 
 const requestedDataDir = app.commandLine.getSwitchValue('user-data-dir');
 const profileDir = isAbsolute(requestedDataDir) ? requestedDataDir

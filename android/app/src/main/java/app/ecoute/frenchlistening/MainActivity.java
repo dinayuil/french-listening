@@ -29,6 +29,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -39,6 +40,10 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -60,15 +65,58 @@ import java.util.concurrent.Executors;
  * <p>安全边界：没有 JavaScriptInterface；禁止 file/content 访问；
  * 顶层导航只允许本机源，其余 http(s) 交给系统浏览器；令牌不写日志。</p>
  */
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity implements MediaPlaybackService.Listener {
     private static final String TAG = "EcouteMain";
     private static final int REQUEST_PICK_FILE = 4001;
+    private static final String MEDIA_BRIDGE_PATH = "/android/media-session/";
+    private static final String MEDIA_BRIDGE_TOKEN_PLACEHOLDER = "__ECOUTE_MEDIA_TOKEN__";
     private static final long READY_TIMEOUT_MS = 90_000L;
     private static final long READY_POLL_MS = 150L;
     private static final String ONLINE_EVENT_SCRIPT = "window.dispatchEvent(new Event('online'));";
     private static final long ONLINE_DISPATCH_DEBOUNCE_MS = 1500L;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    /**
+     * 在页面里只暴露一个媒体快照入口；不使用 JavaScriptInterface。
+     * 快照经 URL 路径发回本机源，由 shouldInterceptRequest 在原生侧消费，
+     * 路径含每次进程随机的桥接令牌，且必须带自定义请求头；不写日志。
+     */
+    private static final String MEDIA_BRIDGE_SCRIPT = """
+            (function () {
+              if (window.ecouteAndroidNative
+                  && typeof window.ecouteAndroidNative.updateMediaSession === 'function') return;
+              var pending = null;
+              var timer = 0;
+              function flush() {
+                timer = 0;
+                var json = pending;
+                pending = null;
+                if (json === null) return;
+                try {
+                  fetch('/android/media-session/__ECOUTE_MEDIA_TOKEN__/' + encodeURIComponent(json), {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    headers: { 'X-Ecoute-Android-Media': '1' }
+                  }).catch(function () {});
+                } catch (error) {}
+              }
+              var api = {
+                updateMediaSession: function (json) {
+                  if (typeof json !== 'string' || json.length === 0 || json.length > 6000) return;
+                  pending = json;
+                  if (!timer) timer = setTimeout(flush, 120);
+                }
+              };
+              Object.defineProperty(window, 'ecouteAndroidNative', {
+                value: api,
+                enumerable: false,
+                configurable: true,
+                writable: false
+              });
+            })();
+            """;
 
     // 进程级会话：Activity 被系统重建时复用同一个令牌与运行时。
     private static final Object SESSION_LOCK = new Object();
@@ -95,10 +143,13 @@ public final class MainActivity extends Activity {
     private long lastOnlineDispatchMs;
     private volatile boolean pageLoaded;
     private volatile boolean destroyed;
+    /** 只注入到本机页面，跨源 iframe 无法读取；用于拒绝伪造的快照请求。 */
+    private final String mediaBridgeToken = randomHex(16);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MediaPlaybackService.setListener(this);
         bootstrapExecutor = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "ecoute-bootstrap"));
 
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
@@ -519,12 +570,19 @@ public final class MainActivity extends Activity {
             int right;
             int bottom;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                int safeArea = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
+                Insets bars = insets.getInsets(safeArea);
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 left = bars.left;
                 top = bars.top;
                 right = bars.right;
                 bottom = Math.max(bars.bottom, ime.bottom);
+                view.setPadding(left, top, right, bottom);
+                return new WindowInsets.Builder(insets)
+                        .setInsets(safeArea | WindowInsets.Type.ime(), Insets.NONE)
+                        .setInsetsIgnoringVisibility(safeArea, Insets.NONE)
+                        .setDisplayCutout(null)
+                        .build();
             } else {
                 left = insets.getSystemWindowInsetLeft();
                 top = insets.getSystemWindowInsetTop();
@@ -532,7 +590,7 @@ public final class MainActivity extends Activity {
                 bottom = insets.getSystemWindowInsetBottom();
             }
             view.setPadding(left, top, right, bottom);
-            return insets;
+            return insets.consumeSystemWindowInsets();
         });
         root.requestApplyInsets();
     }
@@ -618,7 +676,110 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // ---------------------------------------------------------------- 系统媒体控制
+
+    private void installMediaBridge(WebView view) {
+        if (destroyed || view == null) return;
+        String script = MEDIA_BRIDGE_SCRIPT.replace(MEDIA_BRIDGE_TOKEN_PLACEHOLDER, mediaBridgeToken);
+        view.evaluateJavascript(script, null);
+    }
+
+    /**
+     * 在 WebView 的请求线程解析页面快照。路径里的 JSON 已由注入脚本
+     * encodeURIComponent，原生侧解码后仍按白名单取字段。
+     */
+    private void handleMediaBridge(String encodedPayload) {
+        if (encodedPayload.isEmpty()) return;
+        JSONObject snapshot;
+        try {
+            snapshot = new JSONObject(Uri.decode(encodedPayload));
+        } catch (IllegalArgumentException | JSONException error) {
+            return;
+        }
+
+        String state = snapshot.optString("playbackState", "none");
+        if (!"playing".equals(state) && !"paused".equals(state) && !"none".equals(state)) return;
+        String title = mediaText(snapshot, "title");
+        String artist = mediaText(snapshot, "artist");
+        long durationMs = Math.round(mediaNumber(snapshot, "duration") * 1000d);
+        long positionMs = Math.round(mediaNumber(snapshot, "position") * 1000d);
+        double rawRate = snapshot.optDouble("playbackRate", 1d);
+        if (!Double.isFinite(rawRate) || rawRate <= 0d) rawRate = 1d;
+        float rate = (float) Math.max(0.25d, Math.min(4d, rawRate));
+
+        runOnUiThread(() -> applyMediaSnapshot(state, title, artist, durationMs, positionMs, rate));
+    }
+
+    /** 不带 CORS 许可的 403；预检、跨源 iframe 和伪造路径都拿不到可用响应。 */
+    private static WebResourceResponse forbiddenMediaResponse() {
+        return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden",
+                java.util.Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+    }
+
+    private static String mediaText(JSONObject snapshot, String key) {
+        String value = snapshot.optString(key, "");
+        if (value == null) return "";
+        value = value.replace('\n', ' ').replace('\r', ' ').trim();
+        return value.length() > 300 ? value.substring(0, 300) : value;
+    }
+
+    private static double mediaNumber(JSONObject snapshot, String key) {
+        double value = snapshot.optDouble(key, 0d);
+        if (!Double.isFinite(value) || value < 0d) return 0d;
+        return Math.min(value, 86400d);
+    }
+
+    private void applyMediaSnapshot(String state, String title, String artist,
+                                    long durationMs, long positionMs, float rate) {
+        if (destroyed) return;
+        if ("none".equals(state)) {
+            MediaPlaybackService.stop(this);
+            return;
+        }
+        if ("paused".equals(state) && !MediaPlaybackService.hasSession()) {
+            // 从未播放过时不为一条暂停快照创建前台服务。
+            return;
+        }
+        MediaPlaybackService.update(this, state, title, artist, durationMs, positionMs, rate);
+    }
+
+    @Override
+    public void onMediaAction(String action, double seekTimeSeconds) {
+        if (!"play".equals(action) && !"pause".equals(action) && !"seek".equals(action)
+                && !"seek-forward".equals(action) && !"seek-backward".equals(action)) {
+            return;
+        }
+        final String detail;
+        try {
+            JSONObject payload = new JSONObject().put("action", action);
+            if ("seek".equals(action)) {
+                double seconds = Double.isFinite(seekTimeSeconds)
+                        ? Math.max(0d, Math.min(seekTimeSeconds, 86400d))
+                        : 0d;
+                payload.put("seekTime", seconds);
+            }
+            detail = payload.toString();
+        } catch (JSONException error) {
+            return;
+        }
+        runOnUiThread(() -> {
+            if (destroyed || webView == null || !pageLoaded) return;
+            String current = webView.getUrl();
+            if (current == null || !isLocal(Uri.parse(current))) return;
+            webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('ecoute:media-action',"
+                    + "{detail:" + detail + "}));", null);
+        });
+    }
+
     private final class LocalWebViewClient extends WebViewClient {
+        @Override
+        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            if (pageLoaded) {
+                pageLoaded = false;
+                MediaPlaybackService.stop(MainActivity.this);
+            }
+        }
+
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
@@ -633,10 +794,42 @@ public final class MainActivity extends Activity {
         }
 
         @Override
+        public void onPageCommitVisible(WebView view, String url) {
+            // 页面开始可见时先装桥接脚本，避免第一次播放早于 onPageFinished。
+            if (isLocal(Uri.parse(url))) installMediaBridge(view);
+        }
+
+        @Override
         public void onPageFinished(WebView view, String url) {
-            if (!isLocal(Uri.parse(url)) || pageLoaded) return;
+            if (!isLocal(Uri.parse(url))) return;
+            installMediaBridge(view);
+            if (pageLoaded) return;
             pageLoaded = true;
             hideLaunchOverlay();
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            if (!isLocal(uri)) return null;
+            String encodedPath = uri.getEncodedPath();
+            if (encodedPath == null || !encodedPath.startsWith(MEDIA_BRIDGE_PATH)) return null;
+
+            // 只接受页面脚本发出的 GET：桥接请求带自定义头，跨源 iframe 若照搬会先
+            // 触发预检；预检、伪造路径和主框架导航都只得到无 CORS 头的 403。
+            // 真正不可伪造的凭证是注入脚本里的每次进程随机令牌，跨源文档读不到它。
+            if (uri.getUserInfo() != null || request.isForMainFrame()
+                    || !"GET".equalsIgnoreCase(request.getMethod())) {
+                return forbiddenMediaResponse();
+            }
+            String remainder = encodedPath.substring(MEDIA_BRIDGE_PATH.length());
+            int separator = remainder.indexOf('/');
+            if (separator <= 0 || !mediaBridgeToken.equals(remainder.substring(0, separator))) {
+                return forbiddenMediaResponse();
+            }
+            handleMediaBridge(remainder.substring(separator + 1));
+            return new WebResourceResponse("application/json", "utf-8",
+                    new ByteArrayInputStream("{}".getBytes(StandardCharsets.UTF_8)));
         }
 
         @Override
@@ -650,6 +843,7 @@ public final class MainActivity extends Activity {
             // 渲染进程崩溃时只重建 WebView，Node 运行时与页面数据都保留。
             Log.w(TAG, "WebView 渲染进程终止，重建视图");
             if (destroyed || root == null) return true;
+            MediaPlaybackService.stop(MainActivity.this);
             root.removeView(view);
             view.destroy();
             pageLoaded = false;
@@ -765,6 +959,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        MediaPlaybackService.setListener(null);
+        MediaPlaybackService.stop(this);
         stopNetworkMonitoring();
         if (bootstrapExecutor != null) bootstrapExecutor.shutdownNow();
         if (webView != null && root != null) {

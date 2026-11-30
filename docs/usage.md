@@ -43,7 +43,8 @@ npm start
 ## 使用
 
 - Windows 和 Android 客户端会在后台检查 GitHub Releases。也可以打开「客户端设置 → 应用更新」手动检查，查看当前版本和构建编号。发现新版本后点「下载新版」，然后按系统提示安装。Windows 便携版请将新版 EXE 放到原 `Ecoute-data` 旁边，Android 版可覆盖安装。
-- 打开「正在练习」继续收听当前选中的节目或内置示范，从订阅列表点击「精听」也会进入这里。
+- 启动后，「正在练习」会打开上次播放的内容并定位到上次进度，点播放即可继续。第一次使用时显示内置示范，从订阅列表点「精听」可换节目。
+- 播放播客音频时，可以用 Windows 的系统媒体控件或媒体键播放和暂停。Android 的通知栏和锁屏会显示节目名和进度，也可以播放、暂停或快退和快进 10 秒。
 - 「收听历史」按最近收听时间排列，可按节目名或单集标题查找。应用保留最近 2,000 个播放过的播客单集。旧单集即使已不在 RSS 列表里，也能从这里重新打开，并定位到上次听到的位置。Windows 和 Android 客户端可通过 WebDAV 同步这些记录。
 - 在客户端的节目列表或练习页点「下载音频」，然后在「已下载」中打开节目，可离线收听。每台设备单独保存下载文件。WebDAV 同步字幕和续听位置。
 - 在「订阅节目」粘贴播客的公开 RSS 地址添加订阅。Le Crayon 和 HugoDécrypte 已预设，可移除并重新添加。 [Le Crayon RSS](https://feeds.acast.com/public/shows/6929ae46a443330de9a91585) · [HugoDécrypte RSS](https://feeds.acast.com/public/shows/95497e34-ecc2-596a-b910-bb3342918621) · [InnerFrench RSS](https://podcast.innerfrench.com/feed.xml)

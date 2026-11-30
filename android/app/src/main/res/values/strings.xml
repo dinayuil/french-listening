@@ -13,4 +13,10 @@
     <string name="launch_error_assets">运行时文件复制失败。</string>
     <string name="launch_error_network">本地服务就绪检查超时。</string>
     <string name="external_link_unavailable">没有可打开该链接的应用。</string>
+    <string name="media_channel_name">播放控制</string>
+    <string name="media_channel_description">显示正在播放的节目，并提供播放、暂停与快进快退。</string>
+    <string name="media_play">播放</string>
+    <string name="media_pause">暂停</string>
+    <string name="media_rewind">后退 10 秒</string>
+    <string name="media_forward">前进 10 秒</string>
 </resources>

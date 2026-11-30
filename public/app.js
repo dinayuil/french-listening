@@ -12,6 +12,7 @@
     checkins: "ecoute.checkins.v1",
     preferences: "ecoute.preferences.v1",
     listeningHistory: "ecoute.listeningHistory.v1",
+    lastPlayback: "ecoute.last-playback.v1",
     desktopModel: "ecoute.desktop.model.v1",
     desktopTranslationModel: "ecoute.desktop.translation-model.v1",
     webdavActivity: "ecoute.webdav.activity.v1",
@@ -44,6 +45,7 @@
   const UPDATE_CHECK_START_DELAY_MS = 4000;
   const UPDATE_CHECK_RETRY_GAP_MS = 60000;
   const YT_API_TIMEOUT_MS = 15000;
+  const YOUTUBE_ORIGIN = "https://www.youtube.com";
   const EPISODE_BATCH = 20;
   const RATES = [0.75, 1, 1.25, 1.5];
   const MAX_CAPTION_BYTES = 4 * 1024 * 1024;
@@ -128,6 +130,8 @@
       slowTimer: null,
       readyTimer: null,
       fallbackFrame: null,
+      fallbackTime: 0,
+      fallbackPlaying: false,
       practiceKey: null,
       frame: null,
     },
@@ -241,6 +245,10 @@
   };
 
   let pendingListeningResume = null;
+  let lastPlayback = null;
+  let lastPlaybackSavedAt = 0;
+  let systemMediaKey = "";
+  let systemMediaUpdatedAt = 0;
 
   /* ------------------------------------------------------------------
      Small utilities
@@ -1073,6 +1081,68 @@
     return writeJson(STORAGE.listeningHistory, state.listeningHistory);
   }
 
+  function rememberPlayback(practice, position, starting = false, flush = false) {
+    if (!practice || (!starting && lastPlayback?.key !== practice.key)) return;
+    const now = Date.now();
+    if (!starting && !flush && now - lastPlaybackSavedAt < LISTENING_HISTORY_WRITE_MS) return;
+    const seconds = Number.isFinite(position) ? Math.max(0, position) : 0;
+    if (!starting && seconds === lastPlayback.position) return;
+    const podcast = historyEntryFromPractice(practice, seconds, getPracticeDuration(practice));
+    const download = !podcast && !practice.isDemo && practice.kind === "audio"
+      ? downloadedRowFor(practice)
+      : null;
+    if (!podcast && !download && !practice.isDemo && practice.kind !== "video") return;
+    lastPlayback = {
+      key: practice.key,
+      kind: practice.kind,
+      playedAt: now,
+      position: seconds,
+      ...(podcast ? { podcast } : {}),
+      ...(download ? { download } : {}),
+      ...(practice.kind === "video" ? { videoId: practice.videoId } : {}),
+    };
+    lastPlaybackSavedAt = now;
+    writeJson(STORAGE.lastPlayback, lastPlayback);
+  }
+
+  function restoreLastPlayback() {
+    const latest = state.listeningHistory[0];
+    const saved = lastPlayback;
+    let practice;
+    let position;
+    if (Number.isFinite(saved?.playedAt) && (!latest || saved.playedAt >= Date.parse(latest.lastPlayedAt))) {
+      if (saved.key === demo.key) practice = demo;
+      else if (saved.kind === "video") {
+        const video = state.videos.find((item) => item.videoId === saved.videoId);
+        if (video) practice = practiceFromVideo(video);
+      } else {
+        const entry = sanitizeListeningHistoryEntry(saved.podcast);
+        const download = sanitizeDownloadedPodcast(saved.download);
+        if (entry) practice = practiceFromHistoryEntry(entry);
+        else if (download && downloadsApi()) practice = practiceFromDownloadedRow(download).practice;
+      }
+      position = Number.isFinite(saved.position) ? Math.max(0, saved.position) : 0;
+    }
+    if (!practice && latest) {
+      practice = practiceFromHistoryEntry(latest);
+      position = latest.lastPosition;
+    }
+    if (!practice) return false;
+    state.active = practice;
+    state.activeOrigin = "history";
+    pendingListeningResume = position > 0 ? { key: practice.key, position } : null;
+    return true;
+  }
+
+  function flushPlaybackProgress() {
+    if (audioMatchesActive() && systemMediaKey === state.active.key) {
+      rememberPlayback(state.active, audio.currentTime, false, true);
+    } else if (activeIsVideo() && state.youtube.mode === "api") {
+      rememberPlayback(state.active, getCurrentVideoTime(), false, true);
+    }
+    flushListeningHistory();
+  }
+
   function historyRevision(value) {
     const numeric = Number(value);
     if (!Number.isSafeInteger(numeric) || numeric < 0) return 0;
@@ -1436,6 +1506,10 @@
   }
 
   function refreshHistoryAfterSync() {
+    if (state.activeOrigin === "initial" && !lastPlayback && restoreLastPlayback()) {
+      void ensurePracticeLocalAudio(state.active);
+      if (state.view === "today") renderView({ preserveScroll: true });
+    }
     if (state.view !== "history") return;
     const filter = $("[data-history-filter]");
     const filterValue = filter ? filter.value : "";
@@ -7405,6 +7479,8 @@
     yt.practiceKey = null;
     yt.frame = null;
     yt.fallbackFrame = null;
+    yt.fallbackTime = 0;
+    yt.fallbackPlaying = false;
     yt.pendingSeek = null;
     if (yt.pollTimer) {
       window.clearInterval(yt.pollTimer);
@@ -7525,7 +7601,8 @@
     if (!practice) return;
     const same = state.active && state.active.key === practice.key;
     if (!same) {
-      flushListeningHistory();
+      flushPlaybackProgress();
+      clearSystemMedia();
       resetListeningSession(practice);
     }
     if (
@@ -7628,12 +7705,14 @@
     if (!audio) return;
     if (!activeIsAudio()) {
       pauseAudio();
+      clearSystemMedia();
       return;
     }
     const practice = state.active;
     const practiceChanged = audio.dataset.practiceKey !== practice.key;
     if (practiceChanged) {
       flushListeningHistory();
+      clearSystemMedia();
       resetListeningSession(practice);
       pauseAudio();
       clearAudioSlowTimer();
@@ -7658,7 +7737,11 @@
       return;
     }
 
-    flushListeningHistory();
+    if (!practiceChanged && audio.paused && audio.currentTime > 0 && !pendingListeningResume) {
+      pendingListeningResume = { key: practice.key, position: audio.currentTime };
+    }
+    flushPlaybackProgress();
+    clearSystemMedia();
     resetListeningSession(practice);
     pauseAudio();
     clearAudioSlowTimer();
@@ -7847,7 +7930,7 @@
 
   function applyPendingListeningResume() {
     if (!pendingListeningResume || !audioMatchesActive()) return;
-    if (pendingListeningResume.key !== state.active.key) return;
+    if (pendingListeningResume.key !== state.active.key || audio.readyState === 0) return;
     const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
     const target = clamp(
       Number(pendingListeningResume.position) || 0,
@@ -7929,6 +8012,105 @@
     if (!audioMatchesActive()) return;
     const next = (audio.currentTime || 0) + seconds;
     seekAudioTo(next, !audio.paused);
+  }
+
+  function handleSystemMediaAction(action, seconds) {
+    if (!audioMatchesActive() || state.active.key !== systemMediaKey) return;
+    switch (action) {
+      case "play":
+        playAudio();
+        break;
+      case "pause":
+        pauseAudio();
+        break;
+      case "seek":
+        if (Number.isFinite(seconds)) seekAudioTo(seconds);
+        break;
+      case "seek-forward":
+        skipAudioBy(seconds || 10);
+        break;
+      case "seek-backward":
+        skipAudioBy(-(seconds || 10));
+        break;
+    }
+  }
+
+  function desktopMediaSession() {
+    return state.platform === PLATFORM.desktop ? navigator.mediaSession : null;
+  }
+
+  function sendAndroidMediaState(snapshot) {
+    window.ecouteAndroidNative?.updateMediaSession?.(JSON.stringify(snapshot));
+  }
+
+  function clearSystemMedia() {
+    if (!systemMediaKey) return;
+    systemMediaKey = "";
+    sendAndroidMediaState({ playbackState: "none" });
+    const session = desktopMediaSession();
+    if (session) {
+      session.playbackState = "none";
+      session.metadata = null;
+      session.setPositionState?.();
+    }
+  }
+
+  function refreshSystemMedia(force = false) {
+    if (!audioMatchesActive() || state.active.key !== systemMediaKey || audio.ended) return;
+    const now = performance.now();
+    if (!force && (audio.paused || now - systemMediaUpdatedAt < 1000)) return;
+    systemMediaUpdatedAt = now;
+    const duration = getPracticeDuration() || 0;
+    const position = clamp(audio.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
+    const playbackRate = audio.playbackRate;
+    const playbackState = audio.paused ? "paused" : "playing";
+    sendAndroidMediaState({
+      title: state.active.title,
+      artist: sourceTitleOfPractice(state.active),
+      duration, position, playbackRate, playbackState,
+    });
+    const session = desktopMediaSession();
+    if (session) {
+      session.playbackState = playbackState;
+      if (duration > 0) session.setPositionState?.({ duration, position, playbackRate });
+    }
+  }
+
+  function startSystemMedia() {
+    if (systemMediaKey !== state.active.key) {
+      systemMediaKey = state.active.key;
+      const session = desktopMediaSession();
+      if (session && typeof MediaMetadata === "function") {
+        const art = artworkForPractice(state.active);
+        session.metadata = new MediaMetadata({
+          title: state.active.title,
+          artist: sourceTitleOfPractice(state.active),
+          ...(art ? { artwork: [{ src: art }] } : {}),
+        });
+      }
+    }
+    refreshSystemMedia(true);
+  }
+
+  function setupSystemMediaActions() {
+    const session = desktopMediaSession();
+    if (session) {
+      const actions = {
+        play: () => handleSystemMediaAction("play"),
+        pause: () => handleSystemMediaAction("pause"),
+        seekto: ({ seekTime }) => handleSystemMediaAction("seek", seekTime),
+        seekbackward: ({ seekOffset }) => handleSystemMediaAction("seek-backward", seekOffset),
+        seekforward: ({ seekOffset }) => handleSystemMediaAction("seek-forward", seekOffset),
+      };
+      for (const [action, handler] of Object.entries(actions)) {
+        try { session.setActionHandler(action, handler); } catch { /* Optional platform action. */ }
+      }
+    }
+    if (isAndroidClient()) {
+      window.addEventListener("ecoute:media-action", ({ detail }) => {
+        if (detail) handleSystemMediaAction(detail.action, detail.seekTime);
+      });
+    }
   }
 
   function setPlaybackRate(rate) {
@@ -8032,7 +8214,10 @@
     });
     audio.addEventListener("loadedmetadata", audioLoadedMetadata);
     audio.addEventListener("durationchange", () => {
-      if (audioMatchesActive()) syncAudioUI();
+      if (audioMatchesActive()) {
+        syncAudioUI();
+        refreshSystemMedia(true);
+      }
     });
     audio.addEventListener("canplay", () => {
       if (!audioMatchesActive()) return;
@@ -8059,6 +8244,17 @@
     });
     audio.addEventListener("playing", () => {
       if (!audioMatchesActive()) return;
+      if (systemMediaKey !== state.active.key || lastPlayback?.key !== state.active.key) {
+        rememberPlayback(state.active, audio.currentTime, true);
+        if (state.active.isDemo && state.view === "today") {
+          for (const label of $all(".practice-hero .cover-badge, .practice-info .kicker")) {
+            label.textContent = practiceKickerLabel(state.active);
+          }
+        }
+      } else {
+        rememberPlayback(state.active, audio.currentTime, false, true);
+      }
+      startSystemMedia();
       const session = listeningSessionFor(state.active);
       if (session && !session.playing) {
         session.playing = true;
@@ -8072,8 +8268,9 @@
       if (!audioMatchesActive()) return;
       if (listeningSession.key === audio.dataset.practiceKey) {
         listeningSession.playing = false;
-        flushListeningHistory();
       }
+      flushPlaybackProgress();
+      refreshSystemMedia(true);
       const deck = $(".player-deck");
       if (deck) deck.classList.remove("is-playing");
       if (!audio.ended && audioState.statusKind !== "error") {
@@ -8105,8 +8302,9 @@
         listeningSession.lastTime = Number.isFinite(audio.currentTime)
           ? audio.currentTime
           : listeningSession.lastTime;
-        flushListeningHistory();
       }
+      flushPlaybackProgress();
+      clearSystemMedia();
       setAudioStatus("播放结束。");
       updateActiveCueForCurrentTime(-1);
       updateAudioPlayButtons();
@@ -8114,11 +8312,24 @@
     });
     audio.addEventListener("error", () => {
       if (!audioMatchesActive()) return;
+      clearSystemMedia();
       clearAudioSlowTimer();
       setAudioStatus(describeAudioError(), "error");
       updateAudioPlayButtons();
     });
-    audio.addEventListener("timeupdate", audioTimeUpdate);
+    audio.addEventListener("timeupdate", () => {
+      audioTimeUpdate();
+      if (audioMatchesActive() && systemMediaKey === state.active.key && !audio.paused) {
+        rememberPlayback(state.active, audio.currentTime);
+        refreshSystemMedia();
+      }
+    });
+    audio.addEventListener("seeked", () => {
+      if (audioMatchesActive() && systemMediaKey === state.active.key) {
+        rememberPlayback(state.active, audio.currentTime, false, true);
+        refreshSystemMedia(true);
+      }
+    });
     audio.addEventListener("seeking", () => {
       const session = listeningSessionFor(state.active);
       if (session && audioMatchesActive()) {
@@ -8129,7 +8340,10 @@
       }
     });
     audio.addEventListener("ratechange", () => {
-      if (audioMatchesActive()) updateSpeedButtonStates();
+      if (audioMatchesActive()) {
+        updateSpeedButtonStates();
+        refreshSystemMedia(true);
+      }
     });
   }
 
@@ -8308,6 +8522,9 @@
   function initVideoPlayer() {
     if (!activeIsVideo() || state.view !== "today") return;
     const practice = state.active;
+    const resume = lastPlayback?.key === practice.key && Number.isFinite(lastPlayback.position)
+      ? Math.max(0, Math.floor(lastPlayback.position))
+      : 0;
     const stage = $("[data-video-stage]");
     if (!stage) return;
 
@@ -8373,6 +8590,7 @@
             playerVars: {
               rel: 0,
               playsinline: 1,
+              ...(resume ? { start: resume } : {}),
               ...(origin ? { origin } : {}),
             },
             events: {
@@ -8439,6 +8657,7 @@
       const frame = $("[data-video-frame]");
       if (!frame || !$("[data-video-stage]")) return;
       const time = getCurrentVideoTime();
+      rememberPlayback(state.active, time);
       updateActiveCueForCurrentTime(time);
     }, 320);
   }
@@ -8457,14 +8676,17 @@
 
   function handleYouTubeState(playerState) {
     if (playerState === 1) {
+      rememberPlayback(state.active, getCurrentVideoTime(), true);
       hideVideoOverlay();
       setVideoStatus("");
     } else if (playerState === 2) {
+      rememberPlayback(state.active, getCurrentVideoTime(), false, true);
       setVideoStatus("已暂停。");
       updateActiveCueForCurrentTime(getCurrentVideoTime());
     } else if (playerState === 3) {
       setVideoStatus("视频缓冲中…", "slow");
     } else if (playerState === 0) {
+      rememberPlayback(state.active, getCurrentVideoTime(), false, true);
       setVideoStatus("播放结束。");
       updateActiveCueForCurrentTime(-1);
     } else if (playerState === 5) {
@@ -8502,12 +8724,44 @@
       rel: "0",
       playsinline: "1",
       modestbranding: "1",
+      enablejsapi: "1",
+      origin: window.location.origin,
     });
     if (Number.isFinite(options.start) && options.start > 0) {
       params.set("start", String(Math.max(0, Math.floor(options.start))));
     }
     if (options.autoplay) params.set("autoplay", "1");
-    return `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
+    return `${YOUTUBE_ORIGIN}/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
+  }
+
+  function handleEmbeddedVideoMessage(event) {
+    const yt = state.youtube;
+    if (yt.mode !== "fallback" || event.origin !== YOUTUBE_ORIGIN ||
+        event.source !== yt.fallbackFrame?.contentWindow || !activeIsVideo()) return;
+    let message;
+    try {
+      message = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+    } catch {
+      return;
+    }
+    if (!message || typeof message !== "object") return;
+    if (!["initialDelivery", "infoDelivery", "onStateChange"].includes(message.event)) return;
+    const info = message.info;
+    if (message.event === "initialDelivery" || message.event === "infoDelivery") {
+      if (yt.pollTimer) window.clearInterval(yt.pollTimer);
+      yt.pollTimer = null;
+      if (Number.isFinite(info?.currentTime)) yt.fallbackTime = info.currentTime;
+    }
+    const playerState = message.event === "onStateChange" ? info : info?.playerState;
+    if (playerState === 1 && !yt.fallbackPlaying) {
+      yt.fallbackPlaying = true;
+      rememberPlayback(state.active, yt.fallbackTime, true);
+    } else if (playerState === 0 || playerState === 2) {
+      yt.fallbackPlaying = false;
+      rememberPlayback(state.active, yt.fallbackTime, false, true);
+    } else if (yt.fallbackPlaying) {
+      rememberPlayback(state.active, yt.fallbackTime);
+    }
   }
 
   function fallbackVideoEmbed(practice, token, reason = "") {
@@ -8530,7 +8784,9 @@
     }
 
     const iframe = h("iframe", {
-      src: buildYouTubeEmbedUrl(practice.videoId),
+      src: buildYouTubeEmbedUrl(practice.videoId, {
+        start: lastPlayback?.key === practice.key ? lastPlayback.position : 0,
+      }),
       title: `${practice.title} — YouTube`,
       allow: "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share",
       allowfullscreen: true,
@@ -8554,6 +8810,21 @@
 
     iframe.addEventListener("load", () => {
       if (yt.token !== token) return;
+      if (yt.pollTimer) window.clearInterval(yt.pollTimer);
+      let attempts = 0;
+      const subscribe = (message) => iframe.contentWindow?.postMessage(JSON.stringify({
+        ...message, id: `ecoute-video-${token}`, channel: "widget",
+      }), YOUTUBE_ORIGIN);
+      const listen = () => {
+        subscribe({ event: "listening" });
+        subscribe({ event: "command", func: "addEventListener", args: ["onStateChange"] });
+        if (++attempts >= 20) {
+          window.clearInterval(yt.pollTimer);
+          yt.pollTimer = null;
+        }
+      };
+      listen();
+      yt.pollTimer = window.setInterval(listen, 500);
       hideVideoOverlay();
       setVideoStatus(
         isDesktop
@@ -8588,6 +8859,8 @@
       return;
     }
     if (yt.mode === "fallback" && yt.fallbackFrame && yt.fallbackFrame.isConnected) {
+      yt.fallbackTime = target;
+      yt.fallbackPlaying = false;
       yt.fallbackFrame.src = buildYouTubeEmbedUrl(practice.videoId, {
         start: target,
         autoplay: shouldPlay,
@@ -8842,7 +9115,11 @@
   }
 
   function practiceKickerLabel(practice) {
-    if (practice.isDemo) return "示范练习";
+    if (state.activeOrigin === "history" && state.active.key === practice.key) return "上次播放";
+    if (practice.isDemo) {
+      if (lastPlayback?.key === practice.key) return "上次播放";
+      return lastPlayback || state.listeningHistory.length ? "示范音频" : "示范练习";
+    }
     if (practice.kind === "video") return "视频精听";
     if (
       state.recommendation &&
@@ -10209,13 +10486,16 @@
     });
     head.classList.add("page-head--today");
     const fragment = document.createDocumentFragment();
+    const showResumeFirst = state.activeOrigin === "history";
+    const dailyPick = buildDailyPickSlot();
     fragment.append(head);
-    fragment.append(buildDailyPickSlot());
+    if (!showResumeFirst) fragment.append(dailyPick);
     fragment.append(buildPracticeHero(state.active));
     if (state.active.kind === "audio") {
       fragment.append(buildAudioPlayer(state.active));
     }
     fragment.append(buildStudyArea(state.active));
+    if (showResumeFirst) fragment.append(dailyPick);
     return fragment;
   }
 
@@ -10926,8 +11206,7 @@
       record.status === "ready" &&
       record.source === "desktop" &&
       !state.captions[practice.key] &&
-      trustedDesktopAudioUrl(record.audioUrl) ||
-      localAudioSourceUrl(record.audioUrl)
+      transcriptAudioSourceUrl(record.audioUrl)
     ) {
       return;
     }
@@ -12204,11 +12483,6 @@
           timeoutTimer: null,
           loadedAt: null,
         });
-        if (state.active.feedId === editing.id) {
-          pauseAudio();
-          state.active = demo;
-          state.activeOrigin = "demo";
-        }
       }
       recomputeRecommendation();
       if (state.view === "subscriptions") {
@@ -12591,13 +12865,6 @@
     abortFeed(subscription.id);
     state.feeds.delete(subscriptionId);
     state.episodeLimits.delete(subscriptionId);
-    const activeRemoved = state.active.feedId === subscriptionId;
-    if (activeRemoved) {
-      pauseAudio();
-      state.active = demo;
-      state.activeOrigin = "demo";
-      lastActiveCueIndex = -1;
-    }
     recomputeRecommendation();
     if (state.view === "subscriptions") {
       renderView({ preserveScroll: true, focusSelector: ".js-add-subscription" });
@@ -12617,17 +12884,14 @@
     if (!confirmed) return;
     const previousVideos = [...state.videos];
     state.videos = state.videos.filter((item) => item.id !== video.id);
-    const activeRemoved = state.active.key === practice.key;
-    if (activeRemoved) {
-      pauseAudio();
-      state.active = demo;
-      state.activeOrigin = "demo";
-      lastActiveCueIndex = -1;
-    }
     if (!saveVideos()) {
       state.videos = previousVideos;
       showToast("视频没有移除，请稍后再试。", { tone: "error" });
       return;
+    }
+    if (state.active.key === practice.key && !restoreLastPlayback()) {
+      state.active = demo;
+      state.activeOrigin = "demo";
     }
     if (state.view === "subscriptions") {
       renderView({ preserveScroll: true, focusSelector: '[data-action="add-video"]' });
@@ -13229,11 +13493,12 @@
     });
 
     window.addEventListener("pagehide", () => {
-      flushListeningHistory();
+      flushPlaybackProgress();
+      clearSystemMedia();
     });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
-        flushListeningHistory();
+        flushPlaybackProgress();
         return;
       }
       scheduleAutoUpdateCheck(1200);
@@ -13246,6 +13511,7 @@
       clearHistorySyncTimer();
       void requestWebdavAutoSync();
     });
+    window.addEventListener("message", handleEmbeddedVideoMessage);
 
     bindDialogInfrastructure();
   }
@@ -13254,10 +13520,13 @@
     cacheDom();
     initStorage();
     state.active = demo;
-    state.activeOrigin = "demo";
+    state.activeOrigin = "initial";
+    lastPlayback = readJson(STORAGE.lastPlayback, null);
+    restoreLastPlayback();
     setupAudioEvents();
     bindAppEvents();
     initDesktop();
+    setupSystemMediaActions();
 
     const rawRoute = window.location.hash.replace(/^#\/?/, "").trim();
     if (!ROUTES.includes(rawRoute)) {
@@ -13268,6 +13537,7 @@
       state.calendarCursor = startOfMonth(new Date());
     }
     initDownloads();
+    if (state.active !== demo) void ensurePracticeLocalAudio(state.active);
 
     updateNavigation();
     updateAllStreakLabels();

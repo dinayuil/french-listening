@@ -3916,6 +3916,23 @@ button {
   }
 }
 
+/* The Android shell already pads the WebView past the status bar and any
+   display cutout. Modern WebView versions can report that same system-bar
+   inset to the page as env(safe-area-inset-top), which would leave a second
+   blank strip above the header. Keep only the in-page padding here, and use
+   a slightly tighter header/page rhythm inside the Android app. Touch targets
+   in the header keep their own padding and min-height. */
+html[data-platform="android"] .mobile-header {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+@media (max-width: 640px) {
+  html[data-platform="android"] .page {
+    padding-top: 12px;
+  }
+}
+
 @media (max-width: 800px) {
   .page {
     padding-right: 26px;
