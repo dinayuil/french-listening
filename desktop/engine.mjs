@@ -1,45 +1,36 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, openAsBlob } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
-import { basename, extname, join, resolve } from 'node:path';
-import { Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { createReadStream, existsSync, openAsBlob } from 'node:fs';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import { createAsrRuntime } from './asr-runtime.mjs';
+import { RuntimeAssetError, createAssetManager } from './runtime-download.mjs';
+import { WHISPER_MODELS, WHISPER_REPOSITORY, WHISPER_REVISION } from './release-assets.mjs';
 
 const MODEL_DIR = 'models';
 const TEMP_DIR = 'tmp';
-const VIBE_BINARY = 'vibe-server.exe';
-const FFMPEG_BINARY = 'ffmpeg.exe';
 
-// Pinned whisper.cpp GGML files from ggerganov/whisper.cpp.
-// Commit and LFS metadata verified against the Hugging Face API on 2026-11-29.
-const HF_REPOSITORY = 'ggerganov/whisper.cpp';
-const HF_COMMIT = '5359861c739e955e79d9a303bcbc70fb988958b1';
-
+// Pinned whisper.cpp GGML files from ggerganov/whisper.cpp. The repository,
+// revision, sizes, and SHA-256 values live in release-assets.mjs so the
+// developer prepare script and the lazy downloader cannot drift apart.
 const CATALOG = Object.freeze([
   Object.freeze({
     id: 'base',
     name: 'Base 多语（q5_1）',
     description: '体积最小、启动最快，适合日常对话和短视频。',
-    file: 'ggml-base-q5_1.bin',
-    sizeBytes: 59_707_625,
-    sha256: '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898',
+    ...WHISPER_MODELS.base,
   }),
   Object.freeze({
     id: 'small',
     name: 'Small 多语（q5_1）',
     description: '识别更稳，体积和速度比较均衡。',
-    file: 'ggml-small-q5_1.bin',
-    sizeBytes: 190_085_487,
-    sha256: 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb',
+    ...WHISPER_MODELS.small,
   }),
   Object.freeze({
     id: 'turbo',
     name: 'Large v3 Turbo（q5_0）',
     description: '准确率最高，下载和运行时占用也最大。',
-    file: 'ggml-large-v3-turbo-q5_0.bin',
-    sizeBytes: 574_041_195,
-    sha256: '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2',
+    ...WHISPER_MODELS.turbo,
   }),
 ]);
 const MODEL_BY_ID = new Map(CATALOG.map(model => [model.id, model]));
@@ -83,6 +74,25 @@ function abortError(signal, fallback = '转录已取消。') {
     return new EngineError('aborted', fallback, { cause: reason });
   }
   return new EngineError('aborted', fallback, { cause: reason });
+}
+
+function toRuntimeError(error, signal, prefix) {
+  if (signal?.aborted) return abortError(signal);
+  if (error instanceof EngineError) return error;
+  if (error instanceof RuntimeAssetError) {
+    if (error.code === 'aborted') return abortError(signal);
+    const code = error.code === 'integrity_mismatch'
+      ? 'integrity_mismatch'
+      : error.code === 'invalid_archive'
+        ? 'runtime_invalid'
+        : 'runtime_download_failed';
+    return new EngineError(code, `${prefix}：${error.message}`, { cause: error });
+  }
+  return new EngineError(
+    'runtime_download_failed',
+    `${prefix}：${error?.message ?? '未知错误'}`,
+    { cause: error },
+  );
 }
 
 function publicModel(model, installed) {
@@ -299,11 +309,14 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
   const resources = resolve(resourceDir);
   const modelsDir = join(dataRoot, MODEL_DIR);
   const tempDir = join(dataRoot, TEMP_DIR);
-  const vibePath = join(resources, VIBE_BINARY);
-  const ffmpegPath = join(resources, FFMPEG_BINARY);
+  const assets = createAssetManager({ userAgent: 'ecoute-desktop-asr/0.1' });
+  const asrRuntime = createAsrRuntime({
+    dataDir: dataRoot,
+    legacyDir: resources,
+    manager: assets,
+  });
 
   const inFlightDownloads = new Map();
-  const downloadControllers = new Map();
   const bundledHashCache = new Map();
 
   let session = null;
@@ -316,7 +329,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
   const ready = (async () => {
     await mkdir(modelsDir, { recursive: true });
     await mkdir(tempDir, { recursive: true });
-    await cleanupStaleFiles(modelsDir, /\.partial-/);
+    await cleanupStaleFiles(modelsDir, /\.partial(?:-|$)/);
     await cleanupStaleFiles(tempDir, /^(?:audio|decoded)-/);
   })().catch(error => {
     throw new EngineError('storage_unavailable', `无法准备本地转录目录：${error.message}`, { cause: error });
@@ -367,19 +380,19 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     return null;
   }
 
-  function spawnSession(model, modelPath) {
-    if (!existsSync(vibePath)) {
-      throw new EngineError('engine_missing', `找不到转录引擎：${vibePath}`);
+  function spawnSession(model, modelPath, runtime) {
+    if (!existsSync(runtime.vibePath)) {
+      throw new EngineError('engine_missing', `找不到转录引擎：${runtime.vibePath}`);
     }
 
     const env = { ...process.env };
-    if (existsSync(ffmpegPath)) env.VIBE_SERVER_FFMPEG_PATH = ffmpegPath;
+    if (existsSync(runtime.ffmpegPath)) env.VIBE_SERVER_FFMPEG_PATH = runtime.ffmpegPath;
 
     const child = spawn(
-      vibePath,
+      runtime.vibePath,
       ['serve', modelPath, '--host', '127.0.0.1', '--port', '0'],
       {
-        cwd: resources,
+        cwd: runtime.root,
         env,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -390,6 +403,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
       child,
       modelId: model.id,
       modelPath,
+      runtimeKey: runtime.key,
       port: null,
       exited: false,
       stderr: '',
@@ -478,16 +492,19 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     current.ready.catch(() => {});
   }
 
-  async function ensureSession(model, modelPath, signal) {
+  async function ensureSession(model, modelPath, runtime, signal) {
     ensureOpen();
     if (signal.aborted) throw abortError(signal);
-    if (session && !session.exited && session.modelPath === modelPath) return session;
+    if (session && !session.exited && session.modelPath === modelPath
+      && session.runtimeKey === runtime.key) {
+      return session;
+    }
 
     await discardSession();
     ensureOpen();
     if (signal.aborted) throw abortError(signal);
 
-    const current = spawnSession(model, modelPath);
+    const current = spawnSession(model, modelPath, runtime);
     session = current;
     try {
       current.port = await raceWithAbort(current.ready, signal, '转录启动已取消。');
@@ -502,7 +519,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     }
   }
 
-  async function decodeAudio(inputPath, outputPath, signal) {
+  async function decodeAudio(inputPath, outputPath, ffmpegPath, signal) {
     ensureOpen();
     if (signal.aborted) throw abortError(signal, '音频解码已取消。');
     if (!existsSync(ffmpegPath)) {
@@ -527,7 +544,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
           outputPath,
         ],
         {
-          cwd: resources,
+          cwd: dirname(ffmpegPath),
           windowsHide: true,
           stdio: ['ignore', 'ignore', 'pipe'],
         },
@@ -638,11 +655,32 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
       ensureOpen();
       if (combined.aborted) throw abortError(combined);
 
-      const modelPath = await installedPath(model);
+      let modelPath = await installedPath(model);
       if (combined.aborted) throw abortError(combined);
       if (!modelPath) {
-        throw new EngineError('model_not_installed', `模型 ${model.name} 尚未下载。`);
+        // The renderer only starts a download after the user asks to generate
+        // subtitles ("下载并生成字幕"). The same task signal cancels it.
+        report({ phase: 'download', completed: 0, total: model.sizeBytes });
+        await downloadModel(model.id, {
+          signal: combined,
+          onProgress: progress => {
+            if (progress?.phase === 'download') report(progress);
+          },
+        });
+        if (combined.aborted) throw abortError(combined);
+        modelPath = await installedPath(model);
+        if (!modelPath) {
+          throw new EngineError('model_not_installed', `模型 ${model.name} 尚未下载。`);
+        }
       }
+
+      const runtime = await asrRuntime.ensure({
+        signal: combined,
+        onProgress: (completed, total) => report({ phase: 'runtime', completed, total }),
+      }).catch(error => {
+        throw toRuntimeError(error, combined, '无法下载本地转录引擎');
+      });
+      if (combined.aborted) throw abortError(combined);
 
       let inputPath;
       if (hasUrl) {
@@ -682,7 +720,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
       decodedPath = join(tempDir, `decoded-${randomUUID()}.wav`);
       report({ phase: 'decode' });
       try {
-        await decodeAudio(inputPath, decodedPath, combined);
+        await decodeAudio(inputPath, decodedPath, runtime.ffmpegPath, combined);
       } finally {
         clearTimeout(decodeTimer);
       }
@@ -696,10 +734,11 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
         throw new EngineError('input_too_large', '解码后的音频超过 1 GB 的上限。');
       }
 
-      if (!session || session.exited || session.modelPath !== modelPath) {
+      if (!session || session.exited || session.modelPath !== modelPath
+        || session.runtimeKey !== runtime.key) {
         report({ phase: 'starting' });
       }
-      const current = await ensureSession(model, modelPath, combined);
+      const current = await ensureSession(model, modelPath, runtime, combined);
       usingSession = true;
       if (combined.aborted) {
         const reason = abortError(combined);
@@ -790,91 +829,37 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     }
   }
 
-  async function performModelDownload(model) {
+  async function performModelDownload(model, signal, emit) {
     ensureOpen();
-    const partialPath = join(modelsDir, `${model.id}.bin.partial-${randomUUID()}`);
-    const controller = new AbortController();
-    downloadControllers.set(model.id, controller);
-
-    const url = `https://huggingface.co/${HF_REPOSITORY}/resolve/${HF_COMMIT}/${model.file}?download=true`;
-    let response;
+    const url = 'https://huggingface.co/'
+      + `${WHISPER_REPOSITORY}/resolve/${WHISPER_REVISION}/${encodeURIComponent(model.file)}`
+      + '?download=true';
     try {
-      response = await fetch(url, {
-        signal: controller.signal,
-        redirect: 'follow',
-        headers: {
-          'User-Agent': 'french-listening-engine/0.1',
-          Accept: 'application/octet-stream',
-        },
+      await assets.download(url, join(modelsDir, `${model.id}.bin`), {
+        sha256: model.sha256,
+        sizeBytes: model.sizeBytes,
+        signal,
+        timeoutMs: 30 * 60_000,
+        headers: { Accept: 'application/octet-stream' },
+        onProgress: (completed, total) => emit({ phase: 'download', completed, total }),
       });
     } catch (error) {
-      downloadControllers.delete(model.id);
-      if (controller.signal.aborted) throw engineClosedError();
-      throw new EngineError('download_failed', `无法下载 ${model.name}：${error.message}`, { cause: error });
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        if (reason instanceof EngineError) throw reason;
+        throw engineClosedError();
+      }
+      if (error instanceof RuntimeAssetError) {
+        const code = error.code === 'integrity_mismatch' ? 'integrity_mismatch' : 'download_failed';
+        throw new EngineError(code, `下载 ${model.name} 失败：${error.message}`, { cause: error });
+      }
+      throw new EngineError(
+        'download_failed',
+        `下载 ${model.name} 失败：${error?.message ?? '未知错误'}`,
+        { cause: error },
+      );
     }
-
-    try {
-      if (!response.ok) {
-        const detail = (await response.text().catch(() => '')).trim().slice(0, 300);
-        throw new EngineError(
-          'download_failed',
-          `下载 ${model.name} 失败（HTTP ${response.status}）。${detail}`,
-        );
-      }
-      if (!response.body) {
-        throw new EngineError('download_failed', `下载 ${model.name} 失败：响应没有内容。`);
-      }
-      const lengthHeader = response.headers.get('content-length');
-      if (lengthHeader && Number(lengthHeader) !== model.sizeBytes) {
-        throw new EngineError(
-          'integrity_mismatch',
-          `下载 ${model.name} 失败：服务器返回的大小不正确。`,
-        );
-      }
-
-      const hash = createHash('sha256');
-      let received = 0;
-      const meter = new Transform({
-        transform(chunk, _encoding, callback) {
-          received += chunk.length;
-          if (received > model.sizeBytes) {
-            callback(new EngineError('integrity_mismatch', `下载 ${model.name} 失败：文件比预期大。`));
-            return;
-          }
-          hash.update(chunk);
-          callback(null, chunk);
-        },
-      });
-
-      try {
-        await pipeline(
-          Readable.fromWeb(response.body),
-          meter,
-          createWriteStream(partialPath, { flags: 'wx' }),
-        );
-      } catch (error) {
-        if (controller.signal.aborted) throw engineClosedError();
-        if (error instanceof EngineError) throw error;
-        throw new EngineError('download_failed', `下载 ${model.name} 时连接中断：${error.message}`, { cause: error });
-      }
-
-      if (received !== model.sizeBytes) {
-        throw new EngineError(
-          'integrity_mismatch',
-          `下载 ${model.name} 失败：收到 ${received} 字节，预期 ${model.sizeBytes} 字节。`,
-        );
-      }
-      const digest = hash.digest('hex');
-      if (digest !== model.sha256) {
-        throw new EngineError('integrity_mismatch', `下载 ${model.name} 失败：SHA-256 校验不匹配。`);
-      }
-
-      await rename(partialPath, join(modelsDir, `${model.id}.bin`));
-      return publicModel(model, true);
-    } finally {
-      await rm(partialPath, { force: true }).catch(() => {});
-      if (downloadControllers.get(model.id) === controller) downloadControllers.delete(model.id);
-    }
+    return publicModel(model, true);
   }
 
   async function listModels() {
@@ -886,7 +871,7 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     return result;
   }
 
-  async function downloadModel(id) {
+  async function downloadModel(id, { signal, onProgress } = {}) {
     ensureOpen();
     await ready;
     ensureOpen();
@@ -898,20 +883,47 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     ensureOpen();
     if (existing) return publicModel(model, true);
 
-    let task = inFlightDownloads.get(model.id);
-    if (!task) {
-      task = (async () => {
+    let job = inFlightDownloads.get(model.id);
+    if (!job) {
+      const controller = new AbortController();
+      job = { controller, listeners: new Set(), promise: null };
+      job.promise = (async () => {
         const nowInstalled = await installedPath(model);
         ensureOpen();
         if (nowInstalled) return publicModel(model, true);
-        return performModelDownload(model);
+        return performModelDownload(model, controller.signal, progress => {
+          for (const listener of job.listeners) {
+            try {
+              listener(progress);
+            } catch {}
+          }
+        });
       })();
-      inFlightDownloads.set(model.id, task);
-      task.finally(() => {
-        if (inFlightDownloads.get(model.id) === task) inFlightDownloads.delete(model.id);
+      inFlightDownloads.set(model.id, job);
+      job.promise.finally(() => {
+        if (inFlightDownloads.get(model.id) === job) inFlightDownloads.delete(model.id);
       }).catch(() => {});
     }
-    return task;
+
+    const listens = typeof onProgress === 'function';
+    if (listens) job.listeners.add(onProgress);
+    let removeAbort = null;
+    try {
+      if (signal) {
+        if (signal.aborted) {
+          const reason = abortError(signal);
+          job.controller.abort(reason);
+          throw reason;
+        }
+        const onAbort = () => job.controller.abort(abortError(signal));
+        signal.addEventListener('abort', onAbort, { once: true });
+        removeAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+      return await job.promise;
+    } finally {
+      if (listens) job.listeners.delete(onProgress);
+      removeAbort?.();
+    }
   }
 
   async function close() {
@@ -919,12 +931,13 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     closed = true;
     const reason = engineClosedError();
     const pendingRun = activeCompletion?.promise;
+    const downloads = [...inFlightDownloads.values()];
     activeRun?.abort(reason);
-    for (const controller of downloadControllers.values()) controller.abort(reason);
+    for (const job of downloads) job.controller.abort(reason);
     closePromise = (async () => {
       await discardSession(reason);
       if (pendingRun) await waitAtMost(pendingRun, 5_000);
-      await Promise.allSettled([...inFlightDownloads.values()]);
+      await Promise.allSettled(downloads.map(job => job.promise));
     })();
     return closePromise;
   }

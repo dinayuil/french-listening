@@ -130,7 +130,13 @@ test('应用构建固定 SDK/NDK/CMake 与版本来源', async () => {
   assert.match(gradle, /ECOUTE_ANDROID_VERSION_CODE'\) \?: '1'/);
   assert.ok(pkg.version);
   assert.match(gradle, /abiFilters\(\*abis\)/);
-  assert.match(gradle, /useLegacyPackaging = false/);
+  // 原生库压缩随包，靠 ELF 段对齐满足 16 KB 页设备要求。
+  assert.match(gradle, /useLegacyPackaging = true/);
+  // 每个 ABI 一个自包含 APK，绝不生成 universal 包。
+  assert.match(gradle, /enable abiSplitsEnabled/);
+  assert.match(gradle, /include\(\*abis\)/);
+  assert.match(gradle, /universalApk false/);
+  assert.doesNotMatch(gradle, /universalApk true/);
 });
 
 test('Android 构建号只来自 CI 环境，并写入 staged build-info.json', async (t) => {
@@ -418,25 +424,109 @@ test('媒体快照桥只在解析后派发动作，且不引入 JavaScriptInterf
   assert.doesNotMatch(source, /addJavascriptInterface/);
 });
 
-test('APK 内原生库未压缩且 16 KB 对齐（构建后检查）', async (t) => {
-  const apk = join(appDir, 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
-  if (!(await exists(apk))) {
-    t.skip('尚未构建 debug APK');
+test('依赖与静态资源只打包运行期文件', async (t) => {
+  const files = await planAssets({ root: REPO_ROOT });
+  const targets = files.map(file => file.target);
+  const moduleFiles = targets.filter(target => target.startsWith('node_modules/'));
+  assert.ok(moduleFiles.length > 0, '没有收集到生产依赖');
+
+  // 源码映射、类型声明与文档（许可除外）一律不进包。
+  const junk = moduleFiles.filter(target => /\.(map|markdown|mdx)$/i.test(target)
+    || /\.d\.(ts|cts|mts)$/i.test(target)
+    || (/\.md$/i.test(target) && !/(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT)/i.test(target)));
+  assert.deepEqual(junk, []);
+
+  // 运行期源码默认保留。
+  for (const required of [
+    'node_modules/fast-xml-parser/package.json',
+    'node_modules/fast-xml-parser/src/fxp.js',
+    'node_modules/fast-xml-parser/src/xmlparser/XMLParser.js',
+    'node_modules/fast-xml-builder/src/fxb.js',
+    'node_modules/@nodable/entities/src/index.js',
+    'node_modules/path-expression-matcher/src/index.js',
+    'node_modules/ipaddr.js/lib/ipaddr.js',
+    'node_modules/strnum/strnum.js',
+  ]) {
+    assert.ok(targets.includes(required), `运行时缺少 ${required}`);
+  }
+
+  // 这三个包的 ./lib 是 CJS/浏览器压缩构建，fast-xml-parser 还有只给 CLI 用的 src/cli；
+  // Android 只用 ./src 的 ESM 源码，剔除前提是 exports['.'].import.default 仍指向 ./src/。
+  for (const [name, variants] of [
+    ['fast-xml-parser', ['lib/', 'src/cli/']],
+    ['fast-xml-builder', ['lib/']],
+    ['path-expression-matcher', ['lib/']],
+  ]) {
+    const manifest = JSON.parse(await read(REPO_ROOT, 'node_modules', name, 'package.json'));
+    const esmEntry = manifest.exports?.['.']?.import;
+    const entry = typeof esmEntry === 'string' ? esmEntry : esmEntry?.default;
+    assert.match(String(entry), /^\.\/src\//, `${name} 的 ESM 入口已不在 ./src，需重新确认能否剔除`);
+    for (const prefix of variants) {
+      const packaged = moduleFiles.filter(target => target.startsWith(`node_modules/${name}/${prefix}`));
+      assert.deepEqual(packaged, [], `${name}/${prefix} 不该进包`);
+    }
+    assert.ok(targets.includes(`node_modules/${name}/LICENSE`), `${name} 的 LICENSE 不能少`);
+  }
+  assert.ok(targets.includes('node_modules/fast-xml-parser/src/fxp.js'));
+  // ipaddr.js 的入口就在 lib/，不能被上面的规则误伤。
+  assert.ok(targets.includes('node_modules/ipaddr.js/lib/ipaddr.js'));
+
+  // 许可文件始终随包分发，演示音频（系统音频）也要在。
+  assert.ok(targets.includes('node_modules/fast-xml-parser/LICENSE'));
+  assert.ok(targets.includes('public/demo-fr.mp3'));
+
+  // 体积回归线：整包拷贝约 1.9 MB，按规则裁剪后约 0.4 MB。
+  let bytes = 0;
+  for (const file of files) {
+    if (!file.target.startsWith('node_modules/')) continue;
+    bytes += (await stat(file.source)).size;
+  }
+  assert.ok(bytes < 600 * 1024, `生产依赖体积 ${(bytes / 1024).toFixed(0)} KB 超出裁剪预期`);
+  t.diagnostic(`生产依赖入包 ${moduleFiles.length} 个文件，共 ${(bytes / 1024).toFixed(0)} KB`);
+});
+
+test('每个 APK 只含一个 ABI，原生库可解压且 16 KB 对齐（构建后检查）', async (t) => {
+  const candidates = [];
+  for (const variant of ['debug', 'release']) {
+    const directory = join(appDir, 'build', 'outputs', 'apk', variant);
+    if (!(await exists(directory))) continue;
+    for (const name of await readdir(directory)) {
+      if (name.toLowerCase().endsWith('.apk')) candidates.push(join(directory, name));
+    }
+  }
+  if (!candidates.length) {
+    t.skip('尚未构建 APK');
     return;
   }
-  const zip = await readFile(apk);
-  const directory = readZipDirectory(zip);
-  const libraries = [...directory.keys()].filter(name => /^lib\/[^/]+\/.+\.so$/.test(name));
-  assert.ok(libraries.some(name => name === 'lib/x86_64/libnodejni.so'), '缺少 libnodejni.so');
-  for (const name of libraries) {
-    const entry = directory.get(name);
-    assert.equal(entry.method, 0, `${name} 应未压缩存储`);
-    const header = entry.headerOffset;
-    assert.equal(zip.readUInt32LE(header), 0x04034b50);
-    const dataOffset = header + 30 + zip.readUInt16LE(header + 26) + zip.readUInt16LE(header + 28);
-    assert.equal(dataOffset % 0x4000, 0, `${name} 数据偏移 ${dataOffset} 不是 16 KB 对齐`);
-    const aligns = elfLoadAlignments(readZipEntry(zip, entry));
-    assert.ok(aligns.every(align => align >= NODE_MOBILE.minLoadAlign), `${name} LOAD 段未按 16 KB 对齐`);
+
+  for (const apk of candidates) {
+    const label = apk.slice(appDir.length + 1);
+    const zip = await readFile(apk);
+    const directory = readZipDirectory(zip);
+    const libraries = [...directory.keys()].filter(name => /^lib\/[^/]+\/.+\.so$/.test(name));
+    if (!libraries.length) continue;
+
+    const abis = new Set(libraries.map(name => name.split('/')[1]));
+    assert.equal(abis.size, 1, `${label} 混入了多个 ABI：${[...abis].join(', ')}`);
+    const [abi] = [...abis];
+    assert.ok(libraries.includes(`lib/${abi}/libnodejni.so`), `${label} 缺少 libnodejni.so`);
+    assert.ok(libraries.includes(`lib/${abi}/libnode.so`), `${label} 缺少 libnode.so`);
+    // 32 位 ARM 只用 4 KB 页；64 位 ABI 必须 16 KB 段对齐。
+    const minLoadAlign = abi === 'armeabi-v7a' ? 0x1000 : NODE_MOBILE.minLoadAlign;
+
+    for (const name of libraries) {
+      const entry = directory.get(name);
+      if (entry.method === 0) {
+        // 未压缩的原生库还需按 16 KB 页对齐存放（zipalign -P 16）。
+        const header = entry.headerOffset;
+        assert.equal(zip.readUInt32LE(header), 0x04034b50);
+        const dataOffset = header + 30 + zip.readUInt16LE(header + 26) + zip.readUInt16LE(header + 28);
+        assert.equal(dataOffset % 0x4000, 0, `${label}:${name} 数据偏移 ${dataOffset} 不是 16 KB 对齐`);
+      }
+      const aligns = elfLoadAlignments(readZipEntry(zip, entry));
+      assert.ok(aligns.every(align => align >= minLoadAlign),
+        `${label}:${name} 的 LOAD 段对齐不足 16 KB：${aligns.map(a => '0x' + a.toString(16)).join(',')}`);
+    }
   }
 });
 

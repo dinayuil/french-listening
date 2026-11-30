@@ -22,18 +22,19 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { TRANSLATION_RUNTIME } from './release-assets.mjs';
 
 const exec = promisify(execFile);
 
-const RUNTIME_BUILD = '12846';
-const RUNTIME_VERSION = `b${RUNTIME_BUILD}`;
-const ZIP_NAME = 'llama-b12846-bin-win-vulkan-x64.zip';
-const ZIP_SHA256 = 'cd029315e174ebf56b6a97d2537825d9b6e2198bce7b312f754094b7c851d19e';
-const ZIP_SIZE = 39_399_520;
-const RUNTIME_URL = `https://github.com/ggml-org/llama.cpp/releases/download/${RUNTIME_VERSION}/${ZIP_NAME}`;
-const LLAMA_LICENSE_URL = `https://raw.githubusercontent.com/ggml-org/llama.cpp/${RUNTIME_VERSION}/LICENSE`;
-const HYMT_LICENSE_URL = 'https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/'
-  + 'ab8472660ac61fac25f1af43fac2599d52a8a775/LICENSE.txt';
+const RUNTIME_VERSION = TRANSLATION_RUNTIME.version;
+const ZIP_NAME = TRANSLATION_RUNTIME.archive.name;
+const ZIP_SHA256 = TRANSLATION_RUNTIME.archive.sha256;
+const ZIP_SIZE = TRANSLATION_RUNTIME.archive.sizeBytes;
+const RUNTIME_URL = TRANSLATION_RUNTIME.archive.url;
+const LLAMA_LICENSE_URL = TRANSLATION_RUNTIME.licenses
+  .find(license => license.name === 'LICENSE-llama.cpp.txt').url;
+const HYMT_LICENSE_URL = TRANSLATION_RUNTIME.licenses
+  .find(license => license.name === 'LICENSE-Hy-MT2-Apache-2.0.txt').url;
 
 const destination = fileURLToPath(new URL('../build/translation/', import.meta.url));
 const cacheDir = join(process.env.LOCALAPPDATA || tmpdir(), 'Ecoute', 'build-cache');
@@ -41,41 +42,9 @@ const manifestPath = join(destination, '.prepared.json');
 const MANIFEST_NAME = '.prepared.json';
 const SAFE_FILE = /^[A-Za-z0-9._-]+$/;
 
-const REQUIRED_RUNTIME_FILES = Object.freeze([
-  'llama-server.exe',
-  'llama-server-impl.dll',
-  'llama-common.dll',
-  'llama.dll',
-  'mtmd.dll',
-  'ggml.dll',
-  'ggml-base.dll',
-  'ggml-vulkan.dll',
-  'libomp.dll',
-  'LICENSE-LLVM-OpenMP',
-]);
-const LICENSE_FILES = Object.freeze([
-  'LICENSE-llama.cpp.txt',
-  'LICENSE-Hy-MT2-Apache-2.0.txt',
-  'THIRD-PARTY.txt',
-]);
-
-const THIRD_PARTY_TEXT = `This package includes the llama.cpp ${RUNTIME_VERSION} Windows x64 Vulkan runtime
-and downloads Hy-MT2 model weights on demand.
-
-llama.cpp is MIT licensed. See LICENSE-llama.cpp.txt.
-Source and binaries: https://github.com/ggml-org/llama.cpp/releases/tag/${RUNTIME_VERSION}
-
-The runtime includes libomp.dll from the LLVM OpenMP runtime.
-See LICENSE-LLVM-OpenMP. Source: https://github.com/llvm/llvm-project
-
-Hy-MT2-7B-GGUF and Hy-MT2-1.8B-GGUF weights are Apache 2.0 licensed.
-See LICENSE-Hy-MT2-Apache-2.0.txt.
-7B: https://huggingface.co/tencent/Hy-MT2-7B-GGUF/tree/ab8472660ac61fac25f1af43fac2599d52a8a775
-1.8B: https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/tree/a0c709d9fac510f2c807aa3af52872340dc37a4a
-
-The model files are not included in this package. They are downloaded on
-demand by the application and verified against the publisher's SHA-256.
-`;
+const REQUIRED_RUNTIME_FILES = TRANSLATION_RUNTIME.requiredFiles;
+const LICENSE_FILES = TRANSLATION_RUNTIME.licenseFiles;
+const THIRD_PARTY_TEXT = TRANSLATION_RUNTIME.notice;
 
 async function sha256(file) {
   const hash = createHash('sha256');

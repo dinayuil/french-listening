@@ -1,13 +1,28 @@
-This Windows package includes the standalone Vibe engine v0.6.17, its FFmpeg distribution, and a multilingual Whisper Base model. The components are shipped and launched as separate executables, or read as model data.
+This Windows application downloads the standalone Vibe engine v0.6.17, its
+FFmpeg distribution, the multilingual Whisper models you choose, and the
+llama.cpp b12846 translation runtime on first use. They are stored in the écoute
+data folder and launched as separate executables, or read as model data.
 
 Vibe server v0.6.17 is MIT licensed. See LICENSE-vibe.txt.
 Source and binaries: https://github.com/thewh1teagle/vibe/releases/tag/server-v0.6.17
 
-Whisper Base is MIT licensed. See LICENSE-whisper.txt.
-Model conversion and files: https://huggingface.co/ggerganov/whisper.cpp/tree/f281eb45af861ab5e5297d23694b7d46e090c02c
+Whisper model files are MIT licensed. See LICENSE-whisper.txt.
+Model conversion and files: https://github.com/ggerganov/whisper.cpp
 Original model and code: https://github.com/openai/whisper
 
-The included FFmpeg executable is the Gyan Windows essentials build from the upstream Vibe bundle. See COPYING-ffmpeg-GPLv3.txt.
+The FFmpeg executable is the Gyan Windows essentials build from the upstream
+Vibe bundle. See COPYING-ffmpeg-GPLv3.txt.
 Build and source references: https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2
 FFmpeg 9.0.2 source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
 Vibe upstream bundle recipe: https://github.com/thewh1teagle/vibe/blob/server-v0.6.17/server/chorefile
+
+llama.cpp b12846 is MIT licensed. See LICENSE-llama.cpp.txt.
+Source and binaries: https://github.com/ggml-org/llama.cpp/releases/tag/b12846
+
+The translation runtime includes libomp.dll from the LLVM OpenMP runtime.
+See LICENSE-LLVM-OpenMP. Source: https://github.com/llvm/llvm-project
+
+Hy-MT2-7B-GGUF and Hy-MT2-1.8B-GGUF weights are Apache 2.0 licensed.
+See LICENSE-Hy-MT2-Apache-2.0.txt.
+7B: https://huggingface.co/tencent/Hy-MT2-7B-GGUF/tree/ab8472660ac61fac25f1af43fac2599d52a8a775
+1.8B: https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/tree/a0c709d9fac510f2c807aa3af52872340dc37a4a

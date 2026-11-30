@@ -56,6 +56,9 @@ if (hasReleaseSigning) {
     }
 }
 
+// 每个 ABI 单独出包，这是官方发布形态；本地排查可用 ECOUTE_ANDROID_ABI_SPLITS=0 关闭。
+def abiSplitsEnabled = (System.getenv('ECOUTE_ANDROID_ABI_SPLITS') ?: '1').trim() != '0'
+
 android {
     namespace 'app.ecoute.frenchlistening'
     compileSdk 35
@@ -69,7 +72,11 @@ android {
         versionCode appVersionCode
         versionName appVersionName
 
-        ndk { abiFilters(*abis) }
+        // 拆分模式下由 splits.abi 决定打包与编译哪些 ABI；此时再设 ndk.abiFilters，
+        // AGP 会报「Conflicting configuration … in ndk abiFilters」。关闭拆分才显式过滤。
+        if (!abiSplitsEnabled) {
+            ndk { abiFilters(*abis) }
+        }
 
         buildConfigField 'String', 'LOCAL_ORIGIN', '"http://127.0.0.1:43973"'
         buildConfigField 'int', 'LOCAL_PORT', '43973'
@@ -87,6 +94,18 @@ android {
         cmake {
             path 'src/main/cpp/CMakeLists.txt'
             version '3.22.1'
+        }
+    }
+
+    // 官方发布是三个自包含 APK：每个 APK 只带自己 ABI 的原生库，不生成 universal 包。
+    // 本地只调一个 ABI 时设 ECOUTE_ANDROID_ABIS=x86_64；需要恢复单包构建时设
+    // ECOUTE_ANDROID_ABI_SPLITS=0（仅本地排查用，发布不得如此）。
+    splits {
+        abi {
+            enable abiSplitsEnabled
+            reset()
+            include(*abis)
+            universalApk false
         }
     }
 
@@ -125,8 +144,11 @@ android {
 
     packaging {
         jniLibs {
-            // 原生库保持未压缩且 16 KB 对齐，Android 15 起 16 KB 页设备需要。
-            useLegacyPackaging = false
+            // 原生库在 APK 内压缩，安装时由系统解压到 nativeLibraryDir，再按 ELF 段加载。
+            // 16 KB 页设备要求的是 ELF 的 PT_LOAD p_align，而不是 ZIP 内数据偏移：
+            // prepare.mjs 与 android.test.mjs 都校验生成的 .so 段对齐，因此压缩是安全的。
+            // 代价是安装后设备上多一份解压后的库，换来的是下载/存储体积明显更小。
+            useLegacyPackaging = true
         }
     }
 

@@ -3304,6 +3304,7 @@
     transcription: {
       starting: "准备转录",
       download: "下载模型",
+      runtime: "下载转录组件",
       prepare: "准备音频",
       decode: "解码音频",
       transcribe: "识别语音",
@@ -3312,6 +3313,7 @@
     translation: {
       starting: "准备翻译",
       download: "准备模型",
+      runtime: "下载翻译组件",
       prepare: "准备文本",
       decode: "读取字幕",
       transcribe: "翻译中文",
@@ -3321,6 +3323,7 @@
 
   const TASK_PROGRESS_PHASES = new Set([
     "download",
+    "runtime",
     "prepare",
     "decode",
     "transcribe",
@@ -3362,16 +3365,17 @@
       completed >= 0 &&
       completed <= total;
     const percent = determinate ? clamp(Math.round((completed / total) * 100), 0, 100) : 0;
+    const downloadingBytes = phase === "runtime" || (task === "transcription" && phase === "download");
     let detail = "进行中…";
     if (determinate) {
-      if (task === "transcription" && phase === "download") {
+      if (downloadingBytes) {
         detail = `${formatBytes(completed) || "0 B"} / ${formatBytes(total) || "…"}`;
       } else if (task === "translation") {
         detail = `${Math.round(completed)} / ${Math.round(total)} 段`;
       } else {
         detail = `${percent}%`;
       }
-    } else if (task === "transcription" && phase === "download" && Number.isFinite(completed)) {
+    } else if (downloadingBytes && Number.isFinite(completed) && completed > 0) {
       detail = formatBytes(completed) || "进行中…";
     }
     return { stage, detail, determinate, percent };
@@ -3686,12 +3690,6 @@
       openDesktopSettings({ section: "transcription" });
       return;
     }
-    if (!model.installed) {
-      showToast(`模型「${model.name}」还没有下载，请先在客户端设置中下载。`, { tone: "error" });
-      openDesktopSettings({ section: "transcription" });
-      return;
-    }
-
     const params = { modelId: model.id };
     if (practice.isDemo) {
       params.demo = true;
@@ -3724,7 +3722,9 @@
     showToast(
       params.chooseFile
         ? "请选择与当前节目同源的音频或视频版本；字幕时间轴会按该文件计算。"
-        : "已开始本机转写，结果会先预览，不会自动保存。",
+        : !model.installed
+          ? "下载所选模型和所需组件后，将在本机生成字幕。"
+          : "已开始本机转写，结果会先预览，不会自动保存。",
       { duration: 5200 },
     );
 
@@ -3744,6 +3744,7 @@
         showToast("没有选择文件，本次没有生成字幕。");
         return;
       }
+      if (!model.installed) void loadDesktopModels();
       pendingAudioUrl = trustedDesktopAudioUrl(result.audioUrl);
       if (typeof result.text !== "string" || !result.text.trim()) {
         throw new Error("转录没有返回字幕内容。");
@@ -6282,7 +6283,10 @@
     const id = desktopIdForPractice(practice);
     const draft = id ? desktop.drafts.get(id) : null;
     if (draft) return "有一条生成结果待确认，确认后才会保存。";
-    if (!model.installed) return `「${model.name}」尚未下载，请在客户端设置中下载后再生成。`;
+    if (!model.installed) {
+      const size = formatModelSize(model.sizeBytes);
+      return `首次生成会下载「${model.name}」${size ? `（${size}）` : ""}与转录组件。`;
+    }
     const record = state.transcriptRecords.get(practice.key);
     if (record && record.status === "ready" && record.source === "desktop" && record.desktopId === id) {
       const savedAt = record.desktopSavedAt
@@ -6395,16 +6399,16 @@
             class: "button button--primary button--small desktop-generate",
             type: "button",
             "data-desktop-action": "generate",
-            disabled: !model || !model.installed,
+            disabled: !model || Boolean(desktop.downloadingModelId),
             title:
-              !model || !model.installed
-                ? "请先在客户端设置中下载一个转录模型"
+              !model
+                ? "请先在客户端设置中选择一个转录模型"
                 : practice.kind === "video"
                   ? "选择与当前视频同源的音频或视频版本生成字幕"
                   : "在本机生成带时间轴的字幕",
           },
           icon(model && model.installed ? "captions" : "download"),
-          practice.kind === "video" ? "选择文件生成" : "生成字幕",
+          practice.kind === "video" ? "选择文件生成" : model && !model.installed ? "下载并生成字幕" : "生成字幕",
         ),
       );
     }

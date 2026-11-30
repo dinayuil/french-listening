@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
-import { mkdir, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createListeningServer } from '../server.mjs';
@@ -191,8 +192,20 @@ async function transcribeEpisode(input, event) {
     }
 
     if (input.demo === true) {
-      const filePath = app.isPackaged ? join(process.resourcesPath, 'demo-fr.mp3') : demoPath;
-      return await transcribe(filePath);
+      if (!app.isPackaged) return await transcribe(demoPath);
+      // The demo lives inside app.asar. Electron's fs can read it, but the
+      // external FFmpeg process cannot open an asar-virtual path, so copy the
+      // exact bytes to the profile's temp directory for this one run.
+      const bytes = await readFile(demoPath);
+      const tempRoot = join(app.getPath('userData'), 'tmp');
+      await mkdir(tempRoot, { recursive: true });
+      const tempFile = join(tempRoot, `audio-demo-${randomUUID()}.mp3`);
+      await writeFile(tempFile, bytes, { flag: 'wx' });
+      try {
+        return await transcribe(tempFile);
+      } finally {
+        await rm(tempFile, { force: true }).catch(() => {});
+      }
     }
 
     if (typeof input.audioUrl !== 'string') throw new Error('没有可转录的播客音频。');

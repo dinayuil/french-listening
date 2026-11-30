@@ -6,7 +6,7 @@
 
 - 播客音频保存在 `Ecoute-data/episode-audio/`，已确认的转录文件保存在 `Ecoute-data/transcripts/`。转录预览使用的音频在确认保存字幕后长期保留，也会在「已下载」中出现。
 
-便携版自带 Vibe 转录引擎、FFmpeg 和约 60 MB 的多语 Whisper Base 模型。可在应用内下载并切换到 Small（约 190 MB）或 Large v3 Turbo（约 574 MB）。模型下载完成后，转录在这台电脑上运行。
+Windows 版会在首次使用本地转录或翻译时下载相应的运行组件。转录组件约 64 MB，翻译组件约 40 MB。也可以提前在「客户端设置」下载 Whisper Base（约 60 MB）、Small（约 190 MB）、Large v3 Turbo（约 574 MB）或 Hy-MT2 模型。运行组件和所选模型准备好后，生成字幕和译文可以离线运行。
 
 - 在播客练习页点「生成字幕」，可以在保存前预览和逐段回听。确认后，字幕会保存在客户端，重开同一单集时自动读取。视频精听可选本机上与视频对应的音频文件转录。
 - 生成字幕时会显示当前阶段和语音识别百分比。翻译会显示已完成的段落数和总段落数。
@@ -23,9 +23,11 @@
 
 ## Android 客户端
 
-安装 GitHub Release 中的 `Ecoute-*-Android.apk`。Android 版支持播放播客、订阅、收听历史、打卡、导入和编辑字幕，以及 WebDAV 同步。可以读取 Windows 版同步过来的双语字幕。需要本地转录或自动生成译文时，在 Windows 版操作并保存。
+从 GitHub Release 下载与设备架构对应的 APK。近年的安卓手机和平板通常选择 `arm64-v8a`，较旧的 32 位 ARM 设备选择 `armeabi-v7a`，x86-64 模拟器或设备选择 `x86_64`。从 0.2.2 或更早的通用 APK 升级时，先从发布页手动下载一次并覆盖安装。之后客户端会自动选择对应架构的更新包。
 
-从源码构建需要 Node.js 22 或更新版本、JDK 21、Android SDK 35、NDK `28.2.13676358` 和 CMake `3.22.1`。在项目根目录运行 `npm ci`、`node android/prepare.mjs`，再用 `./android/gradlew -p android :app:assembleRelease` 打包。Windows 上使用 `./android/gradlew.bat`。
+Android 版支持播放播客、订阅、收听历史、打卡、导入和编辑字幕，以及 WebDAV 同步。可以读取 Windows 版同步过来的双语字幕。需要本地转录或自动生成译文时，在 Windows 版操作并保存。
+
+从源码构建需要 Node.js 22 或更新版本、JDK 21、Android SDK 35、NDK `28.2.13676358` 和 CMake `3.22.1`。在项目根目录运行 `npm ci`、`node android/prepare.mjs`，再用 `./android/gradlew -p android :app:assembleRelease` 打包。Windows 上使用 `./android/gradlew.bat`。APK 按架构输出到 `android/app/build/outputs/apk/release/`。
 
 本地签名文件保存在 Git 忽略的 `android/.signing/release.p12` 和 `android/.signing/signing.json`。GitHub Actions 使用仓库的 Actions Secrets 给 APK 签名。覆盖安装需要沿用同一签名。
 

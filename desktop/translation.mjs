@@ -7,18 +7,16 @@
  * private loopback port for one task. The server is stopped after the task.
  *
  * Models: <dataDir>/translation/models/<official file name>.
- * Runtime: <resourceDir>/llama-server.exe plus its DLLs.
+ * Runtime: downloaded on first translation to <dataDir>/runtimes/translation/.
  */
 
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { availableParallelism } from 'node:os';
-import { join, resolve } from 'node:path';
-import { Readable, Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { dirname, join, resolve } from 'node:path';
 
 const MODELS = Object.freeze([
   Object.freeze({
@@ -483,8 +481,35 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
   const dataRoot = resolve(dataDir);
   const resources = resolve(resourceDir);
   const modelsDir = join(dataRoot, 'translation', 'models');
-  const runtimePath = join(resources, 'llama-server.exe');
   const downloads = new Map();
+
+  // The Android host imports this module only for the pure
+  // `translationParagraphs` helper. Keep the desktop runtime modules out of its
+  // static graph and load them on the first desktop translation/download.
+  let desktopRuntime = null;
+  function loadDesktopRuntime() {
+    if (!desktopRuntime) {
+      desktopRuntime = (async () => {
+        const [downloadModule, runtimeModule] = await Promise.all([
+          import('./runtime-download.mjs'),
+          import('./translation-runtime.mjs'),
+        ]);
+        const assets = downloadModule.createAssetManager({
+          userAgent: 'ecoute-desktop-translation/0.1',
+        });
+        const runtime = runtimeModule.createTranslationRuntime({
+          dataDir: dataRoot,
+          legacyDir: resources,
+          manager: assets,
+        });
+        return { assets, runtime, RuntimeAssetError: downloadModule.RuntimeAssetError };
+      })().catch(error => {
+        desktopRuntime = null;
+        throw error;
+      });
+    }
+    return desktopRuntime;
+  }
 
   let server = null;
   let active = null;
@@ -496,7 +521,7 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
     await mkdir(modelsDir, { recursive: true });
     const cutoff = Date.now() - STALE_FILE_MS;
     for (const entry of await readdir(modelsDir, { withFileTypes: true }).catch(() => [])) {
-      if (!entry.isFile() || !/^\..+\.partial$/.test(entry.name)) continue;
+      if (!entry.isFile() || !/\.partial$/.test(entry.name)) continue;
       const file = join(modelsDir, entry.name);
       const info = await stat(file).catch(() => null);
       if (info && info.mtimeMs < cutoff) await rm(file, { force: true }).catch(() => {});
@@ -528,89 +553,30 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
   }
 
   async function download(model, signal) {
+    const { assets, RuntimeAssetError } = await loadDesktopRuntime();
     const finalPath = join(modelsDir, model.file);
-    const staging = join(
-      modelsDir,
-      `.${model.file}.${process.pid}-${randomBytes(6).toString('hex')}.partial`,
-    );
     const url = `https://huggingface.co/${model.repository}/resolve/${model.revision}/`
       + `${encodeURIComponent(model.file)}?download=true`;
-    const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-    const requestSignal = AbortSignal.any([signal, timeout]);
-
-    let response;
     try {
-      response = await fetch(url, {
-        signal: requestSignal,
-        redirect: 'follow',
-        headers: { 'User-Agent': 'french-listening-translation/0.1', Accept: 'application/octet-stream' },
+      await assets.download(url, finalPath, {
+        sha256: model.sha256,
+        sizeBytes: model.sizeBytes,
+        signal,
+        timeoutMs: DOWNLOAD_TIMEOUT_MS,
+        headers: { Accept: 'application/octet-stream' },
       });
-    } catch (error) {
-      if (signal.aborted) throw abortError(signal);
-      if (timeout.aborted) throw new TranslationError('download_failed', `下载 ${model.name} 超时。`, error);
-      throw new TranslationError('download_failed', `无法下载 ${model.name}：${error.message}`, error);
-    }
-
-    try {
-      if (!response.ok || !response.body) {
-        const detail = (await response.text().catch(() => '')).trim().slice(0, 300);
-        throw new TranslationError(
-          'download_failed',
-          `下载 ${model.name} 失败（HTTP ${response.status}）。${detail}`,
-        );
-      }
-      const declared = Number(response.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
-        throw new TranslationError('integrity_mismatch', `下载 ${model.name} 失败：服务器返回的大小不正确。`);
-      }
-
-      const hash = createHash('sha256');
-      let received = 0;
-      const meter = new Transform({
-        transform(chunk, _encoding, callback) {
-          received += chunk.length;
-          if (received > model.sizeBytes) {
-            callback(new TranslationError('integrity_mismatch', `下载 ${model.name} 失败：文件比预期大。`));
-            return;
-          }
-          hash.update(chunk);
-          callback(null, chunk);
-        },
-      });
-
-      try {
-        await pipeline(
-          Readable.fromWeb(response.body),
-          meter,
-          createWriteStream(staging, { flags: 'wx' }),
-        );
-      } catch (error) {
-        if (signal.aborted) throw abortError(signal);
-        if (error instanceof TranslationError) throw error;
-        throw new TranslationError('download_failed', `下载 ${model.name} 时连接中断：${error.message}`, error);
-      }
-
-      if (signal.aborted) throw abortError(signal);
-      if (received !== model.sizeBytes || hash.digest('hex') !== model.sha256) {
-        throw new TranslationError('integrity_mismatch', `下载 ${model.name} 失败：大小或 SHA-256 校验不匹配。`);
-      }
-
-      const existing = await stat(finalPath).catch(() => null);
-      if (existing?.isFile() && existing.size === model.sizeBytes) return modelInfo(model, true);
-      try {
-        await rename(staging, finalPath);
-      } catch (error) {
-        if (!['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
-        await rm(finalPath, { force: true });
-        await rename(staging, finalPath);
-      }
       return modelInfo(model, true);
     } catch (error) {
-      if (signal.aborted) throw abortError(signal);
-      if (error instanceof TranslationError) throw error;
-      throw new TranslationError('storage_unavailable', `保存 ${model.name} 失败：${error.message}`, error);
-    } finally {
-      await rm(staging, { force: true }).catch(() => {});
+      if (signal?.aborted) throw abortError(signal);
+      if (error instanceof RuntimeAssetError) {
+        const code = error.code === 'integrity_mismatch' ? 'integrity_mismatch' : 'download_failed';
+        throw new TranslationError(code, `下载 ${model.name} 失败：${error.message}`, error);
+      }
+      throw new TranslationError(
+        'storage_unavailable',
+        `保存 ${model.name} 失败：${error?.message ?? '未知错误'}`,
+        error,
+      );
     }
   }
 
@@ -664,17 +630,17 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
     return args;
   }
 
-  async function launch(model, modelPath, mode, signal) {
-    if (!existsSync(runtimePath)) {
-      throw new TranslationError('runtime_missing', `找不到本地翻译运行时：${runtimePath}`);
+  async function launch(model, modelPath, mode, signal, serverPath) {
+    if (!existsSync(serverPath)) {
+      throw new TranslationError('runtime_missing', `找不到本地翻译运行时：${serverPath}`);
     }
     const port = await freePort();
     if (signal?.aborted) throw abortError(signal);
 
     // The per-run key proves the request is answered by this process.
     const apiKey = randomBytes(24).toString('hex');
-    const child = spawn(runtimePath, serverArgs(modelPath, port, mode, apiKey), {
-      cwd: resources,
+    const child = spawn(serverPath, serverArgs(modelPath, port, mode, apiKey), {
+      cwd: dirname(serverPath),
       env: { ...process.env },
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -747,15 +713,38 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
     await terminate(current.child);
   }
 
-  async function ensureServer(model, modelPath, signal) {
+  async function ensureServer(model, modelPath, signal, report) {
     if (server && !server.exited && server.modelPath === modelPath) return server;
     await stopServer();
     ensureOpen();
     if (signal?.aborted) throw abortError(signal);
 
+    const { runtime, RuntimeAssetError } = await loadDesktopRuntime();
+    const runtimePaths = await runtime.ensure({
+      signal,
+      onProgress: (completed, total) => report?.({ phase: 'runtime', completed, total }),
+    }).catch(error => {
+      if (signal?.aborted) throw abortError(signal);
+      if (error instanceof RuntimeAssetError) {
+        const code = error.code === 'integrity_mismatch'
+          ? 'integrity_mismatch'
+          : error.code === 'invalid_archive'
+            ? 'runtime_invalid'
+            : 'runtime_download_failed';
+        throw new TranslationError(code, `无法下载本地翻译运行时：${error.message}`, error);
+      }
+      throw new TranslationError(
+        'runtime_download_failed',
+        `无法下载本地翻译运行时：${error?.message ?? '未知错误'}`,
+        error,
+      );
+    });
+    ensureOpen();
+    if (signal?.aborted) throw abortError(signal);
+
     let gpuError;
     try {
-      server = await launch(model, modelPath, 'gpu', signal);
+      server = await launch(model, modelPath, 'gpu', signal, runtimePaths.serverPath);
       return server;
     } catch (error) {
       if (signal?.aborted) throw abortError(signal);
@@ -765,7 +754,7 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
     ensureOpen();
     if (signal?.aborted) throw abortError(signal);
     try {
-      server = await launch(model, modelPath, 'cpu', signal);
+      server = await launch(model, modelPath, 'cpu', signal, runtimePaths.serverPath);
       return server;
     } catch (cpuError) {
       if (signal?.aborted) throw abortError(signal);
@@ -906,7 +895,7 @@ export function createTranslation({ dataDir, resourceDir } = {}) {
         throw new TranslationError('model_not_installed', `翻译模型 ${model.name} 尚未下载。`);
       }
 
-      const current = await ensureServer(model, modelPath, combined);
+      const current = await ensureServer(model, modelPath, combined, report);
       const blocks = [];
       report({ phase: 'translate', completed: 0, total: sources.length });
       for (let index = 0; index < sources.length; index += 1) {

@@ -8,7 +8,9 @@
 //   staging.json            本次准备的结果摘要
 //
 // 用法：node android/prepare.mjs
-// 环境变量 ECOUTE_ANDROID_ABIS 可限定 ABI（逗号分隔），默认全部三个。
+// 环境变量：
+//   ECOUTE_ANDROID_ABIS              限定 ABI（逗号分隔），默认全部三个
+//   ECOUTE_ANDROID_VERSION_CODE      CI 构建号，写入 assets/app/mobile/build-info.json
 
 import { createHash } from 'node:crypto';
 import { cp, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -77,6 +79,30 @@ export const DENY_PATTERNS = Object.freeze([
   /\.test\.(mjs|js|cjs)$/i,
   /(^|\/)build\/(vibe|translation)\//i,
 ]);
+
+/**
+ * 只在开发/发布阶段有用、运行时用不到的文件：文档、源码映射、类型声明、
+ * 示例、覆盖率报告与编辑器/CI 脚手架。命中这些模式的文件不进入 APK。
+ */
+export const NON_RUNTIME_PATTERNS = Object.freeze([
+  /\.(md|markdown|mdx|map)$/i,
+  /\.d\.(ts|cts|mts)$/i,
+  /(^|\/)(docs?|documentation|examples?|samples?|benchmarks?|coverage)\//i,
+  /(^|\/)(\.github|\.vscode|\.idea|\.devcontainer|\.git)\//i,
+  /(^|\/)\.(npmignore|eslintrc[^/]*|prettierrc[^/]*|babelrc|editorconfig|jshintrc|gitattributes|gitignore|npmrc)$/i,
+  /(^|\/)(tsconfig|jsconfig)(\.[^/]*)?\.json$/i,
+  /(^|\/)(\.eslint|\.prettier|\.babel)[^/]*\.(json|js|cjs|mjs)$/i,
+]);
+
+/** 许可与版权文件永远随包分发（即使文件名带 .md 之类扩展名）。 */
+export const LICENSE_FILE_PATTERN = /^(licen[cs]e|copying|notice|copyright)([._-].*)?$/i;
+
+/** @returns {boolean} 该相对路径是否只是构建期的冗余内容。 */
+export function isNonRuntimeFile(relativePath) {
+  const name = relativePath.split('/').pop() ?? '';
+  if (LICENSE_FILE_PATTERN.test(name)) return false;
+  return NON_RUNTIME_PATTERNS.some(pattern => pattern.test(relativePath));
+}
 
 export function defaultAbis(env = process.env) {
   const raw = (env.ECOUTE_ANDROID_ABIS || '').trim();
@@ -174,6 +200,57 @@ export async function collectProductionModules(root) {
   return [...modules.keys()].sort();
 }
 
+/**
+ * 这些包同时提供 `./lib` 下的 CJS 与浏览器压缩构建（fast-xml-parser 还有只给 CLI 用的
+ * `src/cli/`），而 Android 运行时用的是它们 `exports['.'].import.default` 指向的 `./src`
+ * ESM 源码，这些路径永远不会被加载。只在这条前提成立时才剔除，包结构一变就自动保留
+ * （宁多多带，不少带）。
+ */
+export const SRC_ESM_PACKAGES = Object.freeze({
+  'fast-xml-parser': Object.freeze(['lib/', 'src/cli/']),
+  'fast-xml-builder': Object.freeze(['lib/']),
+  'path-expression-matcher': Object.freeze(['lib/']),
+});
+
+function esmImportEntry(manifest) {
+  const entry = manifest?.exports?.['.']?.import;
+  const resolved = typeof entry === 'string' ? entry : entry?.default;
+  return typeof resolved === 'string' ? resolved.replace(/^\.\//, '') : null;
+}
+
+/** @returns {Promise<string[]>} 该包里可以整体跳过的构建期目录（相对包根）。 */
+export async function omittedVariantPrefixes(root, name) {
+  const prefixes = SRC_ESM_PACKAGES[name];
+  if (!prefixes) return [];
+  const manifest = JSON.parse(await readFile(join(root, 'node_modules', name, 'package.json'), 'utf8'));
+  return (esmImportEntry(manifest) ?? '').startsWith('src/') ? [...prefixes] : [];
+}
+
+/**
+ * 单个生产依赖里要打进 APK 的文件：默认保留全部源码与数据文件，只剔除构建期内容
+ * （源码映射、类型声明、文档、测试/基准/示例、编辑器配置）。
+ *
+ * 刻意不做 import 图分析：静态扫描漏掉动态 require 时会静默少打包运行文件，
+ * 而多带几个构建变体只值几十 KB。只有 SRC_ESM_PACKAGES 里、入口确实在 ./src 的包
+ * 才额外跳过列出的替代构建目录。
+ */
+export async function planModuleRuntimeFiles({ root, name }) {
+  const dir = join(root, 'node_modules', name);
+  const omitted = await omittedVariantPrefixes(root, name);
+  const files = [];
+  for (const file of await walkFiles(dir)) {
+    const base = file.split('/').pop() ?? '';
+    if (LICENSE_FILE_PATTERN.test(base) || file === 'package.json') {
+      files.push(file);
+      continue;
+    }
+    if (isNonRuntimeFile(file)) continue;
+    if (omitted.some(prefix => file.startsWith(prefix))) continue;
+    files.push(file);
+  }
+  return files.sort();
+}
+
 /** 生成资源拷贝计划：source 绝对路径 → target 相对运行时根的路径。 */
 export async function planAssets({ root }) {
   const files = [];
@@ -189,14 +266,17 @@ export async function planAssets({ root }) {
     const dir = join(root, relativeDir);
     if (!(await exists(dir))) throw new Error(`缺少运行时目录 ${relativeDir}`);
     for (const file of await walkFiles(dir)) {
+      if (isNonRuntimeFile(`${relativeDir}/${file}`)) continue;
       files.push({ source: join(dir, file), target: `${relativeDir}/${file}` });
     }
   }
 
   for (const name of await collectProductionModules(root)) {
-    const dir = join(root, 'node_modules', name);
-    for (const file of await walkFiles(dir)) {
-      files.push({ source: join(dir, file), target: `node_modules/${name}/${file}` });
+    for (const file of await planModuleRuntimeFiles({ root, name })) {
+      files.push({
+        source: join(root, 'node_modules', name, ...file.split('/')),
+        target: `node_modules/${name}/${file}`,
+      });
     }
   }
 
@@ -412,7 +492,8 @@ export async function stage({
   const build = androidBuildNumber(env);
   const files = await planAssets({ root });
 
-  await rm(out, { recursive: true, force: true });
+  // Windows 上杀毒/索引进程会短暂占用刚写出的文件，rm 需要重试（ENOTEMPTY/EPERM）。
+  await rm(out, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   await mkdir(join(out, 'assets', 'app'), { recursive: true });
 
   const assets = await copyAssets({ files, out, log });

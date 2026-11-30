@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { ANDROID_ABIS } from '../lib/updates.mjs';
 import { createAndroidHost, createAndroidSafeStorage, loadAndroidAppInfo } from './host.mjs';
 
 function sha256(value) {
@@ -300,12 +301,15 @@ test('downloaded podcasts are listed and requested through the shared service', 
 });
 
 test('version and update checks use the injected fetch, not the real network', async (t) => {
+  const abi = ANDROID_ABIS[process.arch];
+  const asset = `Ecoute-0.2.0-Android${abi ? `-${abi}` : ''}.apk`;
   const payload = {
     tag_name: 'v0.2.0-build.3',
     draft: false,
     prerelease: false,
     assets: [
       { name: 'Ecoute-0.2.0-Android.apk', state: 'uploaded', size: 4096 },
+      ...Object.values(ANDROID_ABIS).map(name => ({ name: `Ecoute-0.2.0-Android-${name}.apk`, state: 'uploaded', size: 4096 })),
     ],
   };
   const calls = [];
@@ -329,7 +333,7 @@ test('version and update checks use the injected fetch, not the real network', a
   assert.equal(result.latest.releaseUrl,
     'https://github.com/dinayuil/french-listening/releases/tag/v0.2.0-build.3');
   assert.equal(result.latest.downloadUrl,
-    'https://github.com/dinayuil/french-listening/releases/download/v0.2.0-build.3/Ecoute-0.2.0-Android.apk');
+    `https://github.com/dinayuil/french-listening/releases/download/v0.2.0-build.3/${asset}`);
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url,

@@ -34,7 +34,7 @@ import { createTranscriptLibrary } from '../desktop/library.mjs';
 import { translationParagraphs } from '../desktop/translation.mjs';
 import { createPodcastDownloads } from '../lib/downloads.mjs';
 import { downloadPodcastAudio } from '../lib/podcasts.mjs';
-import { createUpdateService, normalizeAppInfo } from '../lib/updates.mjs';
+import { ANDROID_ABIS, createUpdateService, normalizeAppInfo } from '../lib/updates.mjs';
 import { createListeningServer } from '../server.mjs';
 
 const HOST_ADDRESS = '127.0.0.1';
@@ -221,6 +221,7 @@ export function createAndroidHost({
     ? createUpdateService({
       current: appInfo,
       platform: 'android',
+      abi: ANDROID_ABIS[process.arch] ?? null,
       fetchImpl: updateFetch,
       timeoutMs: updateTimeoutMs,
     })

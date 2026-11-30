@@ -68,7 +68,7 @@ jobs:
         run: npm ci
 
       - name: Run desktop tests
-        run: node --test desktop/audio-cache.test.mjs desktop/library.test.mjs desktop/translation.test.mjs lib/downloads.test.mjs lib/updates.test.mjs
+        run: node --test "desktop/*.test.mjs" "lib/*.test.mjs"
 
       - name: Build portable executable
         run: npm run desktop:build -- "-c.extraMetadata.ecouteBuildNumber=$env:GITHUB_RUN_NUMBER"
@@ -98,6 +98,10 @@ jobs:
           echo "Verified $EXE ($SIZE bytes)."
           sha256sum "$EXE"
           node -e 'const assert = require("node:assert/strict"); const metadata = JSON.parse(require("@electron/asar").extractFile("dist/win-unpacked/resources/app.asar", "package.json")); assert.equal(metadata.version, process.env.VERSION); assert.equal(Number(metadata.ecouteBuildNumber), Number(process.env.GITHUB_RUN_NUMBER));'
+          if [ -e dist/win-unpacked/resources/vibe ] || [ -e dist/win-unpacked/resources/translation ]; then
+            echo "::error::Transcription and translation runtimes should be downloaded on demand."
+            exit 1
+          fi
 
       - name: Upload portable executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -243,96 +247,76 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
           VERSION_CODE: ${{ github.run_number }}
           BUILD_TOOLS: "35.0.0"
+          NDK_VERSION: "28.2.13676358"
+          SIGNER_SHA256: "f96c4663508e836ab8d583251c26f5bf88b18692cbf24ddd081e455e293ee70e"
         run: |
           set -euo pipefail
           APK_OUTPUT="android/app/build/outputs/apk/release"
-          if [ ! -d "$APK_OUTPUT" ]; then
-            echo "::error::Release APK output directory is missing: $APK_OUTPUT"
-            exit 1
-          fi
-          APKS=()
-          while IFS= read -r -d '' candidate; do
-            APKS+=("$candidate")
-          done < <(find "$APK_OUTPUT" -maxdepth 1 -type f -name '*.apk' -print0)
-          if [ "${#APKS[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one release APK in $APK_OUTPUT, found ${#APKS[@]}."
-            find "$APK_OUTPUT" -maxdepth 1 -type f -print || true
-            exit 1
-          fi
-          APK="${APKS[0]}"
-          SIZE="$(wc -c < "$APK" | tr -d ' ')"
-          if [ "$SIZE" -lt 100000 ]; then
-            echo "::error::Release APK is suspiciously small: $SIZE bytes."
-            exit 1
-          fi
-          if [[ "$(basename "$APK")" == *unsigned* ]]; then
-            echo "::error::Release APK $(basename "$APK") is unsigned; the signing secrets did not reach Gradle."
-            exit 1
-          fi
-
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$BUILD_TOOLS"
-          if [ ! -d "$BUILD_TOOLS_DIR" ]; then
-            echo "::error::Android build-tools $BUILD_TOOLS are missing at $BUILD_TOOLS_DIR."
-            exit 1
-          fi
-
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
-          if [ ! -x "$APKSIGNER" ]; then
-            echo "::error::apksigner was not found in build-tools $BUILD_TOOLS."
-            exit 1
-          fi
-          "$APKSIGNER" verify --verbose --print-certs "$APK"
-
           ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
-          if [ ! -x "$ZIPALIGN" ]; then
-            echo "::error::zipalign was not found in build-tools $BUILD_TOOLS."
+          AAPT="$BUILD_TOOLS_DIR/aapt2"
+          READELF="$SDK_ROOT/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          ELF_DIR="$(mktemp -d)"
+          trap 'rm -rf "$ELF_DIR"' EXIT
+          shopt -s nullglob
+          APKS=("$APK_OUTPUT"/*.apk)
+          if [ "${#APKS[@]}" -ne 3 ]; then
+            echo "::error::Expected three signed Android APKs, found ${#APKS[@]}."
             exit 1
           fi
-          "$ZIPALIGN" -c -P 16 -v 4 "$APK"
-          unzip -p "$APK" assets/app/mobile/build-info.json | node -e 'const assert = require("node:assert/strict"); const info = JSON.parse(require("node:fs").readFileSync(0)); assert.equal(info.build, Number(process.env.VERSION_CODE));'
-
-          AAPT=""
-          for candidate in "$BUILD_TOOLS_DIR/aapt2" "$BUILD_TOOLS_DIR/aapt"; do
-            if [ -x "$candidate" ]; then
-              AAPT="$candidate"
-              break
-            fi
-          done
-          if [ -n "$AAPT" ]; then
-          BADGING="$("$AAPT" dump badging "$APK" | awk 'NR == 1 { print }')"
-            echo "APK manifest: $BADGING"
-            APK_VERSION_NAME="$(printf '%s\n' "$BADGING" | grep -oE "versionName='[^']*'" | cut -d"'" -f2 || true)"
-            APK_VERSION_CODE="$(printf '%s\n' "$BADGING" | grep -oE "versionCode='[^']*'" | cut -d"'" -f2 || true)"
-            if [ "$APK_VERSION_NAME" != "$VERSION" ]; then
-              echo "::error::APK versionName is '$APK_VERSION_NAME', expected $VERSION."
-              exit 1
-            fi
-            if [ "$APK_VERSION_CODE" != "$VERSION_CODE" ]; then
-              echo "::error::APK versionCode is '$APK_VERSION_CODE', expected $VERSION_CODE."
-              exit 1
-            fi
-          else
-            echo "::warning::No aapt2/aapt in build-tools $BUILD_TOOLS; skipping the manifest version check."
-          fi
-          ABIS="$(unzip -l "$APK" | grep -oE 'lib/[^/]+/' | cut -d/ -f2 | sort -u | tr '\n' ' ' || true)"
-          if [ "$ABIS" != "arm64-v8a armeabi-v7a x86_64 " ]; then
-            echo "::error::Unexpected native ABIs in the APK: ${ABIS:-none}."
-            exit 1
-          fi
-          echo "APK native ABIs: $ABIS"
-
           mkdir -p dist
-          STAGED="dist/Ecoute-${VERSION}-Android.apk"
-          cp "$APK" "$STAGED"
-          echo "Staged $STAGED ($SIZE bytes)."
-          sha256sum "$STAGED"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            APK="$APK_OUTPUT/app-${ABI}-release.apk"
+            if [ ! -f "$APK" ] || [ "$(wc -c < "$APK")" -lt 1000000 ]; then
+              echo "::error::Missing or incomplete release APK for $ABI: $APK"
+              exit 1
+            fi
+            CERTIFICATES="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+            printf '%s\n' "$CERTIFICATES"
+            if ! grep -Fxq "Signer #1 certificate SHA-256 digest: $SIGNER_SHA256" <<< "$CERTIFICATES"; then
+              echo "::error::$APK was signed with a different certificate from previous releases."
+              exit 1
+            fi
+            "$ZIPALIGN" -c -P 16 4 "$APK"
+            unzip -p "$APK" assets/app/mobile/build-info.json | node -e 'const assert = require("node:assert/strict"); const info = JSON.parse(require("node:fs").readFileSync(0)); assert.equal(info.build, Number(process.env.VERSION_CODE));'
+            BADGING="$("$AAPT" dump badging "$APK" | awk 'NR == 1 { print }')"
+            if [[ "$BADGING" != *"versionCode='$VERSION_CODE' versionName='$VERSION'"* ]]; then
+              echo "::error::Unexpected APK manifest: $BADGING"
+              exit 1
+            fi
+            ABIS="$(unzip -Z1 "$APK" | awk -F / '$1 == "lib" && NF == 3 && $3 != "" {print $2}' | sort -u)"
+            if [ "$ABIS" != "$ABI" ]; then
+              echo "::error::Unexpected native ABIs in $APK: ${ABIS:-none} (expected $ABI)."
+              exit 1
+            fi
+            if [ "$ABI" = arm64-v8a ] || [ "$ABI" = x86_64 ]; then
+              for LIB in libnode.so libnodejni.so libc++_shared.so; do
+                unzip -p "$APK" "lib/$ABI/$LIB" > "$ELF_DIR/$LIB"
+                ALIGNS="$("$READELF" -lW "$ELF_DIR/$LIB" | awk '$1 == "LOAD" { print $NF }')"
+                if [ -z "$ALIGNS" ]; then
+                  echo "::error::$ABI/$LIB has no ELF LOAD segments."
+                  exit 1
+                fi
+                while IFS= read -r ALIGN; do
+                  if (( ALIGN < 0x4000 )); then
+                    echo "::error::$ABI/$LIB has an ELF LOAD segment aligned below 16 KB."
+                    exit 1
+                  fi
+                done <<< "$ALIGNS"
+              done
+            fi
+            STAGED="dist/Ecoute-${VERSION}-Android-${ABI}.apk"
+            cp "$APK" "$STAGED"
+            sha256sum "$STAGED"
+          done
 
       - name: Upload release APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apk
-          path: dist/Ecoute-${{ needs.meta.outputs.version }}-Android.apk
+          path: dist/Ecoute-${{ needs.meta.outputs.version }}-Android-*.apk
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -362,17 +346,16 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe" "dist/Ecoute-${VERSION}-Android.apk")
-          MIN_BYTES=(1000000 100000)
-          for i in "${!ASSET_FILES[@]}"; do
-            ASSET="${ASSET_FILES[$i]}"
+          ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe")
+          for ABI in arm64-v8a armeabi-v7a x86_64; do ASSET_FILES+=("dist/Ecoute-${VERSION}-Android-${ABI}.apk"); done
+          for ASSET in "${ASSET_FILES[@]}"; do
             if [ ! -f "$ASSET" ]; then
               echo "::error::Downloaded release artifact is missing: $ASSET"
               find dist -maxdepth 2 -type f -print || true
               exit 1
             fi
             SIZE="$(wc -c < "$ASSET" | tr -d ' ')"
-            if [ "$SIZE" -lt "${MIN_BYTES[$i]}" ]; then
+            if [ "$SIZE" -lt 1000000 ]; then
               echo "::error::Downloaded $(basename "$ASSET") is suspiciously small: $SIZE bytes."
               exit 1
             fi
@@ -391,7 +374,8 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe" "dist/Ecoute-${VERSION}-Android.apk")
+          ASSET_FILES=("dist/Ecoute-${VERSION}-Windows-x64-Portable.exe")
+          for ABI in arm64-v8a armeabi-v7a x86_64; do ASSET_FILES+=("dist/Ecoute-${VERSION}-Android-${ABI}.apk"); done
           ASSET_NAMES=()
           for ASSET in "${ASSET_FILES[@]}"; do
             if [ ! -f "$ASSET" ]; then
@@ -461,6 +445,7 @@ jobs:
             --target "$TARGET_SHA" \
             --title "Ecoute ${VERSION} build ${RUN_NUMBER}" \
             --generate-notes \
+            --notes "Android: choose the APK for your device (arm64-v8a for most phones, armeabi-v7a for older 32-bit ARM devices, or x86_64 for compatible devices and emulators). If upgrading from a universal APK, download the matching APK here once." \
             "$LATEST_FLAG" \
             "${ASSET_FILES[@]}"
           verify_published exact
