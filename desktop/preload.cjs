@@ -16,6 +16,7 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.location
   const api = Object.fromEntries(
     methods.map(method => [method, payload => ipcRenderer.invoke(`ecoute:${method}`, payload)]),
   );
+  api.getTranscriptAudio = (id, revision) => ipcRenderer.invoke('ecoute:getTranscriptAudio', { id, revision });
   api.onTaskProgress = (callback) => {
     if (typeof callback !== 'function') throw new TypeError('Expected a progress callback.');
     const receive = (_event, progress) => callback(progress);

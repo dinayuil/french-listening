@@ -948,5 +948,10 @@ export function createEngine({ dataDir, resourceDir, downloadAudio } = {}) {
     await discardSession();
   }
 
-  return { listModels, downloadModel, transcribe, releaseModel, close };
+  async function ensureFfmpeg({ signal } = {}) {
+    ensureOpen();
+    return (await asrRuntime.ensure({ signal })).ffmpegPath;
+  }
+
+  return { listModels, downloadModel, transcribe, releaseModel, ensureFfmpeg, close };
 }

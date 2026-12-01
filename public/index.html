@@ -408,6 +408,69 @@
           密码由桌面应用保存，这里不会显示已保存的密码；留空表示保持现有密码不变。
         </p>
 
+        <div class="webdav-audio" id="desktop-webdav-audio-field">
+          <span class="webdav-audio__label" id="desktop-webdav-audio-label">同步字幕对应音频</span>
+          <p class="field__help">
+            Windows 在同步已保存字幕时上传配对音频。其他设备打开节目时按需下载，避免不同版本的广告使字幕错位。音质选择用于之后上传的音频。
+          </p>
+          <div
+            class="desktop-model-list"
+            id="desktop-webdav-audio-list"
+            role="radiogroup"
+            aria-labelledby="desktop-webdav-audio-label"
+          >
+            <div class="desktop-model-item is-selected" data-webdav-audio-item>
+              <label class="desktop-model-choice">
+                <input
+                  class="desktop-model-radio"
+                  type="radio"
+                  id="desktop-webdav-audio-off"
+                  name="webdav-audio-profile"
+                  value="off"
+                  data-webdav-audio-radio
+                  checked
+                >
+                <span class="desktop-model-body">
+                  <span class="desktop-model-name">不上传音频</span>
+                  <span class="desktop-model-desc">只同步字幕、打卡记录、订阅和收听历史。</span>
+                </span>
+              </label>
+            </div>
+            <div class="desktop-model-item" data-webdav-audio-item>
+              <label class="desktop-model-choice">
+                <input
+                  class="desktop-model-radio"
+                  type="radio"
+                  id="desktop-webdav-audio-opus-24-mono"
+                  name="webdav-audio-profile"
+                  value="opus-24-mono"
+                  data-webdav-audio-radio
+                >
+                <span class="desktop-model-body">
+                  <span class="desktop-model-name">Opus 24 kbps · 单声道</span>
+                  <span class="desktop-model-desc">约 11 MB/小时，适合人声为主的节目。</span>
+                </span>
+              </label>
+            </div>
+            <div class="desktop-model-item" data-webdav-audio-item>
+              <label class="desktop-model-choice">
+                <input
+                  class="desktop-model-radio"
+                  type="radio"
+                  id="desktop-webdav-audio-opus-32-stereo"
+                  name="webdav-audio-profile"
+                  value="opus-32-stereo"
+                  data-webdav-audio-radio
+                >
+                <span class="desktop-model-body">
+                  <span class="desktop-model-name">Opus 32 kbps · 双声道</span>
+                  <span class="desktop-model-desc">约 14 MB/小时，保留原节目的立体声。</span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+
         <div class="webdav-actions">
           <button class="button button--small" type="button" id="desktop-webdav-save">保存设置</button>
           <button class="button button--small" type="button" id="desktop-webdav-test">测试连接</button>

@@ -8,9 +8,11 @@ import { downloadPodcastAudio } from '../lib/podcasts.mjs';
 import { createEngine } from './engine.mjs';
 import { createEpisodeAudioCache } from './audio-cache.mjs';
 import { createPodcastDownloads } from '../lib/downloads.mjs';
+import { createTranscriptAudio } from '../lib/transcript-audio.mjs';
 import { createUpdateService, normalizeAppInfo } from '../lib/updates.mjs';
 import { createTranscriptLibrary } from './library.mjs';
 import { createTranslation, translationParagraphs } from './translation.mjs';
+import { encodeTranscriptAudio } from './audio-encode.mjs';
 
 const hidden = process.argv.includes('--ecoute-hidden');
 const portableDir = app.isPackaged && process.platform === 'win32'
@@ -31,6 +33,7 @@ let window;
 let server;
 let engine;
 let episodeAudio;
+let transcriptAudio;
 let downloads;
 let transcription;
 let translator;
@@ -94,13 +97,13 @@ function registerDesktopHandlers(library) {
     discardAudioSnapshot: (audioUrl) => episodeAudio.discard(audioUrl),
     listDownloadedPodcasts: () => downloads.list(),
     downloadPodcast: (episode) => downloads.download(episode),
-    getTranscript: async (id) => withMatchedAudio(await library.getTranscript(id)),
-    saveTranscript: async (record) => {
-      if (record?.audioUrl) await episodeAudio.retain(record.audioUrl, record);
-      return withMatchedAudio(await library.saveTranscript(record));
-    },
-    updateTranscript: async (record) => withMatchedAudio(await library.updateTranscript(record, {
-      beforeWrite: (previous, next) => episodeAudio.inheritTranscript(previous, next),
+    getTranscript: async (id) => transcriptAudio.withLocalAudio(await library.getTranscript(id)),
+    getTranscriptAudio: (request) => transcriptAudio.getAudio(request),
+    saveTranscript: async (record) => transcriptAudio.withLocalAudio(await library.saveTranscript(record, {
+      beforeWrite: record?.audioUrl ? saved => episodeAudio.retain(record.audioUrl, saved) : undefined,
+    })),
+    updateTranscript: async (record) => transcriptAudio.withLocalAudio(await library.updateTranscript(record, {
+      beforeWrite: transcriptAudio.inherit,
     })),
     translationModels: () => translator.listModels(),
     downloadTranslationModel: (id) => translator.downloadModel(id),
@@ -116,7 +119,7 @@ function registerDesktopHandlers(library) {
     getWebdavSettings: () => library.getWebdavSettings(),
     setWebdavSettings: (settings) => library.setWebdavSettings(settings),
     testWebdav: () => library.testWebdav(),
-    syncWebdav: (activity) => library.syncTranscripts(activity),
+    syncWebdav: transcriptAudio.syncWebdav,
     getUpdateInfo: () => ({ ...appInfo }),
     checkForUpdates: () => updateService.check(),
   };
@@ -130,12 +133,6 @@ function registerDesktopHandlers(library) {
       return action(payload, event);
     });
   }
-}
-
-async function withMatchedAudio(record) {
-  if (!record) return null;
-  const audioUrl = await episodeAudio.forTranscript(record);
-  return audioUrl ? { ...record, audioUrl } : record;
 }
 
 function taskProgress(event, task, requestId, signal) {
@@ -244,7 +241,13 @@ async function start() {
     : fileURLToPath(new URL('../build/translation/', import.meta.url));
   translator = createTranslation({ dataDir, resourceDir: translationResources });
   const library = createTranscriptLibrary({ dataDir, safeStorage });
-  downloads = createPodcastDownloads({ dataDir, episodeAudio, library });
+  transcriptAudio = createTranscriptAudio({
+    dataDir, library, episodeAudio,
+    encode: async options => encodeTranscriptAudio({
+      ...options, ffmpegPath: await engine.ensureFfmpeg({ signal: options.signal }),
+    }),
+  });
+  downloads = createPodcastDownloads({ dataDir, episodeAudio, library, pairedAudio: transcriptAudio.getLocalAudio });
   appInfo = await loadDesktopAppInfo();
   updateService = typeof globalThis.fetch === 'function'
     ? createUpdateService({ current: appInfo, platform: 'windows' })
@@ -316,6 +319,7 @@ if (!app.requestSingleInstanceLock()) {
     running?.controller.abort();
     const translating = translationJob;
     translating?.controller.abort();
+    transcriptAudio?.close();
     server?.close();
     server?.closeAllConnections();
     Promise.resolve(engine?.close())

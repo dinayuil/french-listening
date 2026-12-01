@@ -15,6 +15,8 @@
  *   french-listening/checkins/<batch-digest>.json
  *   french-listening/subscriptions/<batch-digest>.json
  *   french-listening/listening-history/<batch-digest>.json
+ *   french-listening/transcript-audio/<revision>.json      audio manifest (sidecar)
+ *   french-listening/audio/<sha256>.ogg                    immutable audio blob
  *
  * The `french-listening/` application collection and each applicable subcollection are
  * created on demand, application first. The legacy `ecoute-transcripts-v1/`
@@ -70,9 +72,38 @@
  *
  * Drafts must never reach this module. Only records the user confirmed are
  * saved and therefore eligible for sync.
+ *
+ * Exact subtitle-paired audio is an optional sidecar category, independent of
+ * the metadata sync and of manual edits. It stays off unless the
+ * `audioSyncProfile` setting names one of two tested Ogg Opus profiles:
+ * `opus-24-mono` (24 kbps mono) or `opus-32-stereo` (32 kbps stereo). A
+ * revision's manifest is `transcript-audio/<revision>.json` and points at an
+ * immutable blob `audio/<sha256>.ogg`, so the transcript record, its digest and
+ * every existing folder stay untouched.
+ *
+ * The blob is streamed from disk (`fs.openAsBlob`, never buffered) with an
+ * explicit `Content-Length` and uploaded before its manifest is committed. The
+ * manifest name is the immutable transcript revision, so its PUT also uses
+ * `If-None-Match: *`: a 412 means another device already published audio for
+ * that revision and the existing manifest stays authoritative. A manifest PUT
+ * therefore never overwrites bytes. Blobs are content-addressed, so a 412 on a
+ * blob is also success.
+ *
+ * Manifests carry no URL: `{ v: 1, revision, sha256, size, profile }` only, and
+ * the blob address is always derived from the configured collection. A download
+ * streams to a caller-supplied fresh path (exclusive create) and resolves only
+ * after the byte count and SHA-256 match; a partial or unverified file is
+ * removed. `linkTranscriptAudio` re-points an existing, already verified blob at
+ * a new revision (a manual edit) after a HEAD (or PROPFIND/streamed) existence
+ * check, so no second upload is needed and no manifest ever dangles.
+ *
+ * Transport failures are thrown to the caller, which reports them separately
+ * from the subtitle sync. An optional `AbortSignal` cancels an audio transfer
+ * before quit; cancelling never writes a manifest or leaves a partial file.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import { openAsBlob } from 'node:fs';
 import { readFile, readdir, mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
@@ -131,6 +162,24 @@ const MAX_LISTENING_HISTORY_LANGUAGE_CHARS = 64;
 const MAX_LISTENING_HISTORY_LANGUAGE_BYTES = 256;
 const MAX_LISTENING_HISTORY_VALUE_BYTES = 256 * 1024;
 const REQUEST_TIMEOUT_MS = 30000;
+
+// Audio sidecar limits are separate from every metadata limit so tuning one
+// category cannot change another's protocol. 128 MiB covers a four-hour episode
+// at the highest offered profile (32 kbps stereo is about 14 MiB an hour).
+const AUDIO_MANIFEST_FOLDER = 'transcript-audio/';
+const AUDIO_BLOB_FOLDER = 'audio/';
+const AUDIO_BLOB_EXT = '.ogg';
+const AUDIO_MIME = 'audio/ogg';
+const AUDIO_MANIFEST_VERSION = 1;
+const AUDIO_SYNC_OFF = 'off';
+const AUDIO_PROFILES = new Set([AUDIO_SYNC_OFF, 'opus-24-mono', 'opus-32-stereo']);
+const AUDIO_ACTIVE_PROFILES = new Set(['opus-24-mono', 'opus-32-stereo']);
+const MAX_AUDIO_BLOB_BYTES = 128 * 1024 * 1024;
+const MAX_AUDIO_MANIFEST_BYTES = 8 * 1024;
+const MAX_AUDIO_PATH_BYTES = 32768;
+const AUDIO_HASH_CHUNK_BYTES = 64 * 1024;
+const AUDIO_BLOB_TIMEOUT_MS = 5 * 60 * 1000;
+const AUDIO_PROBE_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 3;
 const DIGEST_NAME = /^([0-9a-f]{64})\.json$/;
 const LOCAL_HASH = /^([0-9a-f]{64})\.json$/;
@@ -928,6 +977,125 @@ function normalizeCollectionUrl(value) {
   return url.toString();
 }
 
+function validateAudioSyncProfile(value) {
+  if (typeof value !== 'string') throw new TypeError('audioSyncProfile must be a string.');
+  if (!AUDIO_PROFILES.has(value)) {
+    throw new Error('audioSyncProfile must be off, opus-24-mono or opus-32-stereo.');
+  }
+  return value;
+}
+
+function validateAudioRevision(value) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error('The audio revision must be a canonical 64-character transcript revision.');
+  }
+  return value;
+}
+
+function audioManifestError(message) {
+  const error = new Error(message);
+  error.code = 'ERR_AUDIO_MANIFEST_INVALID';
+  return error;
+}
+
+// A manifest is remote data, so it is validated field by field and never
+// carries a URL: the blob address is derived from the configured collection.
+// `revision` is optional only for a caller-supplied download descriptor, where
+// the blob's SHA-256 already identifies the content.
+function canonicalAudioManifest(input, { requireRevision = true } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw audioManifestError('The audio manifest must be an object.');
+  }
+  for (const key of Object.keys(input)) {
+    if (key === 'v') continue;
+    if (!['revision', 'sha256', 'size', 'profile'].includes(key)) {
+      throw audioManifestError(`The audio manifest has an unknown field: ${key}.`);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'v') && input.v !== AUDIO_MANIFEST_VERSION) {
+    throw audioManifestError('Unsupported audio manifest version.');
+  }
+  let revision;
+  if (input.revision !== undefined) {
+    try {
+      revision = validateAudioRevision(input.revision);
+    } catch {
+      throw audioManifestError('The audio manifest has an invalid transcript revision.');
+    }
+  }
+  if (requireRevision && revision === undefined) {
+    throw audioManifestError('The audio manifest has no transcript revision.');
+  }
+  if (typeof input.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(input.sha256)) {
+    throw audioManifestError('The audio manifest has an invalid SHA-256.');
+  }
+  if (!Number.isSafeInteger(input.size) || input.size <= 0) {
+    throw audioManifestError('The audio manifest has an invalid size.');
+  }
+  if (input.size > MAX_AUDIO_BLOB_BYTES) {
+    throw audioManifestError('The audio manifest is too large to sync.');
+  }
+  if (typeof input.profile !== 'string' || !AUDIO_ACTIVE_PROFILES.has(input.profile)) {
+    throw audioManifestError('The audio manifest has an unsupported profile.');
+  }
+  return { revision, sha256: input.sha256, size: input.size, profile: input.profile };
+}
+
+function serializeAudioManifest(manifest) {
+  return JSON.stringify({
+    v: AUDIO_MANIFEST_VERSION,
+    revision: manifest.revision,
+    sha256: manifest.sha256,
+    size: manifest.size,
+    profile: manifest.profile,
+  });
+}
+
+function parseAudioManifest(raw, revision) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw audioManifestError('The audio manifest is not valid JSON.');
+  }
+  const manifest = canonicalAudioManifest(data, { requireRevision: true });
+  if (manifest.revision !== revision) {
+    throw audioManifestError('The audio manifest does not belong to this revision.');
+  }
+  return manifest;
+}
+
+function publicAudioManifest(manifest) {
+  return {
+    revision: manifest.revision,
+    sha256: manifest.sha256,
+    size: manifest.size,
+    profile: manifest.profile,
+  };
+}
+
+function audioCancelledError() {
+  const error = new Error('The WebDAV audio transfer was cancelled.');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
+function audioOptions(options) {
+  if (options === undefined) return {};
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('The audio options must be an object.');
+  }
+  const signal = options.signal;
+  if (signal !== undefined) {
+    if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' ||
+        typeof signal.addEventListener !== 'function') {
+      throw new TypeError('signal must be an AbortSignal.');
+    }
+  }
+  return { signal };
+}
+
 async function writeFileAtomic(file, contents, mode = 0o600) {
   await mkdir(dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
@@ -1004,6 +1172,7 @@ async function readCurrentTranscripts(dataDir) {
         source: record.source,
         text: record.text,
         savedAt: record.savedAt,
+        revision: record.digest,
       });
     } catch {
       // A damaged local file cannot be associated with retained audio.
@@ -1084,7 +1253,14 @@ async function readSettings(dataDir) {
   const file = join(dataDir, 'webdav.json');
   const raw = await readTextIfExists(file);
   if (raw === null) {
-    return { version: SETTINGS_VERSION, url: '', username: '', enabled: false, password: null };
+    return {
+      version: SETTINGS_VERSION,
+      url: '',
+      username: '',
+      enabled: false,
+      password: null,
+      audioSyncProfile: AUDIO_SYNC_OFF,
+    };
   }
   let data;
   try {
@@ -1101,16 +1277,27 @@ async function readSettings(dataDir) {
   const password = typeof data.password === 'string' && data.password.length > 0
     ? data.password
     : null;
-  return { version: SETTINGS_VERSION, url, username, enabled, password };
+  // Older settings files have no profile; an unknown value degrades to off
+  // rather than blocking the settings file or uploading unexpectedly.
+  const audioSyncProfile = typeof data.audioSyncProfile === 'string' &&
+    AUDIO_PROFILES.has(data.audioSyncProfile)
+    ? data.audioSyncProfile
+    : AUDIO_SYNC_OFF;
+  return { version: SETTINGS_VERSION, url, username, enabled, password, audioSyncProfile };
 }
 
 function publicSettings(settings) {
-  return {
+  const base = {
     url: settings.url,
     username: settings.username,
     hasPassword: Boolean(settings.password),
     enabled: settings.enabled,
   };
+  // Omitted while off so the historical result shape stays byte-identical.
+  if (settings.audioSyncProfile !== AUDIO_SYNC_OFF) {
+    return { ...base, audioSyncProfile: settings.audioSyncProfile };
+  }
+  return base;
 }
 
 function requireSafeStorage(safeStorage) {
@@ -1202,7 +1389,7 @@ async function readLimited(response, limit) {
 }
 
 async function davFetch(origin, inputUrl, {
-  method = 'GET', headers = {}, body, auth, timeoutMs = REQUEST_TIMEOUT_MS,
+  method = 'GET', headers = {}, body, auth, timeoutMs = REQUEST_TIMEOUT_MS, signal,
 }) {
   let current = new URL(inputUrl);
   if (current.origin !== origin) throw new Error('Refusing a WebDAV request outside its origin.');
@@ -1211,6 +1398,9 @@ async function davFetch(origin, inputUrl, {
     const requestHeaders = { 'User-Agent': 'ecoute-transcripts/1', ...headers };
     if (auth) requestHeaders.Authorization = auth;
 
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
+
     let response;
     try {
       response = await fetch(current, {
@@ -1218,9 +1408,10 @@ async function davFetch(origin, inputUrl, {
         headers: requestHeaders,
         body,
         redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: abort,
       });
     } catch (error) {
+      if (signal?.aborted) throw audioCancelledError();
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
         throw new Error('WebDAV request timed out.');
       }
@@ -1244,6 +1435,153 @@ async function davFetch(origin, inputUrl, {
     }
     current = next;
   }
+}
+
+// Streams a verified audio blob into `sink` (or nowhere, when null). Nothing is
+// accepted until the declared, received and expected byte counts and the
+// SHA-256 all agree, so a truncated or tampered transfer always fails.
+async function streamAudioBlob(response, source, signal, sink) {
+  const declaredRaw = response.headers.get('content-length');
+  if (declaredRaw !== null) {
+    const declared = Number(declaredRaw);
+    if (!Number.isFinite(declared) || declared !== source.size) {
+      await discard(response);
+      throw new Error('The WebDAV audio blob does not match the manifest size.');
+    }
+  }
+  const reader = response.body?.getReader();
+  const hash = createHash('sha256');
+  let total = 0;
+  let failed = true;
+  try {
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        total += chunk.length;
+        if (total > source.size) {
+          throw new Error('The WebDAV audio blob is larger than its manifest.');
+        }
+        hash.update(chunk);
+        if (sink) await sink(chunk, total - chunk.length);
+      }
+    }
+    failed = false;
+  } catch (error) {
+    if (signal?.aborted) throw audioCancelledError();
+    throw error;
+  } finally {
+    if (failed) await reader?.cancel?.().catch(() => undefined);
+    reader?.releaseLock?.();
+  }
+  if (total !== source.size) throw new Error('The WebDAV audio blob is incomplete.');
+  if (hash.digest('hex') !== source.sha256) {
+    throw new Error('The WebDAV audio blob failed its SHA-256 check.');
+  }
+}
+
+// Confirms that this account can serve exactly these bytes before a manifest
+// points at them. A HEAD with the expected length is enough; a server that
+// rejects HEAD (or reports no length) gets one bounded GET whose SHA-256 is
+// checked instead. A missing blob always fails.
+async function verifyRemoteAudioBlob(folderUrl, origin, auth, source, signal) {
+  const target = new URL(`${source.sha256}${AUDIO_BLOB_EXT}`, folderUrl);
+  const head = await davFetch(origin, target, {
+    method: 'HEAD', auth, signal, timeoutMs: AUDIO_PROBE_TIMEOUT_MS,
+  });
+  const headStatus = head.status;
+  if (headStatus === 200 || headStatus === 204) {
+    const raw = head.headers.get('content-length');
+    const declared = raw === null ? null : Number(raw);
+    await discard(head);
+    if (declared !== null && Number.isFinite(declared)) {
+      if (declared !== source.size) {
+        throw new Error('The WebDAV audio blob does not match the manifest size.');
+      }
+      return;
+    }
+  } else if (headStatus === 404) {
+    await discard(head);
+    throw new Error('The WebDAV audio blob is missing.');
+  } else if (headStatus !== 405 && headStatus !== 501) {
+    await discard(head);
+    throw statusError('HEAD', headStatus);
+  } else {
+    await discard(head);
+  }
+
+  const response = await davFetch(origin, target, {
+    method: 'GET', auth, signal, timeoutMs: AUDIO_BLOB_TIMEOUT_MS,
+  });
+  if (response.status === 404) {
+    await discard(response);
+    throw new Error('The WebDAV audio blob is missing.');
+  }
+  if (response.status !== 200) {
+    const error = statusError('GET', response.status);
+    await discard(response);
+    throw error;
+  }
+  await streamAudioBlob(response, source, signal, null);
+}
+
+async function hashAudioFile(filePath, expectedSha256, expectedSize) {
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('The audio source file is missing.');
+    throw error;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error('The audio source is not a regular file.');
+    if (stat.size > MAX_AUDIO_BLOB_BYTES) throw new Error('The audio file is too large to sync.');
+    if (stat.size !== expectedSize) {
+      throw new Error('The audio file size does not match the expected size.');
+    }
+    const hash = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(AUDIO_HASH_CHUNK_BYTES);
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    if (position !== stat.size) throw new Error('The audio file changed while it was being read.');
+    if (hash.digest('hex') !== expectedSha256) {
+      throw new Error('The audio file does not match its SHA-256.');
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+// Uploads the immutable blob by streaming it from disk: `openAsBlob` keeps the
+// bytes out of memory and the explicit Content-Length lets the server size the
+// body without buffering. The blob name is its SHA-256, so a 412 is success.
+async function putAudioBlob(folderUrl, origin, auth, sha256, filePath, size, signal) {
+  const blob = await openAsBlob(filePath, { type: AUDIO_MIME });
+  const target = new URL(`${sha256}${AUDIO_BLOB_EXT}`, folderUrl);
+  const response = await davFetch(origin, target, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': AUDIO_MIME,
+      'Content-Length': String(size),
+      'If-None-Match': '*',
+    },
+    body: blob,
+    auth,
+    signal,
+    timeoutMs: AUDIO_BLOB_TIMEOUT_MS,
+  });
+  const status = response.status;
+  await discard(response);
+  if (status === 412) return false;
+  if (status === 200 || status === 201 || status === 204) return true;
+  throw statusError('PUT', status);
 }
 
 function propfindResponse(xml) {
@@ -1311,17 +1649,18 @@ function listRemoteRecords(xml, folderUrl, origin, tooManyMessage) {
   return files;
 }
 
-async function propfind(folderUrl, depth, origin, auth) {
+async function propfind(folderUrl, depth, origin, auth, signal) {
   return davFetch(origin, folderUrl, {
     method: 'PROPFIND',
     headers: { Depth: String(depth), 'Content-Type': 'application/xml; charset=utf-8' },
     body: PROPFIND_BODY,
     auth,
+    signal,
   });
 }
 
-async function ensureCollection(folderUrl, origin, auth) {
-  const check = await propfind(folderUrl, 0, origin, auth);
+async function ensureCollection(folderUrl, origin, auth, signal) {
+  const check = await propfind(folderUrl, 0, origin, auth, signal);
   if (check.status === 207 || check.status === 200) {
     await discard(check);
     return;
@@ -1333,7 +1672,7 @@ async function ensureCollection(folderUrl, origin, auth) {
   }
   await discard(check);
 
-  const made = await davFetch(origin, folderUrl, { method: 'MKCOL', auth });
+  const made = await davFetch(origin, folderUrl, { method: 'MKCOL', auth, signal });
   if (made.status === 201 || made.status === 200 || made.status === 204 || made.status === 405) {
     await discard(made);
     return;
@@ -1343,8 +1682,14 @@ async function ensureCollection(folderUrl, origin, auth) {
   throw statusError('MKCOL', status);
 }
 
-async function listCollection(folderUrl, origin, auth, tooManyMessage = 'The WebDAV folder contains too many records.') {
-  const response = await propfind(folderUrl, 1, origin, auth);
+// A missing folder is an empty listing here: audio folders are created only by
+// an upload, so reading them must not create anything.
+async function collectionListing(folderUrl, origin, auth, tooManyMessage, signal) {
+  const response = await propfind(folderUrl, 1, origin, auth, signal);
+  if (response.status === 404) {
+    await discard(response);
+    return null;
+  }
   if (response.status !== 207 && response.status !== 200) {
     const status = response.status;
     await discard(response);
@@ -1360,6 +1705,12 @@ async function listCollection(folderUrl, origin, auth, tooManyMessage = 'The Web
     throw error;
   }
   return listRemoteRecords(xml, folderUrl, origin, tooManyMessage);
+}
+
+async function listCollection(folderUrl, origin, auth, tooManyMessage = 'The WebDAV folder contains too many records.') {
+  const listing = await collectionListing(folderUrl, origin, auth, tooManyMessage);
+  if (!listing) throw statusError('PROPFIND', 404);
+  return listing;
 }
 
 async function putContent(folderUrl, origin, auth, digest, body, limit, tooLargeMessage) {
@@ -1563,9 +1914,16 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     return record ? publicRecord(record) : null;
   }
 
-  async function saveTranscript(input) {
+  async function saveTranscript(input, options) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new TypeError('saveTranscript expects an object.');
+    }
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+      throw new TypeError('saveTranscript options must be an object.');
+    }
+    const beforeWrite = options?.beforeWrite;
+    if (beforeWrite !== undefined && typeof beforeWrite !== 'function') {
+      throw new TypeError('beforeWrite must be a function.');
     }
     const id = validateId(input.id);
     return runExclusive(async () => {
@@ -1578,9 +1936,13 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
         translation: input.translation,
         savedAt: nextSavedAt(previous?.savedAt),
       });
+      const saved = publicRecord(record);
+      // The caller pairs the exact recording with the revision it is about to
+      // publish. A throw here leaves the previous record (if any) untouched.
+      if (beforeWrite) await beforeWrite(saved);
       if (previous && previous.digest !== record.digest) await archiveRecord(root, previous);
       await writeFileAtomic(currentPath(root, record.id), serializeRecord(record));
-      return publicRecord(record);
+      return saved;
     });
   }
 
@@ -1679,6 +2041,9 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       const enabled = has('enabled') ? input.enabled : current.enabled;
       if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean.');
       if (enabled && !url) throw new Error('WebDAV cannot be enabled without a URL.');
+      const audioSyncProfile = has('audioSyncProfile') && input.audioSyncProfile !== undefined
+        ? validateAudioSyncProfile(input.audioSyncProfile)
+        : current.audioSyncProfile;
 
       const serverChanged = url !== current.url || username !== current.username;
       let password = current.password;
@@ -1698,7 +2063,7 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
         password = null;
       }
 
-      const next = { version: SETTINGS_VERSION, url, username, enabled, password };
+      const next = { version: SETTINGS_VERSION, url, username, enabled, password, audioSyncProfile };
       await writeFileAtomic(
         join(root, 'webdav.json'),
         JSON.stringify(next),
@@ -1954,6 +2319,263 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     });
   }
 
+  // Exact subtitle-paired audio (sidecar category) --------------------------
+
+  // Resolves the configured collection and account once per call, so a settings
+  // change mid-operation cannot send credentials to another account.
+  async function audioScope() {
+    const settings = await readSettings(root);
+    if (!settings.url) return null;
+    const auth = authHeaderFor(settings, safeStorage);
+    const rootUrl = new URL(settings.url);
+    const origin = rootUrl.origin;
+    const appUrl = new URL(APP_FOLDER, rootUrl);
+    if (appUrl.origin !== origin) throw new Error('Invalid WebDAV collection URL.');
+    return {
+      settings,
+      auth,
+      origin,
+      appUrl,
+      manifestUrl: new URL(AUDIO_MANIFEST_FOLDER, appUrl),
+      blobUrl: new URL(AUDIO_BLOB_FOLDER, appUrl),
+    };
+  }
+
+  async function readAudioManifestAt(scope, revision, signal) {
+    const target = new URL(`${revision}.json`, scope.manifestUrl);
+    const response = await davFetch(scope.origin, target, {
+      method: 'GET', auth: scope.auth, signal,
+    });
+    if (response.status === 404) {
+      await discard(response);
+      return null;
+    }
+    if (response.status !== 200) {
+      const status = response.status;
+      await discard(response);
+      throw statusError('GET', status);
+    }
+    let buffer;
+    try {
+      buffer = await readLimited(response, MAX_AUDIO_MANIFEST_BYTES);
+    } catch (error) {
+      if (error.code === 'ERR_REMOTE_TOO_LARGE') {
+        throw new Error('The WebDAV audio manifest is too large.');
+      }
+      throw error;
+    }
+    return parseAudioManifest(buffer.toString('utf8'), revision);
+  }
+
+  // The manifest name is the immutable transcript revision, so the PUT is
+  // conditional. A 412 means another device published first: its manifest stays
+  // authoritative and is read back, never overwritten.
+  async function commitAudioManifest(scope, manifest, signal) {
+    const target = new URL(`${manifest.revision}.json`, scope.manifestUrl);
+    const response = await davFetch(scope.origin, target, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'If-None-Match': '*' },
+      body: serializeAudioManifest(manifest),
+      auth: scope.auth,
+      signal,
+    });
+    const status = response.status;
+    await discard(response);
+    if (status === 200 || status === 201 || status === 204) {
+      return { written: true, conflict: false, manifest: publicAudioManifest(manifest) };
+    }
+    if (status !== 412) throw statusError('PUT', status);
+    let existing;
+    try {
+      existing = await readAudioManifestAt(scope, manifest.revision, signal);
+    } catch (error) {
+      if (error.code === 'ERR_AUDIO_MANIFEST_INVALID') {
+        throw new Error('The WebDAV audio manifest already exists but is invalid.');
+      }
+      throw error;
+    }
+    if (!existing) throw new Error('The WebDAV audio manifest already exists but could not be read.');
+    const same = existing.sha256 === manifest.sha256 &&
+      existing.size === manifest.size &&
+      existing.profile === manifest.profile;
+    return { written: false, conflict: !same, manifest: publicAudioManifest(existing) };
+  }
+
+  // Proves that this account can serve the blob before a manifest points at it.
+  async function requireRemoteAudioBlob(scope, source, signal) {
+    await verifyRemoteAudioBlob(
+      scope.blobUrl, scope.origin, scope.auth, source, signal,
+    );
+  }
+
+  // All remote manifest keys in one listing, for the parent to skip revisions
+  // that already carry audio. A missing folder or no configuration is empty.
+  async function listTranscriptAudioRevisions(options) {
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) return new Set();
+    const listing = await collectionListing(
+      scope.manifestUrl,
+      scope.origin,
+      scope.auth,
+      'The WebDAV audio manifest folder contains too many revisions.',
+      signal,
+    );
+    return listing ? new Set(listing.keys()) : new Set();
+  }
+
+  // Null means: not configured, no manifest, or a damaged manifest that must be
+  // ignored exactly like a damaged remote record.
+  async function getTranscriptAudioManifest(revision, options) {
+    const target = validateAudioRevision(revision);
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) return null;
+    try {
+      const manifest = await readAudioManifestAt(scope, target, signal);
+      return manifest ? publicAudioManifest(manifest) : null;
+    } catch (error) {
+      if (error.code === 'ERR_AUDIO_MANIFEST_INVALID') return null;
+      throw error;
+    }
+  }
+
+  async function uploadTranscriptAudio(revision, input) {
+    const targetRevision = validateAudioRevision(revision);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new TypeError('uploadTranscriptAudio expects an options object.');
+    }
+    const { signal } = audioOptions({ signal: input.signal });
+    const filePath = assertString(input.filePath, 'Audio file path', MAX_AUDIO_PATH_BYTES, {
+      allowEmpty: false,
+      noControls: true,
+    });
+    if (typeof input.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(input.sha256)) {
+      throw new Error('The audio SHA-256 is invalid.');
+    }
+    if (!Number.isSafeInteger(input.size) || input.size <= 0) {
+      throw new Error('The audio size is invalid.');
+    }
+    if (input.size > MAX_AUDIO_BLOB_BYTES) throw new Error('The audio file is too large to sync.');
+    const scope = await audioScope();
+    if (!scope) throw new Error('WebDAV is not configured.');
+    const profile = input.profile === undefined
+      ? scope.settings.audioSyncProfile
+      : validateAudioSyncProfile(input.profile);
+    if (profile === AUDIO_SYNC_OFF) throw new Error('Audio sync is off.');
+
+    // Hash the exact bytes that will be streamed, before any network access.
+    await hashAudioFile(filePath, input.sha256, input.size);
+    if (signal?.aborted) throw audioCancelledError();
+
+    await ensureCollection(scope.appUrl, scope.origin, scope.auth, signal);
+    await ensureCollection(scope.manifestUrl, scope.origin, scope.auth, signal);
+    await ensureCollection(scope.blobUrl, scope.origin, scope.auth, signal);
+
+    // Blob first: the manifest may only exist once its audio is addressable.
+    const created = await putAudioBlob(
+      scope.blobUrl, scope.origin, scope.auth,
+      input.sha256, filePath, input.size, signal,
+    );
+    // A 412 means the content-addressed blob already exists; confirm this
+    // account can actually serve it before its manifest is committed.
+    if (!created) {
+      await requireRemoteAudioBlob(scope, { sha256: input.sha256, size: input.size }, signal);
+    }
+    const committed = await commitAudioManifest(scope, {
+      revision: targetRevision,
+      sha256: input.sha256,
+      size: input.size,
+      profile,
+    }, signal);
+    return {
+      uploaded: committed.written,
+      conflict: committed.conflict,
+      manifest: committed.manifest,
+    };
+  }
+
+  // Writes a new, exclusively created file and resolves only after the received
+  // bytes and their SHA-256 match the manifest. Any failure removes the partial
+  // file, so the caller never sees unverified audio.
+  async function downloadTranscriptAudio(manifest, destination, options) {
+    const source = canonicalAudioManifest(manifest, { requireRevision: false });
+    const file = assertString(destination, 'Audio destination', MAX_AUDIO_PATH_BYTES, {
+      allowEmpty: false,
+      noControls: true,
+    });
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) throw new Error('WebDAV is not configured.');
+    await mkdir(dirname(file), { recursive: true });
+    let handle;
+    try {
+      handle = await open(file, 'wx', 0o600);
+    } catch (error) {
+      if (error.code === 'EEXIST') throw new Error('The audio destination already exists.');
+      throw error;
+    }
+    let committed = false;
+    try {
+      const target = new URL(`${source.sha256}${AUDIO_BLOB_EXT}`, scope.blobUrl);
+      const response = await davFetch(scope.origin, target, {
+        method: 'GET', auth: scope.auth, signal, timeoutMs: AUDIO_BLOB_TIMEOUT_MS,
+      });
+      if (response.status === 404) {
+        await discard(response);
+        throw new Error('The WebDAV audio blob is missing.');
+      }
+      if (response.status !== 200) {
+        const status = response.status;
+        await discard(response);
+        throw statusError('GET', status);
+      }
+      await streamAudioBlob(response, source, signal, async (chunk, position) => {
+        let offset = 0;
+        while (offset < chunk.length) {
+          const { bytesWritten } = await handle.write(
+            chunk, offset, chunk.length - offset, position + offset,
+          );
+          offset += bytesWritten;
+        }
+      });
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      committed = true;
+      return { path: file, sha256: source.sha256, size: source.size };
+    } finally {
+      if (handle) await handle.close().catch(() => undefined);
+      if (!committed) await rm(file, { force: true }).catch(() => undefined);
+    }
+  }
+
+  // A manual edit keeps the same bytes on disk, so the new revision only needs
+  // a manifest re-pointed at the already verified blob; no audio is re-encoded
+  // or re-uploaded. The blob must exist in the configured account first.
+  async function linkTranscriptAudio(revision, manifest, options) {
+    const targetRevision = validateAudioRevision(revision);
+    const source = canonicalAudioManifest(manifest, { requireRevision: false });
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) throw new Error('WebDAV is not configured.');
+
+    await ensureCollection(scope.appUrl, scope.origin, scope.auth, signal);
+    await ensureCollection(scope.manifestUrl, scope.origin, scope.auth, signal);
+    await requireRemoteAudioBlob(scope, source, signal);
+    const committed = await commitAudioManifest(scope, {
+      revision: targetRevision,
+      sha256: source.sha256,
+      size: source.size,
+      profile: source.profile,
+    }, signal);
+    return {
+      linked: committed.written,
+      conflict: committed.conflict,
+      manifest: committed.manifest,
+    };
+  }
+
   return {
     getTranscript,
     saveTranscript,
@@ -1963,5 +2585,10 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     setWebdavSettings,
     testWebdav,
     syncTranscripts,
+    listTranscriptAudioRevisions,
+    getTranscriptAudioManifest,
+    uploadTranscriptAudio,
+    downloadTranscriptAudio,
+    linkTranscriptAudio,
   };
 }

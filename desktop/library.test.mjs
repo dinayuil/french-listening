@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -58,20 +58,30 @@ async function readRequest(request) {
   return Buffer.concat(chunks);
 }
 
-async function startFakeDav({ requireAuth = false, supportsDelete = true, deleteStatus = null } = {}) {
+async function startFakeDav({
+  requireAuth = false,
+  supportsDelete = true,
+  deleteStatus = null,
+  supportsHead = true,
+} = {}) {
   const files = new Map();
   const collections = new Set(['/dav/']);
-  const faults = { PUT: 0, MKCOL: 0, PROPFIND: 0 };
+  const faults = { PUT: 0, MKCOL: 0, PROPFIND: 0, HEAD: 0, GET: 0 };
   const requests = [];
+  const log = [];
   const mkcols = [];
   const deletes = [];
   const sizeOverrides = new Map();
+  // A served body that differs from the stored bytes, keyed by path, so a test
+  // can simulate a corrupted or truncated remote blob.
+  const served = new Map();
   let puts = 0;
   let unauthorized = 0;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://fake.local');
     const path = url.pathname;
     requests.push(`${request.method} ${path}`);
+    log.push({ method: request.method, path, headers: request.headers });
     const body = await readRequest(request);
 
     if (requireAuth && request.headers.authorization !== BASIC) {
@@ -114,6 +124,23 @@ async function startFakeDav({ requireAuth = false, supportsDelete = true, delete
       return;
     }
 
+    if (request.method === 'HEAD') {
+      if (!supportsHead) {
+        response.writeHead(405).end();
+        return;
+      }
+      const contents = served.get(path) ?? files.get(path);
+      if (!contents) {
+        response.writeHead(404).end();
+        return;
+      }
+      response.writeHead(200, {
+        'Content-Type': path.endsWith('.ogg') ? 'audio/ogg' : 'application/json; charset=utf-8',
+        'Content-Length': contents.length,
+      }).end();
+      return;
+    }
+
     if (request.method === 'MKCOL') {
       mkcols.push(path);
       if (collections.has(path) || files.has(path)) {
@@ -142,13 +169,13 @@ async function startFakeDav({ requireAuth = false, supportsDelete = true, delete
     }
 
     if (request.method === 'GET') {
-      const contents = files.get(path);
+      const contents = served.get(path) ?? files.get(path);
       if (!contents) {
         response.writeHead(404).end();
         return;
       }
       response.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Type': path.endsWith('.ogg') ? 'audio/ogg' : 'application/json; charset=utf-8',
         'Content-Length': contents.length,
       }).end(contents);
       return;
@@ -183,9 +210,11 @@ async function startFakeDav({ requireAuth = false, supportsDelete = true, delete
     collections,
     faults,
     requests,
+    log,
     mkcols,
     deletes,
     sizeOverrides,
+    served,
     get puts() { return puts; },
     get unauthorized() { return unauthorized; },
     close: () => new Promise(resolve => server.close(resolve)),
@@ -229,8 +258,10 @@ test('confirmed records persist locally and settings never expose the password',
   const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
 
   assert.deepEqual(Object.keys(client).sort(), [
-    'getTranscript', 'getWebdavSettings', 'listCurrentTranscripts', 'saveTranscript',
-    'setWebdavSettings', 'syncTranscripts', 'testWebdav', 'updateTranscript',
+    'downloadTranscriptAudio', 'getTranscript', 'getTranscriptAudioManifest',
+    'getWebdavSettings', 'linkTranscriptAudio', 'listCurrentTranscripts',
+    'listTranscriptAudioRevisions', 'saveTranscript', 'setWebdavSettings',
+    'syncTranscripts', 'testWebdav', 'updateTranscript', 'uploadTranscriptAudio',
   ]);
   assert.equal('saveDraft' in client, false);
   assert.equal(await client.getTranscript('missing'), null);
@@ -1422,4 +1453,547 @@ test('bilingual payloads are canonicalized and bounded', async t => {
     blocks: [{ start: 0, end: 2, text: '你好 🌍' }],
     needsReview: false,
   });
+});
+
+/* --------------------------------------------------------------------------
+   Exact subtitle-paired audio sidecar
+   -------------------------------------------------------------------------- */
+
+const AUDIO_MANIFEST_FOLDER = '/dav/french-listening/transcript-audio/';
+const AUDIO_BLOB_FOLDER = '/dav/french-listening/audio/';
+
+function audioBytes(seed, length = 48000) {
+  const buffer = Buffer.allocUnsafe(length);
+  for (let index = 0; index < length; index += 1) {
+    buffer[index] = (seed + index * 31) & 0xff;
+  }
+  return buffer;
+}
+
+async function audioSource(t, bytes, name = 'episode.ogg') {
+  const directory = await temporaryDirectory(t);
+  const file = join(directory, name);
+  await writeFile(file, bytes);
+  return file;
+}
+
+function manifestFiles(server) {
+  return [...server.files.keys()].filter(file => file.startsWith(AUDIO_MANIFEST_FOLDER));
+}
+
+function blobFiles(server) {
+  return [...server.files.keys()].filter(file => file.startsWith(AUDIO_BLOB_FOLDER));
+}
+
+function audioSettings(client, server, profile) {
+  return client.setWebdavSettings({
+    url: server.url,
+    username: 'alice',
+    password: SECRET,
+    enabled: true,
+    audioSyncProfile: profile,
+  });
+}
+
+test('audio sync profiles are opt-in, validated and keep the old settings shape', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+
+  const plain = await client.getWebdavSettings();
+  assert.deepEqual(Object.keys(plain), ['url', 'username', 'hasPassword', 'enabled']);
+
+  const configured = await client.setWebdavSettings({
+    url: 'https://dav.example.com/remote/',
+    audioSyncProfile: 'opus-24-mono',
+  });
+  assert.deepEqual(configured, {
+    url: 'https://dav.example.com/remote/',
+    username: '',
+    hasPassword: false,
+    enabled: false,
+    audioSyncProfile: 'opus-24-mono',
+  });
+
+  // The choice survives a restart and does not need a settings migration.
+  const restarted = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  assert.equal((await restarted.getWebdavSettings()).audioSyncProfile, 'opus-24-mono');
+  assert.equal((await restarted.setWebdavSettings({
+    audioSyncProfile: 'opus-32-stereo',
+  })).audioSyncProfile, 'opus-32-stereo');
+
+  // Off is the default and is omitted, so the historical object stays identical.
+  const off = await restarted.setWebdavSettings({ audioSyncProfile: 'off' });
+  assert.equal('audioSyncProfile' in off, false);
+  assert.deepEqual(await restarted.getWebdavSettings(), {
+    url: 'https://dav.example.com/remote/',
+    username: '',
+    hasPassword: false,
+    enabled: false,
+  });
+
+  // Omitting the field keeps the stored profile.
+  await restarted.setWebdavSettings({ audioSyncProfile: 'opus-24-mono' });
+  assert.equal((await restarted.setWebdavSettings({ username: '' })).audioSyncProfile,
+    'opus-24-mono');
+
+  for (const bad of ['opus-16-mono', 'OPUS-24-MONO', '24kbps', '', null, 24]) {
+    await assert.rejects(
+      restarted.setWebdavSettings({ audioSyncProfile: bad }),
+      /audioSyncProfile/,
+    );
+  }
+  assert.equal((await restarted.getWebdavSettings()).audioSyncProfile, 'opus-24-mono');
+});
+
+test('episode audio uploads by revision, lists, downloads and links an edit', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  await audioSettings(clientA, server, 'opus-32-stereo');
+  // Reading audio does not need an enabled upload profile.
+  await settings(clientB, server);
+
+  const saved = await clientA.saveTranscript({
+    id: 'ep-audio', title: 'Audio', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(1);
+  const filePath = await audioSource(t, bytes);
+  const sha = sha256(bytes);
+
+  const uploaded = await clientA.uploadTranscriptAudio(saved.revision, {
+    filePath,
+    sha256: sha,
+    size: bytes.length,
+  });
+  assert.deepEqual(uploaded, {
+    uploaded: true,
+    conflict: false,
+    manifest: {
+      revision: saved.revision,
+      sha256: sha,
+      size: bytes.length,
+      profile: 'opus-32-stereo',
+    },
+  });
+
+  const manifestPath = `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`;
+  const blobPath = `${AUDIO_BLOB_FOLDER}${sha}.ogg`;
+  assert.deepEqual(manifestFiles(server), [manifestPath]);
+  assert.deepEqual(blobFiles(server), [blobPath]);
+  assert.deepEqual(JSON.parse(server.files.get(manifestPath).toString('utf8')), {
+    v: 1,
+    revision: saved.revision,
+    sha256: sha,
+    size: bytes.length,
+    profile: 'opus-32-stereo',
+  });
+  // The blob was streamed from disk with a declared length, not buffered.
+  const blobPut = server.log.find(entry => entry.method === 'PUT' && entry.path === blobPath);
+  assert.equal(blobPut.headers['content-length'], String(bytes.length));
+  assert.equal(blobPut.headers['content-type'], 'audio/ogg');
+  assert.equal(blobPut.headers['if-none-match'], '*');
+  assert.deepEqual(server.files.get(blobPath), bytes);
+  assert.equal(server.unauthorized, 0);
+  assert.equal(server.collections.has('/dav/french-listening/transcript-audio/'), true);
+  assert.equal(server.collections.has('/dav/french-listening/audio/'), true);
+
+  // One listing pass gives the parent every revision that already has audio.
+  const revisions = await clientA.listTranscriptAudioRevisions();
+  assert.equal(revisions instanceof Set, true);
+  assert.deepEqual([...revisions], [saved.revision]);
+  assert.deepEqual([...(await clientB.listTranscriptAudioRevisions())], [saved.revision]);
+
+  const manifest = await clientB.getTranscriptAudioManifest(saved.revision);
+  assert.deepEqual(manifest, uploaded.manifest);
+  assert.equal(await clientB.getTranscriptAudioManifest('f'.repeat(64)), null);
+
+  const destination = join(dirB, 'audio-cache', 'episode.ogg');
+  const downloaded = await clientB.downloadTranscriptAudio(manifest, destination);
+  assert.deepEqual(downloaded, { path: destination, sha256: sha, size: bytes.length });
+  assert.deepEqual(await readFile(destination), bytes);
+
+  // A destination is always a fresh, exclusive file.
+  await assert.rejects(
+    clientB.downloadTranscriptAudio(manifest, destination),
+    /already exists/,
+  );
+  assert.deepEqual(await readFile(destination), bytes);
+
+  // A manual edit inherits the same blob through a re-pointed manifest.
+  const edited = await clientA.updateTranscript({
+    id: 'ep-audio',
+    revision: saved.revision,
+    text: 'Bonjour tout le monde',
+  });
+  const linked = await clientA.linkTranscriptAudio(edited.revision, manifest);
+  assert.equal(linked.linked, true);
+  assert.equal(linked.conflict, false);
+  assert.deepEqual(linked.manifest, { ...manifest, revision: edited.revision });
+  assert.equal(manifestFiles(server).length, 2);
+  assert.equal(blobFiles(server).length, 1, 'linking never reuploads audio');
+  assert.deepEqual(
+    JSON.parse(server.files.get(`${AUDIO_MANIFEST_FOLDER}${edited.revision}.json`).toString('utf8')),
+    {
+      v: 1,
+      revision: edited.revision,
+      sha256: sha,
+      size: bytes.length,
+      profile: 'opus-32-stereo',
+    },
+  );
+
+  // Replaying the same pass writes nothing, because both names are immutable.
+  const putsBefore = server.puts;
+  const headsBefore = server.requests.filter(line => line.startsWith('HEAD ')).length;
+  assert.deepEqual(await clientA.uploadTranscriptAudio(saved.revision, {
+    filePath,
+    sha256: sha,
+    size: bytes.length,
+    profile: 'opus-32-stereo',
+  }), { ...uploaded, uploaded: false });
+  assert.equal(server.puts, putsBefore);
+  // The blob's 412 was still confirmed against this account before the manifest
+  // was reused.
+  assert.equal(
+    server.requests.filter(line => line.startsWith('HEAD ')).length,
+    headsBefore + 1,
+  );
+  assert.deepEqual(
+    await clientA.linkTranscriptAudio(edited.revision, linked.manifest),
+    { ...linked, linked: false },
+  );
+  assert.equal(server.puts, putsBefore);
+});
+
+test('a 412 manifest keeps the first published audio and reports the conflict', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const saved = await client.saveTranscript({
+    id: 'conflict', title: 'Conflict', source: 'rss', text: 'Bonjour',
+  });
+
+  const first = audioBytes(2, 20000);
+  const second = audioBytes(9, 24000);
+  const firstPath = await audioSource(t, first, 'first.ogg');
+  const secondPath = await audioSource(t, second, 'second.ogg');
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath: firstPath, sha256: sha256(first), size: first.length, profile: 'opus-24-mono',
+  });
+
+  const put = await client.uploadTranscriptAudio(saved.revision, {
+    filePath: secondPath, sha256: sha256(second), size: second.length, profile: 'opus-24-mono',
+  });
+  assert.deepEqual(put, {
+    uploaded: false,
+    conflict: true,
+    manifest: {
+      revision: saved.revision,
+      sha256: sha256(first),
+      size: first.length,
+      profile: 'opus-24-mono',
+    },
+  });
+  // The immutable manifest was not overwritten; the manifest decides the audio.
+  const remote = JSON.parse(
+    server.files.get(`${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`).toString('utf8'),
+  );
+  assert.equal(remote.sha256, sha256(first));
+  assert.equal(blobFiles(server).length, 2);
+  assert.deepEqual(await client.getTranscriptAudioManifest(saved.revision), put.manifest);
+});
+
+test('audio calls validate before networking and never fetch a manifest URL', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  const revision = 'a'.repeat(64);
+  const bytes = audioBytes(3, 4096);
+  const filePath = await audioSource(t, bytes);
+  const sha = sha256(bytes);
+
+  // Without configuration, reads are empty and writes say why they cannot run.
+  assert.equal(await client.getTranscriptAudioManifest(revision), null);
+  assert.deepEqual([...(await client.listTranscriptAudioRevisions())], []);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath, sha256: sha, size: bytes.length,
+  }), /not configured/);
+  await assert.rejects(client.downloadTranscriptAudio(
+    { revision, sha256: sha, size: bytes.length, profile: 'opus-24-mono' },
+    join(dataDir, 'never.ogg'),
+  ), /not configured/);
+  await assert.rejects(client.linkTranscriptAudio(revision, {
+    sha256: sha, size: bytes.length, profile: 'opus-24-mono',
+  }), /not configured/);
+
+  await audioSettings(client, server, 'opus-24-mono');
+  const baseline = server.requests.length;
+
+  await assert.rejects(client.uploadTranscriptAudio('not-a-revision', {
+    filePath, sha256: sha, size: bytes.length,
+  }), /64-character/);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath: join(dataDir, 'missing.ogg'), sha256: sha, size: bytes.length,
+  }), /missing/);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath, sha256: 'b'.repeat(64), size: bytes.length,
+  }), /SHA-256/);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath, sha256: sha, size: bytes.length - 1,
+  }), /size/);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath, sha256: sha, size: bytes.length, profile: 'off',
+  }), /Audio sync is off/);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath, sha256: sha, size: bytes.length, profile: 'opus-64',
+  }), /audioSyncProfile/);
+  await assert.rejects(client.uploadTranscriptAudio(revision, {
+    filePath, sha256: sha, size: 128 * 1024 * 1024 + 1,
+  }), /too large/);
+
+  const destination = join(dataDir, 'audio', 'never.ogg');
+  const valid = { revision, sha256: sha, size: bytes.length, profile: 'opus-24-mono' };
+  // A manifest that carries a URL is rejected outright: addresses are derived.
+  await assert.rejects(client.downloadTranscriptAudio({
+    ...valid, url: 'https://evil.test/x.ogg',
+  }, destination), /unknown field: url/);
+  await assert.rejects(client.downloadTranscriptAudio({
+    ...valid, sha256: 'nope',
+  }, destination), /SHA-256/);
+  await assert.rejects(client.downloadTranscriptAudio({
+    ...valid, size: 0,
+  }, destination), /size/);
+  await assert.rejects(client.downloadTranscriptAudio({
+    ...valid, profile: 'off',
+  }, destination), /profile/);
+  await assert.rejects(client.downloadTranscriptAudio({
+    ...valid, size: 128 * 1024 * 1024 + 1,
+  }, destination), /too large/);
+  await assert.rejects(client.linkTranscriptAudio(revision, {
+    ...valid, size: 'big',
+  }), /size/);
+  assert.equal(server.requests.length, baseline, 'validation never touches the network');
+
+  // The manifest folder is created only by an upload: listing is read-only.
+  assert.deepEqual([...(await client.listTranscriptAudioRevisions())], []);
+  assert.equal(server.collections.has('/dav/french-listening/transcript-audio/'), false);
+  assert.deepEqual(server.mkcols, []);
+
+  // A destination is never overwritten, even when the download fails later.
+  const taken = join(dataDir, 'taken.ogg');
+  await writeFile(taken, Buffer.from('original'));
+  await assert.rejects(client.downloadTranscriptAudio(valid, taken), /already exists/);
+  assert.equal(await readFile(taken, 'utf8'), 'original');
+
+  // A missing blob fails cleanly and leaves no partial file behind.
+  await assert.rejects(client.downloadTranscriptAudio(valid, destination), /missing/);
+  await assert.rejects(readFile(destination), /ENOENT/);
+});
+
+test('a download resolves only after the byte count and SHA-256 match', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const saved = await client.saveTranscript({
+    id: 'verify', title: 'Verify', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(4, 30000);
+  const filePath = await audioSource(t, bytes);
+  const sha = sha256(bytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: sha, size: bytes.length, profile: 'opus-24-mono',
+  });
+  const manifest = await client.getTranscriptAudioManifest(saved.revision);
+  const blobPath = `${AUDIO_BLOB_FOLDER}${sha}.ogg`;
+  const destination = join(dataDir, 'verified.ogg');
+
+  // Same length, different bytes: the SHA-256 check refuses the file.
+  const tampered = Buffer.from(bytes);
+  tampered[10] ^= 0xff;
+  server.served.set(blobPath, tampered);
+  await assert.rejects(
+    client.downloadTranscriptAudio(manifest, destination),
+    /SHA-256/,
+  );
+  await assert.rejects(readFile(destination), /ENOENT/);
+
+  // A truncated body is refused by the declared length.
+  server.served.set(blobPath, bytes.subarray(0, bytes.length - 1));
+  await assert.rejects(
+    client.downloadTranscriptAudio(manifest, destination),
+    /size/,
+  );
+  await assert.rejects(readFile(destination), /ENOENT/);
+
+  // The intact blob succeeds, and a damaged manifest is ignored on read.
+  server.served.delete(blobPath);
+  await client.downloadTranscriptAudio(manifest, destination);
+  assert.deepEqual(await readFile(destination), bytes);
+  server.files.set(
+    `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`,
+    Buffer.from('{"v":1}'),
+  );
+  assert.equal(await client.getTranscriptAudioManifest(saved.revision), null);
+});
+
+test('linking proves the blob exists, falling back to a verified stream when HEAD is unsupported', async t => {
+  const server = await startFakeDav({ supportsHead: false });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const saved = await client.saveTranscript({
+    id: 'fallback', title: 'Fallback', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(5, 12000);
+  const filePath = await audioSource(t, bytes);
+  const sha = sha256(bytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: sha, size: bytes.length, profile: 'opus-24-mono',
+  });
+  const manifest = await client.getTranscriptAudioManifest(saved.revision);
+  const edited = await client.updateTranscript({
+    id: 'fallback', revision: saved.revision, text: 'Salut',
+  });
+
+  const linked = await client.linkTranscriptAudio(edited.revision, manifest);
+  assert.equal(linked.linked, true);
+  assert.ok(server.requests.includes(`GET ${AUDIO_BLOB_FOLDER}${sha}.ogg`),
+    'the streamed SHA-256 check replaced the unsupported HEAD');
+
+  // A manifest can never point at audio this account does not hold, and
+  // tampered bytes are refused before a manifest is written.
+  await assert.rejects(client.linkTranscriptAudio('c'.repeat(64), {
+    revision: 'c'.repeat(64),
+    sha256: 'd'.repeat(64),
+    size: 12000,
+    profile: 'opus-24-mono',
+  }), /missing/);
+  const tampered = Buffer.from(bytes);
+  tampered[0] ^= 0xff;
+  server.served.set(`${AUDIO_BLOB_FOLDER}${sha}.ogg`, tampered);
+  await assert.rejects(
+    client.linkTranscriptAudio('e'.repeat(64), manifest),
+    /SHA-256/,
+  );
+  assert.equal(manifestFiles(server).length, 2);
+});
+
+test('an audio transport failure is reported and leaves the manifest unwritten', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const saved = await client.saveTranscript({
+    id: 'transport', title: 'Transport', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(7, 15000);
+  const filePath = await audioSource(t, bytes);
+  const sha = sha256(bytes);
+  const input = { filePath, sha256: sha, size: bytes.length, profile: 'opus-24-mono' };
+
+  server.faults.PUT = 1;
+  await assert.rejects(client.uploadTranscriptAudio(saved.revision, input), /HTTP 500/);
+  assert.deepEqual(manifestFiles(server), [], 'the manifest waits for its blob');
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${sha}.ogg`), false);
+
+  // The caller keeps its pending revision; a retry settles it.
+  const retried = await client.uploadTranscriptAudio(saved.revision, input);
+  assert.equal(retried.uploaded, true);
+  assert.equal(manifestFiles(server).length, 1);
+
+  // Audio is independent of the subtitle sync, whose result shape is unchanged.
+  assert.deepEqual(await client.syncTranscripts(), { uploaded: 1, downloaded: 0, conflicts: 0 });
+
+  // Switching accounts changes the credentials used by the next call only.
+  await client.setWebdavSettings({ username: 'bob' });
+  await assert.rejects(client.listTranscriptAudioRevisions(), /authentication failed/);
+  await client.setWebdavSettings({ username: 'alice', password: SECRET });
+  assert.deepEqual([...(await client.listTranscriptAudioRevisions())], [saved.revision]);
+});
+
+test('an aborted audio transfer leaves no manifest and no partial file', async t => {
+  const server = await startFakeDav();
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const saved = await client.saveTranscript({
+    id: 'abort', title: 'Abort', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(8, 11000);
+  const filePath = await audioSource(t, bytes);
+  const sha = sha256(bytes);
+  const input = { filePath, sha256: sha, size: bytes.length, profile: 'opus-24-mono' };
+
+  const stopped = new AbortController();
+  stopped.abort();
+  await assert.rejects(
+    client.uploadTranscriptAudio(saved.revision, { ...input, signal: stopped.signal }),
+    /cancelled/,
+  );
+  assert.deepEqual(manifestFiles(server), []);
+
+  await client.uploadTranscriptAudio(saved.revision, input);
+  const manifest = await client.getTranscriptAudioManifest(saved.revision);
+  const destination = join(dataDir, 'aborted.ogg');
+  const cancelled = new AbortController();
+  cancelled.abort();
+  await assert.rejects(
+    client.downloadTranscriptAudio(manifest, destination, { signal: cancelled.signal }),
+    /cancelled/,
+  );
+  await assert.rejects(readFile(destination), /ENOENT/);
+});
+
+test('saveTranscript pairs the published revision before it is written', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+
+  const published = [];
+  const saved = await client.saveTranscript({
+    id: 'pair', title: 'Pair', source: 'rss', text: 'Bonjour',
+  }, {
+    beforeWrite: async record => { published.push(record); },
+  });
+  assert.deepEqual(published, [saved]);
+  assert.equal(saved.revision, record(saved).digest);
+  assert.equal((await client.getTranscript('pair')).revision, saved.revision);
+
+  // A throw aborts the save before anything is archived or written.
+  await assert.rejects(client.saveTranscript({
+    id: 'untouched', title: 'Untouched', source: 'rss', text: 'x',
+  }, {
+    beforeWrite: async () => { throw new Error('pairing failed'); },
+  }), /pairing failed/);
+  assert.equal(await client.getTranscript('untouched'), null);
+
+  // The old call style is unchanged, and listings expose the revision.
+  const legacy = await client.saveTranscript({
+    id: 'legacy-audio', title: 'Legacy', source: 'rss', text: 'y',
+  });
+  const listed = (await client.listCurrentTranscripts())
+    .find(item => item.id === 'legacy-audio');
+  assert.deepEqual(listed, {
+    id: 'legacy-audio',
+    title: 'Legacy',
+    source: 'rss',
+    text: 'y',
+    savedAt: legacy.savedAt,
+    revision: legacy.revision,
+  });
+
+  await assert.rejects(
+    client.saveTranscript({ id: 'bad', text: 'z' }, { beforeWrite: 'no' }),
+    /beforeWrite/,
+  );
 });

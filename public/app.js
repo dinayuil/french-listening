@@ -147,6 +147,7 @@
       downloadError: "",
       lookups: new Map(),
       lookupTokens: new Map(),
+      audioLookups: new Map(),
       saved: new Map(),
       drafts: new Map(),
       ignoredSaved: new Set(),
@@ -245,6 +246,9 @@
   };
 
   let pendingListeningResume = null;
+  // Set when a source swap happens mid-playback, so the resume seek and the
+  // play call both land on the new source instead of restarting the episode.
+  let resumePlaybackAfterAudioSwap = "";
   let lastPlayback = null;
   let lastPlaybackSavedAt = 0;
   let systemMediaKey = "";
@@ -3567,6 +3571,8 @@
     if (!parsed.cues.length && !parsed.paragraphs.length) return false;
 
     const record = transcriptRecordFor(practice);
+    const sameDesktopRecord =
+      record.desktopId === saved.id && record.desktopRevision === (saved.revision || "");
     cancelTranscriptRecordLoad(record);
     record.status = "ready";
     record.source = "desktop";
@@ -3580,14 +3586,101 @@
     record.desktopSavedAt = saved.savedAt || null;
     record.desktopRevision = saved.revision || "";
     record.translation = saved.translation || null;
-    record.audioUrl = transcriptAudioSourceUrl(saved.audioUrl);
+    const savedAudioUrl = transcriptAudioSourceUrl(saved.audioUrl);
+    if (savedAudioUrl) {
+      // 同一条已配对音频回写时保留标签，界面不会来回跳。
+      const stillPaired = record.audioPaired === true && savedAudioUrl === record.audioUrl;
+      record.audioUrl = savedAudioUrl;
+      record.audioPaired = stillPaired;
+    } else if (!sameDesktopRecord) {
+      // 换了一条字幕：旧的音源不再适用，等配对音频重新查一次。
+      record.audioUrl = "";
+      record.audioPaired = false;
+    }
     record.transcriptUrl = null;
     record.language = parsed.cues.length ? "fr" : "";
     record.error = "";
     record.slow = false;
     state.desktop.saved.set(saved.id, saved);
     syncAudioForActivePractice();
+    void ensurePairedAudioForTranscript(practice);
     return true;
+  }
+
+  /* ------------------------------------------------------------------
+     Subtitle-paired audio (optional)
+     The confirmed text arrives on its own; the paired audio is fetched
+     separately so a missing pair never delays or blocks the transcript.
+     ------------------------------------------------------------------ */
+
+  function transcriptPairAudioApi() {
+    const api = clientTranscriptApi();
+    return api && typeof api.getTranscriptAudio === "function" ? api : null;
+  }
+
+  function pairedAudioRecordFor(practice) {
+    if (!practice || practice.kind !== "audio" || practice.isDemo) return null;
+    if (!practice.key || state.captions[practice.key]) return null;
+    const record = state.transcriptRecords.get(practice.key);
+    if (!record || record.status !== "ready" || record.source !== "desktop") return null;
+    if (!record.desktopId || desktopIdForPractice(practice) !== record.desktopId) return null;
+    if (!record.desktopRevision) return null;
+    return record;
+  }
+
+  function applyPairedTranscriptAudio(record, practice, audioUrl, revision) {
+    if (!record || !practice || record.desktopRevision !== revision) return false;
+    if (state.transcriptRecords.get(practice.key) !== record) return false;
+    const isActive = Boolean(state.active && state.active.key === practice.key);
+    if (isActive && state.captions[practice.key]) return false;
+    record.audioUrl = audioUrl;
+    record.audioPaired = true;
+    if (!isActive) return true;
+    swapAudioSourceKeepingPosition(practice);
+    if (state.view === "today") refreshTranscriptPanel();
+    return true;
+  }
+
+  function ensurePairedAudioForTranscript(practice, options = {}) {
+    const api = transcriptPairAudioApi();
+    if (!api) return Promise.resolve(false);
+    if (!state.active || !practice || state.active.key !== practice.key) {
+      return Promise.resolve(false);
+    }
+    const record = pairedAudioRecordFor(practice);
+    if (!record) return Promise.resolve(false);
+    // 已经有本机可用的音源就保持不动，避免播放被意外重置。
+    if (transcriptAudioSourceUrl(record.audioUrl)) return Promise.resolve(true);
+    const id = record.desktopId;
+    const revision = record.desktopRevision;
+    const known = state.desktop.audioLookups.get(id);
+    if (known && known.revision === revision) {
+      if (known.status === "loading") return known.promise;
+      if (known.status === "missing" && options.force !== true) return Promise.resolve(false);
+    }
+
+    const entry = { revision, status: "loading", promise: null };
+    state.desktop.audioLookups.set(id, entry);
+    entry.promise = (async () => {
+      try {
+        const result = await api.getTranscriptAudio(id, revision);
+        if (state.desktop.audioLookups.get(id) !== entry) return false;
+        const audioUrl = transcriptAudioSourceUrl(result && result.audioUrl);
+        if (!audioUrl) {
+          entry.status = "missing";
+          return false;
+        }
+        const applied = applyPairedTranscriptAudio(record, practice, audioUrl, revision);
+        entry.status = applied ? "ready" : "missing";
+        return applied;
+      } catch (error) {
+        if (state.desktop.audioLookups.get(id) !== entry) return false;
+        entry.status = "missing";
+        console.warn("écoute: paired transcript audio lookup failed", error);
+        return false;
+      }
+    })();
+    return entry.promise;
   }
 
   function ensureDesktopSavedTranscript(practice, options = {}) {
@@ -3605,6 +3698,7 @@
       if (existing) return existing.promise;
       const record = state.transcriptRecords.get(practice.key);
       if (record && record.source === "desktop" && record.desktopId === id) {
+        if (!record.audioUrl) void ensurePairedAudioForTranscript(practice);
         return Promise.resolve(true);
       }
       const cached = desktop.saved.get(id);
@@ -5782,6 +5876,7 @@
     record.desktopRevision = "";
     record.translation = null;
     record.audioUrl = null;
+    record.audioPaired = false;
     record.error = "";
     if (!practice.transcripts || !practice.transcripts.length) {
       record.status = "empty";
@@ -5800,6 +5895,13 @@
     );
   }
 
+  const AUDIO_SYNC_PROFILES = Object.freeze(["off", "opus-24-mono", "opus-32-stereo"]);
+
+  // 旧版本客户端没有这个字段，一律按「不上传音频」处理。
+  function normalizeAudioSyncProfile(value) {
+    return typeof value === "string" && AUDIO_SYNC_PROFILES.includes(value) ? value : "off";
+  }
+
   function sanitizeWebdavSettings(raw) {
     if (!raw || typeof raw !== "object") return null;
     return {
@@ -5807,7 +5909,25 @@
       username: typeof raw.username === "string" ? raw.username.trim().slice(0, 200) : "",
       hasPassword: raw.hasPassword === true,
       enabled: raw.enabled === true,
+      audioSyncProfile: normalizeAudioSyncProfile(raw.audioSyncProfile),
     };
+  }
+
+  function populateAudioSyncProfile(profile) {
+    if (!dom.webdavAudioList) return;
+    const value = normalizeAudioSyncProfile(profile);
+    for (const input of dom.webdavAudioList.querySelectorAll("[data-webdav-audio-radio]")) {
+      const selected = input.value === value;
+      input.checked = selected;
+      const item = input.closest("[data-webdav-audio-item]");
+      if (item) item.classList.toggle("is-selected", selected);
+    }
+  }
+
+  function readAudioSyncProfile() {
+    if (!dom.webdavAudioList) return "off";
+    const checked = dom.webdavAudioList.querySelector("[data-webdav-audio-radio]:checked");
+    return normalizeAudioSyncProfile(checked ? checked.value : "");
   }
 
   function populateWebdavForm(settings) {
@@ -5820,6 +5940,7 @@
     dom.webdavPassword.placeholder =
       settings && settings.hasPassword ? "已保存密码，留空保持不变" : "WebDAV 密码";
     dom.webdavEnabled.checked = Boolean(settings && settings.enabled);
+    populateAudioSyncProfile(settings && settings.audioSyncProfile);
   }
 
   function webdavStatusLine() {
@@ -5827,7 +5948,8 @@
     if (webdav.error) return `WebDAV：${truncateText(webdav.error, 68)}`;
     if (webdav.lastSync) {
       const counts = `字幕：上传 ${webdav.lastSync.uploaded} 条 · 下载 ${webdav.lastSync.downloaded} 条 · 冲突 ${webdav.lastSync.conflicts} 条（含收听历史）`;
-      return `最近同步：${counts}（${formatShortDate(webdav.lastSync.at)}）`;
+      const audio = webdav.lastSync.audioWarning ? " · 音频未传完" : "";
+      return `最近同步：${counts}${audio}（${formatShortDate(webdav.lastSync.at)}）`;
     }
     return webdav.status || "同步确认的字幕、打卡记录、RSS 订阅和收听历史。";
   }
@@ -5847,6 +5969,11 @@
     const busy = Boolean(webdav.busy);
     for (const button of [dom.webdavSave, dom.webdavTest, dom.webdavSync]) {
       if (button) button.disabled = busy || webdav.loading;
+    }
+    if (dom.webdavAudioList) {
+      for (const input of dom.webdavAudioList.querySelectorAll("[data-webdav-audio-radio]")) {
+        input.disabled = busy || webdav.loading;
+      }
     }
     const summary = dom.webdavSummary;
     if (summary) summary.textContent = webdavStatusLine();
@@ -5900,6 +6027,7 @@
       username: dom.webdavUsername ? dom.webdavUsername.value.trim() : "",
       password: dom.webdavPassword ? dom.webdavPassword.value : "",
       enabled: Boolean(dom.webdavEnabled && dom.webdavEnabled.checked),
+      audioSyncProfile: readAudioSyncProfile(),
     };
   }
 
@@ -5940,6 +6068,10 @@
       enabled: values.enabled,
     };
     if (values.password) payload.password = values.password;
+    // 音频压缩方式是 Windows 端的能力，安卓和浏览器不写这个字段，保持旧接口。
+    if (!isAndroidClient() && dom.webdavAudioList) {
+      payload.audioSyncProfile = values.audioSyncProfile;
+    }
 
     try {
       const raw = await api.setWebdavSettings(payload);
@@ -5948,6 +6080,7 @@
         username: values.username,
         hasPassword: Boolean(values.password) || Boolean(webdav.settings?.hasPassword),
         enabled: values.enabled,
+        audioSyncProfile: values.audioSyncProfile,
       };
       webdav.settings = settings;
       webdav.loaded = true;
@@ -6028,14 +6161,19 @@
     try {
       const sentActivity = buildWebdavActivity();
       const result = await api.syncWebdav(sentActivity);
-      const { conflicts } = applyWebdavSyncResult(result, "同步完成", sentActivity);
+      const { conflicts, audioWarning } = applyWebdavSyncResult(result, "同步完成", sentActivity);
       setWebdavFeedback(
         `${webdav.status} 当前播放没有切换。`,
-        conflicts ? "warning" : "success",
+        conflicts || audioWarning ? "warning" : "success",
       );
       const active = state.active;
       if (active && !state.captions[active.key] && !desktopDraftFor(active)) {
-        void ensureDesktopSavedTranscript(active, { force: true });
+        void ensureDesktopSavedTranscript(active, { force: true }).then(() => {
+          // 手动同步也是一次重试：之前没取到的配对音频再问一次。
+          void ensurePairedAudioForTranscript(active, { force: true });
+        });
+      } else if (active) {
+        void ensurePairedAudioForTranscript(active, { force: true });
       }
       refreshDesktopSurfaces();
     } catch (error) {
@@ -6054,6 +6192,11 @@
     const uploaded = Math.max(0, Number(result && result.uploaded) || 0);
     const downloaded = Math.max(0, Number(result && result.downloaded) || 0);
     const conflicts = Math.max(0, Number(result && result.conflicts) || 0);
+    // 音频上传和字幕、收听历史是分开的：音频失败不该让整次同步看起来失败。
+    const audioWarning = updateScalar(
+      result && typeof result.audioSyncWarning === "string" ? result.audioSyncWarning : "",
+      120,
+    );
     applyActivitySyncResult(result && result.activity, sentActivity);
     applyListeningHistorySyncResult(
       result && result.activity ? result.activity.listeningHistory : undefined,
@@ -6069,10 +6212,13 @@
       uploaded,
       downloaded,
       conflicts,
+      audioWarning,
     };
-    webdav.status = `${prefix}：字幕 上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条；收听历史已一起同步。`;
+    webdav.status = `${prefix}：字幕 上传 ${uploaded} 条，下载 ${downloaded} 条，冲突 ${conflicts} 条；收听历史已一起同步。${
+      audioWarning ? `音频没有全部上传：${audioWarning}` : ""
+    }`;
     webdav.error = "";
-    return { uploaded, downloaded, conflicts };
+    return { uploaded, downloaded, conflicts, audioWarning };
   }
 
   function clearHistorySyncTimer() {
@@ -6165,8 +6311,12 @@
       const counts = applyWebdavSyncResult(result, "已自动同步", sentActivity);
       setWebdavFeedback(
         `${webdav.status}${counts.conflicts ? " 有冲突时可在下次手动同步复查。" : ""}`,
-        counts.conflicts ? "warning" : "success",
+        counts.conflicts || counts.audioWarning ? "warning" : "success",
       );
+      if (counts.downloaded > 0) {
+        // 别的设备可能刚上传了配对音频，顺手再确认一次。
+        void ensurePairedAudioForTranscript(state.active);
+      }
       refreshDesktopSurfaces();
     } catch (error) {
       webdav.error = desktopErrorText(error, "WebDAV 同步没有完成。");
@@ -6772,6 +6922,8 @@
 
   function configurePlatformChrome() {
     document.documentElement.dataset.platform = state.platform;
+    // 音频压缩只在 Windows 上传时才有意义，安卓和浏览器不显示这个选项。
+    if (dom.webdavAudioField) dom.webdavAudioField.hidden = state.platform !== PLATFORM.desktop;
     if (!isAndroidClient()) return;
 
     const settingsDialog = dom.desktopSettingsDialog;
@@ -7250,6 +7402,7 @@
     record.slow = false;
     record.transcriptUrl = null;
     record.audioUrl = null;
+    record.audioPaired = false;
     record.translation = null;
     record.desktopRevision = "";
     syncAudioForActivePractice();
@@ -7332,6 +7485,7 @@
     record.transcriptUrl = candidate.url;
     record.language = candidate.language || "";
     record.audioUrl = null;
+    record.audioPaired = false;
     record.translation = null;
     record.desktopRevision = "";
     record.controller = new AbortController();
@@ -7428,6 +7582,7 @@
     record.cues = [];
     record.paragraphs = [];
     record.audioUrl = null;
+    record.audioPaired = false;
     record.translation = null;
     record.desktopRevision = "";
     const imported = state.captions[practice.key];
@@ -7669,6 +7824,7 @@
   }
 
   function pauseAudio() {
+    resumePlaybackAfterAudioSwap = "";
     if (audio && !audio.paused) {
       try {
         audio.pause();
@@ -7697,6 +7853,7 @@
       record.source === "desktop" &&
       !state.captions[practice.key]
     ) {
+      // 已核对的同步音频优先于普通 RSS 下载，避免又播回带广告的原始音频。
       const savedAudio = transcriptAudioSourceUrl(record.audioUrl);
       if (savedAudio) return savedAudio;
     }
@@ -7719,6 +7876,7 @@
       clearSystemMedia();
       resetListeningSession(practice);
       pauseAudio();
+      resumePlaybackAfterAudioSwap = "";
       clearAudioSlowTimer();
       audio.dataset.practiceKey = practice.key;
       audioState.key = practice.key;
@@ -7767,6 +7925,26 @@
     } catch {
       setAudioStatus("音频加载失败，请稍后重试。", "error");
     }
+  }
+
+  // 播放中直接换音源会让节目从头开始，所以沿用已有的续播管线：先记住位置，
+  // 等新音源的元数据到了再跳回去；之前在播放的话接着播。
+  function swapAudioSourceKeepingPosition(practice) {
+    if (!audio || !audioMatchesActive()) {
+      syncAudioForActivePractice();
+      return;
+    }
+    const nextSource = activeAudioSourceUrl(practice);
+    const currentSource = audio.getAttribute("src") || "";
+    if (!nextSource || nextSource === currentSource) {
+      syncAudioForActivePractice();
+      return;
+    }
+    const position = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const wasPlaying = !audio.paused && !audio.ended;
+    if (position > 0.25) pendingListeningResume = { key: practice.key, position };
+    syncAudioForActivePractice();
+    if (wasPlaying) resumePlaybackAfterAudioSwap = practice.key;
   }
 
   function clearAudioSlowTimer() {
@@ -7923,6 +8101,10 @@
     if (!audioMatchesActive()) return;
     clearAudioSlowTimer();
     applyPendingListeningResume();
+    if (resumePlaybackAfterAudioSwap === state.active.key) {
+      resumePlaybackAfterAudioSwap = "";
+      if (audio.paused) playAudio();
+    }
     if (audioState.statusKind !== "error" && !audio.paused) {
       setAudioStatus("");
     } else if (audioState.statusKind !== "error") {
@@ -8316,6 +8498,7 @@
     });
     audio.addEventListener("error", () => {
       if (!audioMatchesActive()) return;
+      resumePlaybackAfterAudioSwap = "";
       clearSystemMedia();
       clearAudioSlowTimer();
       setAudioStatus(describeAudioError(), "error");
@@ -9794,9 +9977,11 @@
         h("span", {
           class: "desktop-note-tag",
           text: matchedAudio
-            ? isAndroidClient()
-              ? "音频已匹配"
-              : "本机音频已匹配"
+            ? record.audioPaired
+              ? "同步音频已匹配"
+              : isAndroidClient()
+                ? "音频已匹配"
+                : "本机音频已匹配"
             : unverifiedAudio
               ? "音频未核对"
               : "已保存",
@@ -12982,6 +13167,10 @@
       selectDesktopModel(target.value);
       return;
     }
+    if (target.matches("[data-webdav-audio-radio]")) {
+      populateAudioSyncProfile(target.value);
+      return;
+    }
     if (target.matches("[data-translation-model-radio]")) {
       selectTranslationModel(target.value);
     }
@@ -13462,6 +13651,8 @@
       webdavFeedback: document.getElementById("desktop-webdav-feedback"),
       webdavSummary: document.getElementById("desktop-webdav-summary"),
       webdavPasswordNote: document.getElementById("desktop-webdav-password-note"),
+      webdavAudioField: document.getElementById("desktop-webdav-audio-field"),
+      webdavAudioList: document.getElementById("desktop-webdav-audio-list"),
       desktopPreviewDialog: document.getElementById("desktop-preview-dialog"),
       previewTitle: document.getElementById("desktop-preview-title"),
       previewMeta: document.getElementById("desktop-preview-meta"),

@@ -34,6 +34,7 @@ import { createTranscriptLibrary } from '../desktop/library.mjs';
 import { translationParagraphs } from '../desktop/translation.mjs';
 import { createPodcastDownloads } from '../lib/downloads.mjs';
 import { downloadPodcastAudio } from '../lib/podcasts.mjs';
+import { createTranscriptAudio } from '../lib/transcript-audio.mjs';
 import { ANDROID_ABIS, createUpdateService, normalizeAppInfo } from '../lib/updates.mjs';
 import { createListeningServer } from '../server.mjs';
 
@@ -212,8 +213,9 @@ export function createAndroidHost({
   const safeStorage = createAndroidSafeStorage(Buffer.from(key, 'hex'));
   const library = createTranscriptLibrary({ dataDir, safeStorage });
   const episodeAudio = createEpisodeAudioCache({ dataDir, downloadAudio: downloadPodcastAudio });
+  const transcriptAudio = createTranscriptAudio({ dataDir, library, episodeAudio });
   const downloadsService = downloadsOverride
-    ?? createPodcastDownloads({ dataDir, episodeAudio, library });
+    ?? createPodcastDownloads({ dataDir, episodeAudio, library, pairedAudio: transcriptAudio.getLocalAudio });
 
   const appInfo = normalizeAppInfo(appInfoOverride ?? {});
   const updateFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
@@ -230,23 +232,17 @@ export function createAndroidHost({
       check: async () => ({ current: { ...appInfo }, latest: null, updateAvailable: false }),
     };
 
-  // Linux/Android has no paired transcript audio snapshot; an exact retained
-  // match is a bonus capability, never a shared-record requirement.
-  async function matchedTranscript(id) {
-    const record = await library.getTranscript(id);
-    if (!record) return null;
-    const audioUrl = await episodeAudio.forTranscript({ id: record.id, text: record.text });
-    return audioUrl ? { ...record, audioUrl } : record;
-  }
-
   const methods = new Map([
-    ['getTranscript', id => matchedTranscript(id)],
+    ['getTranscript', async id => transcriptAudio.withLocalAudio(await library.getTranscript(id))],
+    ['getTranscriptAudio', transcriptAudio.getAudio],
     ['saveTranscript', record => library.saveTranscript(record)],
-    ['updateTranscript', record => library.updateTranscript(record)],
+    ['updateTranscript', async record => transcriptAudio.withLocalAudio(await library.updateTranscript(record, {
+      beforeWrite: transcriptAudio.inherit,
+    }))],
     ['getWebdavSettings', () => library.getWebdavSettings()],
     ['setWebdavSettings', settings => library.setWebdavSettings(settings)],
     ['testWebdav', () => library.testWebdav()],
-    ['syncWebdav', activity => library.syncTranscripts(activity)],
+    ['syncWebdav', transcriptAudio.syncWebdav],
     // Pure grouping for the manual Chinese editor; no model is loaded.
     ['translationParagraphs', input => translationParagraphs(input)],
     ['listDownloadedPodcasts', () => downloadsService.list()],
@@ -460,6 +456,7 @@ export function createAndroidHost({
   });
 
   async function close() {
+    transcriptAudio.close();
     await new Promise((resolve) => {
       if (!server.listening) {
         resolve();

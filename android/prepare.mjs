@@ -58,6 +58,7 @@ export const REQUIRED_APP_FILES = Object.freeze([
   'mobile/bridge.js',
   'lib/podcasts.mjs',
   'lib/downloads.mjs',
+  'lib/transcript-audio.mjs',
   'lib/updates.mjs',
   'desktop/library.mjs',
   'desktop/translation.mjs',

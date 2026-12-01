@@ -75,6 +75,7 @@
 
   const api = Object.freeze({
     getTranscript: (id) => rpc("getTranscript", id),
+    getTranscriptAudio: (id, revision) => rpc("getTranscriptAudio", { id, revision }),
     saveTranscript: (record) => rpc("saveTranscript", record),
     updateTranscript: (record) => rpc("updateTranscript", record),
     getWebdavSettings: () => rpc("getWebdavSettings"),

@@ -5618,6 +5618,18 @@ html[data-platform="android"] .mobile-header {
   font-weight: 400;
 }
 
+.webdav-audio {
+  margin-top: 18px;
+}
+
+.webdav-audio__label {
+  display: block;
+  color: var(--ink-soft);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
 .webdav-actions {
   display: flex;
   flex-wrap: wrap;
