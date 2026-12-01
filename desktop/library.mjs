@@ -16,6 +16,7 @@
  *   french-listening/subscriptions/<batch-digest>.json
  *   french-listening/listening-history/<batch-digest>.json
  *   french-listening/transcript-audio/<revision>.json      audio manifest (sidecar)
+ *   french-listening/audio-deletions/<sha256(id)>.json     deleted-episode marker
  *   french-listening/audio/<sha256>.ogg                    immutable audio blob
  *
  * The `french-listening/` application collection and each applicable subcollection are
@@ -100,6 +101,32 @@
  * Transport failures are thrown to the caller, which reports them separately
  * from the subtitle sync. An optional `AbortSignal` cancels an audio transfer
  * before quit; cancelling never writes a manifest or leaves a partial file.
+ *
+ * Deleting an episode's cloud audio never touches its text, revision archive or
+ * activity. It first writes a stable marker `audio-deletions/<sha256(id)>.json`
+ * (when an episode id is supplied) so a device that has not heard of every
+ * revision still suppresses automatic reupload. Each known revision then
+ * becomes a tombstone in its existing `transcript-audio/<revision>.json` slot:
+ * `{v, revision, deleted, sha256}` — deliberately an invalid manifest for
+ * 0.2.4 readers, which therefore see no audio, while its name still appears in
+ * the folder listing that older publishers skip. The tombstone keeps the
+ * deleted blob's SHA-256 (all zeroes when no blob was known), so a retry can
+ * still reclaim it. Blobs are deleted only after every tombstone write that
+ * succeeded, and only when a fresh scan of all live manifests proves no other
+ * revision (including another episode) references the same content-addressed
+ * bytes. Marker and tombstone writes are idempotent; a partial failure leaves
+ * earlier marks in place and reports which revisions need a retry.
+ *
+ * WebDAV offers no atomic mark-and-delete, so reclamation is bounded best
+ * effort: a manifest created after the final reference scan can still point at
+ * bytes deleted by this cleanup. Upgraded clients avoid that race through the
+ * episode marker (automatic publishing and playback consult it), and 0.2.4 is
+ * blocked for every revision it already knows because the tombstone still
+ * occupies that immutable name. A new revision published by an old client
+ * cannot see the marker; episode-wide suppression therefore belongs to the
+ * upgraded parent. A failed reference scan, blob DELETE or unsupported DELETE
+ * sets `reclaimError`; a blob retained because another live manifest shares it
+ * does not, so the UI never claims freed space without proof.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -167,6 +194,7 @@ const REQUEST_TIMEOUT_MS = 30000;
 // category cannot change another's protocol. 128 MiB covers a four-hour episode
 // at the highest offered profile (32 kbps stereo is about 14 MiB an hour).
 const AUDIO_MANIFEST_FOLDER = 'transcript-audio/';
+const AUDIO_DELETION_FOLDER = 'audio-deletions/';
 const AUDIO_BLOB_FOLDER = 'audio/';
 const AUDIO_BLOB_EXT = '.ogg';
 const AUDIO_MIME = 'audio/ogg';
@@ -180,6 +208,11 @@ const MAX_AUDIO_PATH_BYTES = 32768;
 const AUDIO_HASH_CHUNK_BYTES = 64 * 1024;
 const AUDIO_BLOB_TIMEOUT_MS = 5 * 60 * 1000;
 const AUDIO_PROBE_TIMEOUT_MS = 30000;
+const AUDIO_RECLAIM_CONCURRENCY = 6;
+const AUDIO_RECLAIM_PASSES = 2;
+// A tombstone written for a revision that never had a manifest carries this
+// sentinel instead of a blob hash; it is never used as a delete candidate.
+const NO_AUDIO_SHA256 = '0'.repeat(64);
 const MAX_REDIRECTS = 3;
 const DIGEST_NAME = /^([0-9a-f]{64})\.json$/;
 const LOCAL_HASH = /^([0-9a-f]{64})\.json$/;
@@ -1074,6 +1107,72 @@ function publicAudioManifest(manifest) {
   };
 }
 
+// A tombstone reuses the immutable manifest's name but must never parse as a
+// manifest: the extra `deleted` field makes every 0.2.4 reader discard it and
+// report no audio for that revision. `sha256` remembers the suppressed blob so
+// a repeated deletion can still reclaim bytes after a partial cleanup.
+function canonicalAudioTombstone(input, revision) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw audioManifestError('The audio tombstone must be an object.');
+  }
+  for (const key of Object.keys(input)) {
+    if (!['v', 'revision', 'deleted', 'sha256'].includes(key)) {
+      throw audioManifestError(`The audio tombstone has an unknown field: ${key}.`);
+    }
+  }
+  if (input.v !== AUDIO_MANIFEST_VERSION) {
+    throw audioManifestError('Unsupported audio tombstone version.');
+  }
+  if (input.revision !== revision) {
+    throw audioManifestError('The audio tombstone does not belong to this revision.');
+  }
+  if (input.deleted !== true) throw audioManifestError('The audio tombstone is not marked deleted.');
+  if (typeof input.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(input.sha256)) {
+    throw audioManifestError('The audio tombstone has an invalid SHA-256.');
+  }
+  return { revision, deleted: true, sha256: input.sha256 };
+}
+
+function serializeAudioTombstone(tombstone) {
+  return JSON.stringify({
+    v: AUDIO_MANIFEST_VERSION,
+    revision: tombstone.revision,
+    deleted: true,
+    sha256: tombstone.sha256,
+  });
+}
+
+function serializeAudioEpisodeDeletion(episodeHash) {
+  return JSON.stringify({
+    v: AUDIO_MANIFEST_VERSION,
+    episode: episodeHash,
+    deleted: true,
+  });
+}
+
+// A sidecar slot may hold a live manifest, a tombstone or damaged bytes. The
+// manifest parser runs first because a tombstone always fails its field check.
+function parseAudioSidecar(raw, revision) {
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  try {
+    const manifest = canonicalAudioManifest(data, { requireRevision: true });
+    if (manifest.revision === revision) return { kind: 'manifest', sha256: manifest.sha256, manifest };
+  } catch {
+    // Not a manifest; it may still be a tombstone.
+  }
+  try {
+    const tombstone = canonicalAudioTombstone(data, revision);
+    return { kind: 'tombstone', sha256: tombstone.sha256, tombstone };
+  } catch {
+    return null;
+  }
+}
+
 function audioCancelledError() {
   const error = new Error('The WebDAV audio transfer was cancelled.');
   error.name = 'AbortError';
@@ -1742,14 +1841,14 @@ async function putRecord(folderUrl, origin, auth, record) {
   );
 }
 
-async function getContent(folderUrl, origin, auth, digest, size, budget, limit, strict = false) {
+async function getContent(folderUrl, origin, auth, digest, size, budget, limit, strict = false, signal) {
   if (size > limit) return null;
   if (budget.remaining <= 0) {
     if (strict) throw activityHistoryError();
     return null;
   }
   const target = new URL(`${digest}.json`, folderUrl);
-  const response = await davFetch(origin, target, { method: 'GET', auth });
+  const response = await davFetch(origin, target, { method: 'GET', auth, signal });
   if (response.status === 404) {
     await discard(response);
     return null;
@@ -1778,8 +1877,10 @@ async function getContent(folderUrl, origin, auth, digest, size, budget, limit, 
   return buffer;
 }
 
-async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget) {
-  const buffer = await getContent(folderUrl, origin, auth, digest, size, budget, MAX_RECORD_BYTES);
+async function getRemoteRecord(folderUrl, origin, auth, digest, size, budget, signal) {
+  const buffer = await getContent(
+    folderUrl, origin, auth, digest, size, budget, MAX_RECORD_BYTES, false, signal,
+  );
   if (!buffer) return null;
   try {
     const record = parseRecord(buffer.toString('utf8'));
@@ -2020,6 +2121,26 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
 
   async function listCurrentTranscripts() {
     return readCurrentTranscripts(root);
+  }
+
+  // Current plus every retained archive revision, optionally for one episode.
+  // Audio inventory uses this to group cloud sidecars that belong to text this
+  // device already holds; it never touches the network or the remote archive.
+  async function listTranscriptRevisions(id) {
+    const wanted = id === undefined ? null : validateId(id);
+    const byId = await loadLocalRevisions(root);
+    const records = [];
+    for (const [recordId, revisions] of byId) {
+      if (wanted !== null && recordId !== wanted) continue;
+      for (const record of revisions.values()) records.push(publicRecord(record));
+    }
+    records.sort((a, b) => {
+      if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+      const time = Date.parse(b.savedAt) - Date.parse(a.savedAt);
+      if (time !== 0) return time;
+      return a.revision < b.revision ? 1 : a.revision > b.revision ? -1 : 0;
+    });
+    return records;
   }
 
   async function getWebdavSettings() {
@@ -2336,12 +2457,16 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       auth,
       origin,
       appUrl,
+      transcriptUrl: new URL(TRANSCRIPTS_FOLDER, appUrl),
       manifestUrl: new URL(AUDIO_MANIFEST_FOLDER, appUrl),
+      deletionUrl: new URL(AUDIO_DELETION_FOLDER, appUrl),
       blobUrl: new URL(AUDIO_BLOB_FOLDER, appUrl),
     };
   }
 
-  async function readAudioManifestAt(scope, revision, signal) {
+  // Reads the exact bytes of one manifest/tombstone slot. Null is a missing
+  // slot; any other transport failure is thrown so a deletion never guesses.
+  async function readAudioSidecarAt(scope, revision, signal) {
     const target = new URL(`${revision}.json`, scope.manifestUrl);
     const response = await davFetch(scope.origin, target, {
       method: 'GET', auth: scope.auth, signal,
@@ -2360,11 +2485,18 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       buffer = await readLimited(response, MAX_AUDIO_MANIFEST_BYTES);
     } catch (error) {
       if (error.code === 'ERR_REMOTE_TOO_LARGE') {
-        throw new Error('The WebDAV audio manifest is too large.');
+        const tooLarge = new Error('The WebDAV audio manifest is too large.');
+        tooLarge.code = 'ERR_AUDIO_SIDECAR_TOO_LARGE';
+        throw tooLarge;
       }
       throw error;
     }
-    return parseAudioManifest(buffer.toString('utf8'), revision);
+    return buffer.toString('utf8');
+  }
+
+  async function readAudioManifestAt(scope, revision, signal) {
+    const raw = await readAudioSidecarAt(scope, revision, signal);
+    return raw === null ? null : parseAudioManifest(raw, revision);
   }
 
   // The manifest name is the immutable transcript revision, so the PUT is
@@ -2422,6 +2554,74 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       signal,
     );
     return listing ? new Set(listing.keys()) : new Set();
+  }
+
+  // One slot, resolved as exactly one of: live manifest (`deleted: false`),
+  // deletion tombstone (`deleted: true`), or nothing/damaged. The historical
+  // getTranscriptAudioManifest keeps returning null for tombstones.
+  async function getTranscriptAudioRecord(revision, options) {
+    const target = validateAudioRevision(revision);
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) return null;
+    const raw = await readAudioSidecarAt(scope, target, signal);
+    if (raw === null) return null;
+    const parsed = parseAudioSidecar(raw, target);
+    if (!parsed) return null;
+    if (parsed.kind === 'tombstone') return { ...parsed.tombstone };
+    return { ...publicAudioManifest(parsed.manifest), deleted: false };
+  }
+
+  // Read-only fallback for a device that has not synced the transcript text
+  // yet. The revision is the immutable remote file name, so no folder listing
+  // or write is needed; a missing or damaged record is simply null.
+  async function getRemoteTranscriptRevision(revision, options) {
+    const target = validateAudioRevision(revision);
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) return null;
+    const record = await getRemoteRecord(
+      scope.transcriptUrl,
+      scope.origin,
+      scope.auth,
+      target,
+      MAX_RECORD_BYTES,
+      { remaining: MAX_RECORD_BYTES },
+      signal,
+    );
+    return record ? publicRecord(record) : null;
+  }
+
+  // Stable episode markers in their own folder. The file name is the only
+  // authoritative value; the body is a small, deterministic audit record.
+  async function listDeletedAudioEpisodes(options) {
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) return new Set();
+    const listing = await collectionListing(
+      scope.deletionUrl,
+      scope.origin,
+      scope.auth,
+      'The WebDAV audio deletion folder contains too many episodes.',
+      signal,
+    );
+    return listing ? new Set(listing.keys()) : new Set();
+  }
+
+  async function isTranscriptAudioDeleted(id, options) {
+    const episodeHash = sha256(validateId(id));
+    const { signal } = audioOptions(options);
+    const scope = await audioScope();
+    if (!scope) return false;
+    const target = new URL(`${episodeHash}.json`, scope.deletionUrl);
+    const response = await davFetch(scope.origin, target, {
+      method: 'GET', auth: scope.auth, signal,
+    });
+    const status = response.status;
+    await discard(response);
+    if (status === 404) return false;
+    if (status === 200 || status === 204) return true;
+    throw statusError('GET', status);
   }
 
   // Null means: not configured, no manifest, or a damaged manifest that must be
@@ -2576,19 +2776,277 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     };
   }
 
+  // A stable per-episode marker in its own folder. It is written before any
+  // revision tombstone, so even a device that only knows some revisions stops
+  // publishing audio for the episode. An existing marker (412) is success.
+  async function commitAudioEpisodeDeletion(scope, episodeHash, signal) {
+    const target = new URL(`${episodeHash}.json`, scope.deletionUrl);
+    const response = await davFetch(scope.origin, target, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'If-None-Match': '*',
+      },
+      body: serializeAudioEpisodeDeletion(episodeHash),
+      auth: scope.auth,
+      signal,
+    });
+    const status = response.status;
+    await discard(response);
+    if (status === 200 || status === 201 || status === 204) return true;
+    if (status === 412) return false;
+    throw statusError('PUT', status);
+  }
+
+  // Replaces a live manifest (or a missing/damaged slot) with the tombstone.
+  // The name is deliberately reused, so old readers already skip this revision
+  // and cannot publish audio here again without seeing an invalid manifest.
+  async function commitAudioTombstone(scope, tombstone, signal) {
+    const target = new URL(`${tombstone.revision}.json`, scope.manifestUrl);
+    const response = await davFetch(scope.origin, target, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: serializeAudioTombstone(tombstone),
+      auth: scope.auth,
+      signal,
+    });
+    const status = response.status;
+    await discard(response);
+    if (status === 200 || status === 201 || status === 204) return;
+    throw statusError('PUT', status);
+  }
+
+  // Reads every live manifest that can still reference a candidate blob. Any
+  // transport failure aborts the whole cleanup instead of risking shared bytes;
+  // tombstones and damaged sidecars never count as references. A second listing
+  // catches manifests created while the first scan was running.
+  async function scanAudioBlobReferences(scope, candidates, skip, signal) {
+    const live = new Set();
+    const seen = new Set();
+    const addNames = listing => {
+      if (!listing) return [];
+      const names = [];
+      for (const name of listing.keys()) {
+        if (skip.has(name) || seen.has(name)) continue;
+        seen.add(name);
+        names.push(name);
+      }
+      return names;
+    };
+    let listing = await collectionListing(
+      scope.manifestUrl,
+      scope.origin,
+      scope.auth,
+      'The WebDAV audio manifest folder contains too many revisions.',
+      signal,
+    );
+    let names = addNames(listing);
+    for (let pass = 0; pass < AUDIO_RECLAIM_PASSES; pass += 1) {
+      for (let offset = 0;
+        offset < names.length && live.size < candidates.size;
+        offset += AUDIO_RECLAIM_CONCURRENCY) {
+        if (signal?.aborted) throw audioCancelledError();
+        let failure = null;
+        const batch = names.slice(offset, offset + AUDIO_RECLAIM_CONCURRENCY);
+        await Promise.all(batch.map(async name => {
+          try {
+            const raw = await readAudioSidecarAt(scope, name, signal);
+            if (raw === null) return;
+            const parsed = parseAudioSidecar(raw, name);
+            if (parsed?.kind === 'manifest' && candidates.has(parsed.sha256)) {
+              live.add(parsed.sha256);
+            }
+          } catch (error) {
+            if (error.code === 'ABORT_ERR') throw error;
+            failure ??= error;
+          }
+        }));
+        if (failure) throw failure;
+      }
+      if (live.size >= candidates.size || pass + 1 >= AUDIO_RECLAIM_PASSES) break;
+      listing = await collectionListing(
+        scope.manifestUrl,
+        scope.origin,
+        scope.auth,
+        'The WebDAV audio manifest folder contains too many revisions.',
+        signal,
+      );
+      names = addNames(listing);
+      if (!names.length) break;
+    }
+    return live;
+  }
+
+  // A failure here leaves bytes behind, never a tombstone without its mark or
+  // a live manifest without its blob. Shared hashes that stay referenced are
+  // legitimate retention and are not errors; a rejected DELETE or an
+  // incomplete reference scan is reported through `error` so the caller never
+  // claims space was freed.
+  async function reclaimAudioBlobs(scope, candidates, skip, signal) {
+    const live = await scanAudioBlobReferences(scope, candidates, skip, signal);
+    const reclaimed = [];
+    const errors = new Set();
+    for (const digest of candidates) {
+      if (live.has(digest)) continue;
+      try {
+        const target = new URL(`${digest}${AUDIO_BLOB_EXT}`, scope.blobUrl);
+        const response = await davFetch(scope.origin, target, {
+          method: 'DELETE', auth: scope.auth, signal,
+        });
+        const status = response.status;
+        await discard(response);
+        if (status === 200 || status === 202 || status === 204) {
+          reclaimed.push(digest);
+        } else if (status !== 404) {
+          errors.add(statusError('DELETE', status).message);
+        }
+      } catch (error) {
+        if (error.code === 'ABORT_ERR' || signal?.aborted) throw audioCancelledError();
+        errors.add(error.message);
+      }
+    }
+    return { reclaimed, error: errors.size ? [...errors].join(' ') : undefined };
+  }
+
+  // Deleting cloud audio is a metadata-only operation: transcript records,
+  // archives and activity are never touched. `expectedSettings` binds the call
+  // to the account whose inventory the user acted on, so a settings change
+  // between listing and deletion cannot delete on another server.
+  async function deleteTranscriptAudio(revisions, options) {
+    if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) {
+      throw new TypeError('deleteTranscriptAudio options must be an object.');
+    }
+    const { signal } = audioOptions(options);
+    const episodeId = options?.episodeId === undefined ? undefined : validateId(options.episodeId);
+    let expectedSettings;
+    if (options?.expectedSettings !== undefined) {
+      const expected = options.expectedSettings;
+      if (!expected || typeof expected !== 'object' || Array.isArray(expected)) {
+        throw new TypeError('expectedSettings must be an object.');
+      }
+      expectedSettings = {
+        url: normalizeCollectionUrl(expected.url),
+        username: assertString(expected.username, 'Expected WebDAV username', 1024),
+      };
+    }
+    const list = revisions instanceof Set ? [...revisions] : revisions;
+    if (!Array.isArray(list)) {
+      throw new TypeError('deleteTranscriptAudio expects an array of revisions.');
+    }
+    const targets = [];
+    const unique = new Set();
+    for (const value of list) {
+      const revision = validateAudioRevision(value);
+      if (unique.has(revision)) continue;
+      unique.add(revision);
+      targets.push(revision);
+    }
+
+    const scope = await audioScope();
+    if (!scope) throw new Error('WebDAV is not configured.');
+    if (expectedSettings &&
+        (scope.settings.url !== expectedSettings.url ||
+         scope.settings.username !== expectedSettings.username)) {
+      throw new Error('WebDAV settings changed since the audio inventory was loaded; refresh and try again.');
+    }
+
+    const result = {
+      episode: episodeId === undefined ? null : sha256(episodeId),
+      deleted: [],
+      alreadyDeleted: [],
+      failed: [],
+      reclaimed: [],
+    };
+    if (result.episode !== null) {
+      await ensureCollection(scope.appUrl, scope.origin, scope.auth, signal);
+      await ensureCollection(scope.deletionUrl, scope.origin, scope.auth, signal);
+      await commitAudioEpisodeDeletion(scope, result.episode, signal);
+    }
+    if (!targets.length) return result;
+
+    if (result.episode === null) {
+      await ensureCollection(scope.appUrl, scope.origin, scope.auth, signal);
+    }
+    await ensureCollection(scope.manifestUrl, scope.origin, scope.auth, signal);
+
+    // Mark every revision first, collecting each suppressed blob. A revision
+    // that never had a manifest still gets a timestamp-free sentinel tombstone,
+    // which keeps older publishers from recreating that exact slot.
+    const candidates = new Set();
+    for (const revision of targets) {
+      if (signal?.aborted) throw audioCancelledError();
+      let existing = null;
+      try {
+        const raw = await readAudioSidecarAt(scope, revision, signal);
+        if (raw !== null) existing = parseAudioSidecar(raw, revision);
+      } catch (error) {
+        if (error.code === 'ABORT_ERR') throw audioCancelledError();
+        if (error.code !== 'ERR_AUDIO_SIDECAR_TOO_LARGE') {
+          result.failed.push({ revision, message: error.message });
+          continue;
+        }
+      }
+      const digest = existing?.sha256 ?? NO_AUDIO_SHA256;
+      if (existing?.kind === 'tombstone') {
+        result.alreadyDeleted.push(revision);
+      } else {
+        try {
+          await commitAudioTombstone(scope, { revision, sha256: digest }, signal);
+          result.deleted.push(revision);
+        } catch (error) {
+          if (error.code === 'ABORT_ERR' || signal?.aborted) throw audioCancelledError();
+          result.failed.push({ revision, message: error.message });
+          continue;
+        }
+      }
+      if (digest !== NO_AUDIO_SHA256) candidates.add(digest);
+    }
+
+    if (candidates.size) {
+      try {
+        const cleanup = await reclaimAudioBlobs(
+          scope,
+          candidates,
+          new Set([...result.deleted, ...result.alreadyDeleted]),
+          signal,
+        );
+        result.reclaimed = cleanup.reclaimed;
+        if (cleanup.error) result.reclaimError = cleanup.error;
+      } catch (error) {
+        if (error.code === 'ABORT_ERR' || signal?.aborted) throw audioCancelledError();
+        // The tombstones are already authoritative; orphaned bytes can wait.
+        result.reclaimError = error.message;
+      }
+    }
+
+    if (result.failed.length) {
+      const error = new Error('Some WebDAV audio tombstones could not be written.');
+      error.code = 'ERR_AUDIO_DELETE_PARTIAL';
+      error.result = result;
+      throw error;
+    }
+    return result;
+  }
+
   return {
     getTranscript,
     saveTranscript,
     updateTranscript,
     listCurrentTranscripts,
+    listTranscriptRevisions,
     getWebdavSettings,
     setWebdavSettings,
     testWebdav,
     syncTranscripts,
     listTranscriptAudioRevisions,
     getTranscriptAudioManifest,
+    getTranscriptAudioRecord,
+    getRemoteTranscriptRevision,
+    listDeletedAudioEpisodes,
+    isTranscriptAudioDeleted,
     uploadTranscriptAudio,
     downloadTranscriptAudio,
     linkTranscriptAudio,
+    deleteTranscriptAudio,
   };
 }

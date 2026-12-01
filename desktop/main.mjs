@@ -97,6 +97,10 @@ function registerDesktopHandlers(library) {
     discardAudioSnapshot: (audioUrl) => episodeAudio.discard(audioUrl),
     listDownloadedPodcasts: () => downloads.list(),
     downloadPodcast: (episode) => downloads.download(episode),
+    listCloudPodcasts: transcriptAudio.listCloudPodcasts,
+    downloadCloudPodcast: transcriptAudio.downloadCloudPodcast,
+    deleteCloudPodcast: transcriptAudio.deleteCloudPodcast,
+    deleteDownloadedPodcast: (id) => transcriptAudio.deleteDownloadedPodcast(id, downloads),
     getTranscript: async (id) => transcriptAudio.withLocalAudio(await library.getTranscript(id)),
     getTranscriptAudio: (request) => transcriptAudio.getAudio(request),
     saveTranscript: async (record) => transcriptAudio.withLocalAudio(await library.saveTranscript(record, {
@@ -247,7 +251,7 @@ async function start() {
       ...options, ffmpegPath: await engine.ensureFfmpeg({ signal: options.signal }),
     }),
   });
-  downloads = createPodcastDownloads({ dataDir, episodeAudio, library, pairedAudio: transcriptAudio.getLocalAudio });
+  downloads = createPodcastDownloads({ dataDir, episodeAudio, library, pairedAudio: transcriptAudio.describeLocalAudio });
   appInfo = await loadDesktopAppInfo();
   updateService = typeof globalThis.fetch === 'function'
     ? createUpdateService({ current: appInfo, platform: 'windows' })

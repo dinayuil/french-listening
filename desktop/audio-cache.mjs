@@ -26,6 +26,13 @@
  * size and SHA-256 it is handed, then registers an immutable version behind a
  * private `/desktop-audio/` capability. The exact-bytes store is never touched
  * by a synced copy.
+ *
+ * `removeEpisodeAudio` deletes the three per-episode stores above: every text
+ * key supplied by the caller's trusted records, the revision pins they carry,
+ * the native versions those pins reference (which may live under an older
+ * text edit's digest), and the pinned revisions' synced copies. Live
+ * capabilities are invalidated. Subtitle documents, listening history,
+ * revision links and WebDAV metadata live outside these roots and are kept.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -170,6 +177,20 @@ async function writeAtomic(file, contents) {
   try { await writeExclusive(temporary, contents); await rename(temporary, file); }
   catch (error) { await rm(temporary, { force: true }).catch(() => undefined); throw error; }
 }
+// Removal only reports success for paths that existed, so a repeated request
+// stays a cheap no-op instead of claiming storage was freed twice.
+async function removePath(filePath, options = {}) {
+  const info = await stat(filePath).catch(() => null);
+  if (!info) return false;
+  await rm(filePath, { force: true, ...options });
+  return true;
+}
+async function removeEmptyDirectory(directory) {
+  const children = await readdir(directory).catch(() => null);
+  if (children && children.length === 0) {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
 // A second store version normally costs no extra space: hardlink the exact same
 // bytes. Filesystems without hardlinks (exFAT, some network shares) and
 // cross-device layouts fall back to a plain copy.
@@ -306,6 +327,37 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
     return runDirectory;
   }
   function newToken() { let token; do token = hex(16); while (entries.has(token)); return token; }
+  // A removed episode must stop answering capabilities immediately, including
+  // entries created from revision pins whose own text key is not in `keys`.
+  function invalidateEntries(keys, revisions, removedFiles) {
+    for (const key of keys) {
+      const token = retainedByKey.get(key);
+      if (token === undefined) continue;
+      entries.delete(token);
+      retainedByKey.delete(key);
+    }
+    for (const revision of revisions) {
+      const token = syncedByRevision.get(revision);
+      if (token === undefined) continue;
+      const entry = entries.get(token);
+      entries.delete(token);
+      if (entry && typeof entry.key === 'string' && retainedByKey.get(entry.key) === token) {
+        retainedByKey.delete(entry.key);
+      }
+      syncedByRevision.delete(revision);
+    }
+    for (const [token, entry] of entries) {
+      const key = typeof entry.key === 'string' ? entry.key : null;
+      const revision = typeof entry.revision === 'string' ? entry.revision : null;
+      // A pin can point at a text key outside the supplied records (an older
+      // edit); its capability is identified by the version file we just removed.
+      const file = typeof entry.filePath === 'string' && removedFiles.has(entry.filePath);
+      if (!(key && keys.has(key)) && !(revision && revisions.has(revision)) && !file) continue;
+      entries.delete(token);
+      if (key && retainedByKey.get(key) === token) retainedByKey.delete(key);
+      if (revision && syncedByRevision.get(revision) === token) syncedByRevision.delete(revision);
+    }
+  }
   // One revision encodes and registers at a time; a second caller waits for the
   // first and then finds the result, so the caller's encoder runs once. The
   // queue is per revision, so a slow encode never blocks playback lookups for
@@ -715,6 +767,86 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
       }
     });
   }
+  /**
+   * Removes every cached copy belonging to one podcast episode. `id` is the
+   * canonical episode id and `records` are the trusted public transcript
+   * records for it (current and historical): each contributes its exact text
+   * key, so alias ids that resolve to the same episode are covered too.
+   *
+   * Every supplied revision's pin is deleted, and the native version it points
+   * at is removed as well. A pin may reference the digest of an older French
+   * text (a translation-only edit copies the previous pin), so a pinned digest
+   * outside the supplied text keys is followed but only its exact version is
+   * deleted; the digest's current marker and any other versions stay. Synced
+   * Opus copies for those revisions are removed through the same per-revision
+   * queue that encodes them, so an encode already running cannot recreate a
+   * removed copy. Only paths inside this cache's store, revisions and synced
+   * roots are touched.
+   */
+  async function removeEpisodeAudio(id, records = []) {
+    if (!Array.isArray(records)) throw new TypeError('records must be an array.');
+    const keys = new Set([transcriptKey(id, '')]);
+    const revisions = new Set();
+    for (const record of records) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new TypeError('each record must be an object.');
+      }
+      if (typeof record.id !== 'string' || !record.id) {
+        throw new TypeError('each record must have an id.');
+      }
+      keys.add(transcriptKey(record.id, ''));
+      if (typeof record.text === 'string') keys.add(transcriptKey(record.id, record.text));
+      const revision = optionalRevisionOf(record);
+      if (revision) revisions.add(revision);
+    }
+    if (closed) return false;
+
+    let removed = false;
+    const removedFiles = new Set();
+    try {
+      // Native store and pins are serialized with retain/inherit. Synced
+      // copies are removed after this lock is released through the
+      // per-revision queue.
+      await runExclusive(async () => {
+        if (closed) return;
+        // A current marker can still name the revision it was retained for
+        // even after a translation-only edit pinned a newer revision to these
+        // bytes.
+        for (const key of keys) {
+          const stored = await loadStored(storeRoot, key);
+          if (stored?.revision) revisions.add(stored.revision);
+        }
+        const pinned = [];
+        for (const revision of revisions) {
+          const marker = await loadRevisionMarker(storeRoot, revisionsRoot, revision);
+          if (marker) pinned.push(marker);
+        }
+        for (const revision of revisions) {
+          removed = await removePath(join(revisionsRoot, `${revision}.json`)) || removed;
+        }
+        for (const key of keys) {
+          removed = await removePath(join(storeRoot, key), { recursive: true }) || removed;
+        }
+        for (const marker of pinned) {
+          if (keys.has(marker.digest)) continue;
+          removed = await removePath(join(storeRoot, marker.digest, marker.version), {
+            recursive: true,
+          }) || removed;
+          removedFiles.add(marker.filePath);
+          await removeEmptyDirectory(join(storeRoot, marker.digest));
+        }
+      });
+      for (const revision of [...revisions]) {
+        removed = await runForRevision(revision,
+          () => removePath(join(syncedRoot, revision), { recursive: true })) || removed;
+      }
+    } finally {
+      // Even a partial deletion must not leave a capability that can still
+      // reach a file this request meant to remove.
+      invalidateEntries(keys, revisions, removedFiles);
+    }
+    return removed;
+  }
   async function discard(audioUrl) {
     if (closed) return false;
     const token = tokenOf(audioUrl), entry = token ? entries.get(token) : null;
@@ -749,6 +881,6 @@ export function createEpisodeAudioCache({ dataDir, downloadAudio } = {}) {
   }
   return {
     capture, bind, retain, inheritTranscript, forTranscript, originalForTranscript,
-    syncedForTranscript, syncTranscriptAudio, discard, resolveRequest, close,
+    syncedForTranscript, syncTranscriptAudio, removeEpisodeAudio, discard, resolveRequest, close,
   };
 }

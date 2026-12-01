@@ -258,9 +258,11 @@ test('confirmed records persist locally and settings never expose the password',
   const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
 
   assert.deepEqual(Object.keys(client).sort(), [
-    'downloadTranscriptAudio', 'getTranscript', 'getTranscriptAudioManifest',
-    'getWebdavSettings', 'linkTranscriptAudio', 'listCurrentTranscripts',
-    'listTranscriptAudioRevisions', 'saveTranscript', 'setWebdavSettings',
+    'deleteTranscriptAudio', 'downloadTranscriptAudio', 'getRemoteTranscriptRevision',
+    'getTranscript', 'getTranscriptAudioManifest', 'getTranscriptAudioRecord',
+    'getWebdavSettings', 'isTranscriptAudioDeleted', 'linkTranscriptAudio',
+    'listCurrentTranscripts', 'listDeletedAudioEpisodes', 'listTranscriptAudioRevisions',
+    'listTranscriptRevisions', 'saveTranscript', 'setWebdavSettings',
     'syncTranscripts', 'testWebdav', 'updateTranscript', 'uploadTranscriptAudio',
   ]);
   assert.equal('saveDraft' in client, false);
@@ -1460,6 +1462,7 @@ test('bilingual payloads are canonicalized and bounded', async t => {
    -------------------------------------------------------------------------- */
 
 const AUDIO_MANIFEST_FOLDER = '/dav/french-listening/transcript-audio/';
+const AUDIO_DELETION_FOLDER = '/dav/french-listening/audio-deletions/';
 const AUDIO_BLOB_FOLDER = '/dav/french-listening/audio/';
 
 function audioBytes(seed, length = 48000) {
@@ -1996,4 +1999,376 @@ test('saveTranscript pairs the published revision before it is written', async t
     client.saveTranscript({ id: 'bad', text: 'z' }, { beforeWrite: 'no' }),
     /beforeWrite/,
   );
+});
+
+test('revision inventory groups current and archived text while remote lookup stays read-only', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const dirC = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  const unconfigured = createTranscriptLibrary({ dataDir: dirC, safeStorage: fakeSafeStorage() });
+  await settings(clientA, server);
+  await settings(clientB, server);
+
+  const id = 'https://example.test/feed/inventory';
+  const saved = await clientA.saveTranscript({
+    id, title: 'Inventory', source: 'rss', text: 'Bonjour',
+  });
+  const edited = await clientA.updateTranscript({
+    id, revision: saved.revision, text: 'Bonjour tout le monde',
+  });
+
+  const expectedRevisions = [saved.revision, edited.revision].sort();
+  const all = await clientA.listTranscriptRevisions();
+  assert.deepEqual(all.map(item => item.revision).sort(), expectedRevisions);
+  assert.deepEqual(
+    (await clientA.listTranscriptRevisions(id)).map(item => item.revision).sort(),
+    expectedRevisions,
+  );
+  assert.deepEqual(await clientA.listTranscriptRevisions('missing-episode'), []);
+  await assert.rejects(clientA.listTranscriptRevisions(''), /Transcript id/);
+  assert.deepEqual(await clientB.listTranscriptRevisions(), []);
+
+  await clientA.syncTranscripts();
+  const putsBefore = server.puts;
+  const mkcolsBefore = server.mkcols.length;
+  assert.deepEqual(await clientB.getRemoteTranscriptRevision(edited.revision), edited);
+  assert.deepEqual(await clientB.getRemoteTranscriptRevision(saved.revision), saved);
+  assert.equal(await clientB.getRemoteTranscriptRevision('f'.repeat(64)), null);
+  assert.equal(server.puts, putsBefore, 'remote fallback never uploads');
+  assert.equal(server.mkcols.length, mkcolsBefore, 'remote fallback never creates folders');
+
+  const damaged = 'a'.repeat(64);
+  server.files.set(
+    `/dav/french-listening/transcripts/${damaged}.json`,
+    Buffer.from('{"v":1}'),
+  );
+  assert.equal(await clientB.getRemoteTranscriptRevision(damaged), null);
+
+  // Unconfigured reads are empty and never create remote folders.
+  assert.deepEqual([...(await unconfigured.listDeletedAudioEpisodes())], []);
+  assert.equal(await unconfigured.isTranscriptAudioDeleted(id), false);
+  assert.equal(await unconfigured.getRemoteTranscriptRevision(edited.revision), null);
+  assert.deepEqual([...(await unconfigured.listTranscriptAudioRevisions())], []);
+  assert.deepEqual(server.mkcols.slice(mkcolsBefore), []);
+});
+
+test('deleting episode audio marks the episode and revisions, keeps shared blobs, then reclaims', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const clientA = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const clientB = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  await audioSettings(clientA, server, 'opus-32-stereo');
+  await settings(clientB, server);
+
+  const id = 'https://example.test/feed/delete-shared';
+  const saved = await clientA.saveTranscript({
+    id, title: 'Delete shared', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(11, 21000);
+  const filePath = await audioSource(t, bytes, 'shared.ogg');
+  const digest = sha256(bytes);
+  await clientA.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: digest, size: bytes.length,
+  });
+  const manifest = await clientA.getTranscriptAudioManifest(saved.revision);
+  const edited = await clientA.updateTranscript({
+    id, revision: saved.revision, text: 'Bonjour tout le monde',
+  });
+  await clientA.linkTranscriptAudio(edited.revision, manifest);
+
+  const expectedSettings = await clientA.getWebdavSettings();
+  const first = await clientA.deleteTranscriptAudio([saved.revision], {
+    episodeId: id,
+    expectedSettings,
+  });
+  assert.deepEqual(first, {
+    episode: sha256(id),
+    deleted: [saved.revision],
+    alreadyDeleted: [],
+    failed: [],
+    reclaimed: [],
+  });
+
+  const markerPath = `${AUDIO_DELETION_FOLDER}${sha256(id)}.json`;
+  assert.deepEqual(JSON.parse(server.files.get(markerPath).toString('utf8')), {
+    v: 1,
+    episode: sha256(id),
+    deleted: true,
+  });
+  const tombstonePath = `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`;
+  assert.deepEqual(JSON.parse(server.files.get(tombstonePath).toString('utf8')), {
+    v: 1,
+    revision: saved.revision,
+    deleted: true,
+    sha256: digest,
+  });
+  // The same blob is still referenced by the edited revision.
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), true);
+  assert.deepEqual(await clientB.getTranscriptAudioRecord(saved.revision), {
+    revision: saved.revision,
+    deleted: true,
+    sha256: digest,
+  });
+  assert.deepEqual(await clientB.getTranscriptAudioRecord(edited.revision), {
+    ...manifest,
+    revision: edited.revision,
+    deleted: false,
+  });
+  assert.deepEqual(await clientB.getTranscriptAudioRecord('c'.repeat(64)), null);
+  // 0.2.4 behavior: the tombstone is an invalid manifest and reads as no audio.
+  assert.equal(await clientB.getTranscriptAudioManifest(saved.revision), null);
+  assert.deepEqual(
+    [...(await clientB.listTranscriptAudioRevisions())].sort(),
+    [saved.revision, edited.revision].sort(),
+  );
+  assert.equal(await clientB.isTranscriptAudioDeleted(id), true);
+  assert.equal(await clientB.isTranscriptAudioDeleted('some-other-episode'), false);
+  assert.deepEqual([...(await clientB.listDeletedAudioEpisodes())], [sha256(id)]);
+
+  const second = await clientA.deleteTranscriptAudio([edited.revision], {
+    episodeId: id,
+    expectedSettings,
+  });
+  assert.deepEqual(second.deleted, [edited.revision]);
+  assert.deepEqual(second.reclaimed, [digest]);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), false);
+
+  // Repeating the call rewrites no sidecar; the stored tombstone sha still
+  // allows a later cleanup retry.
+  const putsBefore = server.puts;
+  const repeated = await clientA.deleteTranscriptAudio(
+    [saved.revision, edited.revision],
+    { episodeId: id, expectedSettings },
+  );
+  assert.deepEqual(repeated.deleted, []);
+  assert.deepEqual(repeated.alreadyDeleted.sort(), [saved.revision, edited.revision].sort());
+  assert.equal(server.puts, putsBefore);
+  assert.equal(await clientA.getTranscript(id).then(item => item.revision), edited.revision);
+});
+
+test('deletion marks the episode before tombstones and preserves partial writes for retry', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await audioSettings(client, server, 'opus-24-mono');
+
+  const id = 'https://example.test/feed/partial';
+  const saved = await client.saveTranscript({
+    id, title: 'Partial', source: 'rss', text: 'Bonjour',
+  });
+  const firstBytes = audioBytes(12, 13000);
+  const firstPath = await audioSource(t, firstBytes, 'first.ogg');
+  const firstDigest = sha256(firstBytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath: firstPath, sha256: firstDigest, size: firstBytes.length,
+  });
+  const edited = await client.updateTranscript({
+    id, revision: saved.revision, text: 'Salut',
+  });
+  const secondBytes = audioBytes(13, 14000);
+  const secondPath = await audioSource(t, secondBytes, 'second.ogg');
+  const secondDigest = sha256(secondBytes);
+  await client.uploadTranscriptAudio(edited.revision, {
+    filePath: secondPath, sha256: secondDigest, size: secondBytes.length,
+  });
+  const expectedSettings = await client.getWebdavSettings();
+
+  // A marker-only call writes the stable marker without touching revisions.
+  const marked = await client.deleteTranscriptAudio([], { episodeId: id, expectedSettings });
+  assert.deepEqual(marked, {
+    episode: sha256(id), deleted: [], alreadyDeleted: [], failed: [], reclaimed: [],
+  });
+  assert.equal(server.files.has(`${AUDIO_DELETION_FOLDER}${sha256(id)}.json`), true);
+  assert.deepEqual(manifestFiles(server).sort(), [
+    `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`,
+    `${AUDIO_MANIFEST_FOLDER}${edited.revision}.json`,
+  ].sort());
+  assert.deepEqual(server.deletes, []);
+
+  // One tombstone write fails; the other succeeds and is not rolled back.
+  server.faults.PUT = 1;
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision, edited.revision], { expectedSettings }),
+    error => {
+      assert.equal(error.code, 'ERR_AUDIO_DELETE_PARTIAL');
+      assert.deepEqual(error.result.deleted, [edited.revision]);
+      assert.deepEqual(error.result.failed.map(item => item.revision), [saved.revision]);
+      return true;
+    },
+  );
+  assert.deepEqual(
+    JSON.parse(
+      server.files.get(`${AUDIO_MANIFEST_FOLDER}${edited.revision}.json`).toString('utf8'),
+    ).deleted,
+    true,
+  );
+  assert.equal(
+    JSON.parse(
+      server.files.get(`${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`).toString('utf8'),
+    ).profile,
+    'opus-24-mono',
+  );
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${secondDigest}.ogg`), false);
+
+  // Retry completes the failed revision; the already written tombstone is kept.
+  server.faults.PUT = 0;
+  const retried = await client.deleteTranscriptAudio(
+    [saved.revision, edited.revision],
+    { episodeId: id, expectedSettings },
+  );
+  assert.deepEqual(retried.deleted, [saved.revision]);
+  assert.deepEqual(retried.alreadyDeleted, [edited.revision]);
+  assert.deepEqual(retried.failed, []);
+  assert.deepEqual(retried.reclaimed, [firstDigest]);
+  assert.deepEqual(manifestFiles(server).sort(), [
+    `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`,
+    `${AUDIO_MANIFEST_FOLDER}${edited.revision}.json`,
+  ].sort());
+  assert.equal(await client.getTranscriptAudioManifest(saved.revision), null);
+  assert.equal(await client.getTranscriptAudioManifest(edited.revision), null);
+  assert.equal(
+    (await client.getTranscriptAudioRecord(saved.revision)).sha256,
+    firstDigest,
+  );
+});
+
+test('a rejected blob DELETE is reported as reclaimError after the tombstone succeeds', async t => {
+  const server = await startFakeDav({ supportsDelete: false });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+  const id = 'https://example.test/feed/rejected-delete';
+  const saved = await client.saveTranscript({
+    id, title: 'Rejected delete', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(15, 10000);
+  const filePath = await audioSource(t, bytes, 'rejected.ogg');
+  const digest = sha256(bytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: digest, size: bytes.length, profile: 'opus-24-mono',
+  });
+  const expectedSettings = await client.getWebdavSettings();
+
+  const result = await client.deleteTranscriptAudio([saved.revision], {
+    episodeId: id, expectedSettings,
+  });
+  assert.deepEqual(result.deleted, [saved.revision]);
+  assert.deepEqual(result.reclaimed, []);
+  assert.match(result.reclaimError, /HTTP 405/);
+  // The deletion itself is complete even though the bytes remain.
+  assert.equal(await client.getTranscriptAudioManifest(saved.revision), null);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), true);
+  assert.equal(server.files.has(`${AUDIO_DELETION_FOLDER}${sha256(id)}.json`), true);
+});
+
+test('deletion refuses invalid or stale-scope input before networking and never touches other episodes', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await audioSettings(client, server, 'opus-24-mono');
+  const expectedSettings = await client.getWebdavSettings();
+
+  const id = 'https://example.test/feed/validated';
+  const saved = await client.saveTranscript({
+    id, title: 'Validated', source: 'rss', text: 'Bonjour',
+  });
+  const bytes = audioBytes(14, 9000);
+  const filePath = await audioSource(t, bytes, 'validated.ogg');
+  const digest = sha256(bytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: digest, size: bytes.length,
+  });
+  const baseline = server.requests.length;
+
+  await assert.rejects(client.deleteTranscriptAudio(saved.revision), /array of revisions/);
+  await assert.rejects(client.deleteTranscriptAudio(['not-a-revision']), /64-character/);
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision], { episodeId: '' }),
+    /Transcript id/,
+  );
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision], null),
+    /options must be an object/,
+  );
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision], {
+      expectedSettings: { url: server.url },
+    }),
+    /Expected WebDAV username/,
+  );
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision], {
+      expectedSettings: { url: 'not a url', username: 'alice' },
+    }),
+    /URL/,
+  );
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision], {
+      expectedSettings: { url: server.url, username: 'bob' },
+    }),
+    /settings changed/,
+  );
+  await assert.rejects(
+    client.deleteTranscriptAudio([saved.revision], {
+      expectedSettings: { url: 'https://other.test/dav/', username: 'alice' },
+    }),
+    /settings changed/,
+  );
+  assert.equal(server.requests.length, baseline, 'refusals happen before remote changes');
+  assert.equal(server.files.has(`${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`), true);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), true);
+  assert.deepEqual(server.deletes, []);
+
+  // A revision without a manifest still gets a sentinel tombstone, so an older
+  // publisher skips the slot without inventing a blob to delete.
+  const localOnly = await client.saveTranscript({
+    id: 'local-only', title: 'Local only', source: 'rss', text: 'Bonjour',
+  });
+  const localResult = await client.deleteTranscriptAudio([localOnly.revision], {
+    episodeId: 'local-only', expectedSettings,
+  });
+  assert.deepEqual(localResult.deleted, [localOnly.revision]);
+  assert.deepEqual(localResult.reclaimed, []);
+  assert.deepEqual(
+    JSON.parse(
+      server.files.get(`${AUDIO_MANIFEST_FOLDER}${localOnly.revision}.json`).toString('utf8'),
+    ),
+    {
+      v: 1, revision: localOnly.revision, deleted: true, sha256: '0'.repeat(64),
+    },
+  );
+  assert.equal(await client.getTranscriptAudioManifest(localOnly.revision), null);
+  assert.deepEqual(await client.getTranscriptAudioRecord(localOnly.revision), {
+    revision: localOnly.revision,
+    deleted: true,
+    sha256: '0'.repeat(64),
+  });
+
+  // A blob shared with another episode (content-addressed) is retained until
+  // that episode's manifest is gone too.
+  const other = await client.saveTranscript({
+    id: 'https://example.test/feed/other', title: 'Other', source: 'rss', text: 'Salut',
+  });
+  await client.uploadTranscriptAudio(other.revision, {
+    filePath, sha256: digest, size: bytes.length,
+  });
+  const firstDelete = await client.deleteTranscriptAudio([saved.revision], {
+    episodeId: id, expectedSettings,
+  });
+  assert.deepEqual(firstDelete.reclaimed, []);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), true);
+  const finalDelete = await client.deleteTranscriptAudio([other.revision], {
+    episodeId: other.id, expectedSettings,
+  });
+  assert.deepEqual(finalDelete.reclaimed, [digest]);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), false);
 });

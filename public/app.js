@@ -120,7 +120,25 @@
       byId: new Map(),
       request: null,
       busy: new Set(),
+      deleting: new Set(),
+      version: 0,
       activationToken: 0,
+      tab: "local",
+      cloud: {
+        available: false,
+        loaded: false,
+        loading: false,
+        configured: false,
+        error: "",
+        items: [],
+        byId: new Map(),
+        request: null,
+        loadToken: 0,
+        version: 0,
+        stale: false,
+        busy: new Set(),
+        deleting: new Set(),
+      },
     },
     youtube: {
       token: 0,
@@ -2232,17 +2250,54 @@
      Downloaded podcast audio
      ------------------------------------------------------------------ */
 
-  function downloadsApi() {
+  function nativeDownloadsBridge() {
     const api = hasAndroidBridge()
       ? androidApi()
       : hasDesktopBridge()
         ? window.ecouteDesktop
         : null;
-    if (!api || typeof api !== "object") return null;
-    return typeof api.listDownloadedPodcasts === "function" &&
+    return api && typeof api === "object" ? api : null;
+  }
+
+  function downloadsApi() {
+    const api = nativeDownloadsBridge();
+    return api &&
+      typeof api.listDownloadedPodcasts === "function" &&
       typeof api.downloadPodcast === "function"
       ? api
       : null;
+  }
+
+  function cloudDownloadsApi() {
+    const api = nativeDownloadsBridge();
+    return api && typeof api.listCloudPodcasts === "function" ? api : null;
+  }
+
+  function sanitizeAudioProfile(value) {
+    return value === "opus-24-mono" || value === "opus-32-stereo" ? value : "";
+  }
+
+  function audioProfileLabel(value) {
+    const profile = sanitizeAudioProfile(value);
+    if (profile === "opus-24-mono") return "Opus 24 kbps · 单声道";
+    if (profile === "opus-32-stereo") return "Opus 32 kbps · 双声道";
+    return "";
+  }
+
+  // A saved WebDAV account change invalidates the cloud inventory: an old row
+  // must never offer a destructive action against a different account.
+  function invalidateCloudPodcasts() {
+    const cloud = state.downloads.cloud;
+    cloud.loadToken += 1;
+    cloud.version += 1;
+    cloud.loading = false;
+    cloud.request = null;
+    cloud.loaded = false;
+    cloud.configured = false;
+    cloud.error = "";
+    cloud.stale = true;
+    cloud.items = [];
+    cloud.byId = new Map();
   }
 
   // Local audio is served by the native shell through a same-origin Range
@@ -2386,6 +2441,7 @@
       publishedAt: published ? published.toISOString() : null,
       transcripts,
       localAudioUrl,
+      audioProfile: sanitizeAudioProfile(raw.audioProfile),
       downloadedAt: downloaded ? downloaded.toISOString() : null,
       size: Number.isFinite(size) && size > 0 ? size : 0,
     };
@@ -2428,6 +2484,161 @@
     items.push(row);
     setDownloadedPodcasts(items);
     return row;
+  }
+
+  function removeDownloadedPodcastFromState(row) {
+    if (!row) return;
+    const downloads = state.downloads;
+    setDownloadedPodcasts(downloads.items.filter((item) => item.id !== row.id));
+  }
+
+  function sanitizeCloudPodcast(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const id = typeof raw.id === "string" ? raw.id.trim().slice(0, 8192) : "";
+    const parsed = parseDownloadId(id);
+    if (!parsed) return null;
+    const canonicalId = JSON.stringify(["rss", parsed.feedUrl, parsed.episodeId]);
+    const savedAt = parseDate(raw.savedAt);
+    const size = Number(raw.size);
+    return {
+      id,
+      canonicalId,
+      feedUrl: parsed.feedUrl,
+      episodeId: parsed.episodeId,
+      title: clipText(ninthOr(raw.title, "未命名节目"), 300),
+      source: clipText(ninthOr(raw.source, hostOf(parsed.feedUrl) || "播客"), 160),
+      savedAt: savedAt ? savedAt.toISOString() : null,
+      size: Number.isFinite(size) && size > 0 ? size : 0,
+      audioProfile: sanitizeAudioProfile(raw.audioProfile),
+      localAvailable: raw.localAvailable === true,
+      availableToDownload: raw.availableToDownload !== false,
+    };
+  }
+
+  function setCloudPodcasts(raw) {
+    const cloud = state.downloads.cloud;
+    const response = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const deduped = new Map();
+    for (const row of (Array.isArray(response.episodes) ? response.episodes : [])
+      .map(sanitizeCloudPodcast)
+      .filter(Boolean)) {
+      if (!deduped.has(row.id)) deduped.set(row.id, row);
+    }
+    const items = [...deduped.values()].sort((a, b) => {
+      const left = parseDate(a.savedAt)?.getTime() || 0;
+      const right = parseDate(b.savedAt)?.getTime() || 0;
+      if (left !== right) return right - left;
+      return a.title > b.title ? 1 : a.title < b.title ? -1 : 0;
+    });
+    const byId = new Map();
+    for (const row of items) {
+      byId.set(row.id, row);
+      if (row.canonicalId && !byId.has(row.canonicalId)) {
+        byId.set(row.canonicalId, row);
+      }
+    }
+    cloud.items = items;
+    cloud.byId = byId;
+    cloud.configured = response.configured === true;
+    cloud.loaded = true;
+    cloud.error = "";
+    cloud.stale = false;
+  }
+
+  function removeCloudPodcastFromState(row) {
+    if (!row) return;
+    const cloud = state.downloads.cloud;
+    const items = cloud.items.filter((item) => item.id !== row.id);
+    const byId = new Map();
+    for (const item of items) {
+      byId.set(item.id, item);
+      if (item.canonicalId && !byId.has(item.canonicalId)) {
+        byId.set(item.canonicalId, item);
+      }
+    }
+    cloud.items = items;
+    cloud.byId = byId;
+  }
+
+  function cloudPodcastForLocal(row) {
+    if (!row) return null;
+    const cloud = state.downloads.cloud;
+    if (!cloud.loaded) return null;
+    return (
+      cloud.byId.get(row.id) ||
+      (row.canonicalId ? cloud.byId.get(row.canonicalId) : null) ||
+      null
+    );
+  }
+
+  function localPodcastForCloud(row) {
+    if (!row) return null;
+    const downloads = state.downloads;
+    return (
+      downloads.byId.get(row.id) ||
+      (row.canonicalId ? downloads.byId.get(row.canonicalId) : null) ||
+      null
+    );
+  }
+
+  function cloudPodcastLocalAvailable(row) {
+    return Boolean(row && (row.localAvailable || localPodcastForCloud(row)));
+  }
+
+  function loadCloudPodcasts(options = {}) {
+    const api = cloudDownloadsApi();
+    const cloud = state.downloads.cloud;
+    if (!api) {
+      cloud.available = false;
+      return Promise.resolve();
+    }
+    cloud.available = true;
+    if (cloud.loading) return cloud.request || Promise.resolve();
+    if (cloud.loaded && options.force !== true && !cloud.stale) return Promise.resolve();
+    if (cloud.error && options.force !== true) return Promise.resolve();
+
+    const token = (cloud.loadToken += 1);
+    const version = cloud.version;
+    cloud.loading = true;
+    cloud.error = "";
+    const request = (async () => {
+      try {
+        const raw = await api.listCloudPodcasts();
+        if (token !== cloud.loadToken) return;
+        if (version !== cloud.version) {
+          cloud.stale = true;
+          return;
+        }
+        setCloudPodcasts(raw);
+      } catch (error) {
+        if (token !== cloud.loadToken) return;
+        if (version !== cloud.version) {
+          cloud.stale = true;
+          return;
+        }
+        cloud.error = desktopErrorText(error, "读取云端音频失败，请稍后再试。");
+        console.warn("écoute: cloud podcasts failed", error);
+        if (options.quiet !== true && state.view === "downloads") {
+          showToast(cloud.error, { tone: "error", duration: 6000 });
+        }
+      } finally {
+        if (token === cloud.loadToken) {
+          cloud.loading = false;
+          cloud.request = null;
+          if (state.view === "downloads") renderView({ preserveScroll: true });
+          if (
+            !cloud.loaded &&
+            !cloud.error &&
+            state.view === "downloads" &&
+            state.downloads.tab === "cloud"
+          ) {
+            void loadCloudPodcasts({ quiet: true });
+          }
+        }
+      }
+    })();
+    cloud.request = request;
+    return request;
   }
 
   /* ------------------------------------------------------------------
@@ -3586,8 +3797,12 @@
     record.desktopSavedAt = saved.savedAt || null;
     record.desktopRevision = saved.revision || "";
     record.translation = saved.translation || null;
-    const savedAudioUrl = transcriptAudioSourceUrl(saved.audioUrl);
-    if (savedAudioUrl) {
+    const deleting = isPodcastDeleting(saved.id);
+    const savedAudioUrl = deleting ? "" : transcriptAudioSourceUrl(saved.audioUrl);
+    if (deleting) {
+      record.audioUrl = "";
+      record.audioPaired = false;
+    } else if (savedAudioUrl) {
       // 同一条已配对音频回写时保留标签，界面不会来回跳。
       const stillPaired = record.audioPaired === true && savedAudioUrl === record.audioUrl;
       record.audioUrl = savedAudioUrl;
@@ -3601,9 +3816,9 @@
     record.language = parsed.cues.length ? "fr" : "";
     record.error = "";
     record.slow = false;
-    state.desktop.saved.set(saved.id, saved);
+    state.desktop.saved.set(saved.id, deleting ? { ...saved, audioUrl: "" } : saved);
     syncAudioForActivePractice();
-    void ensurePairedAudioForTranscript(practice);
+    if (!deleting) void ensurePairedAudioForTranscript(practice);
     return true;
   }
 
@@ -3630,6 +3845,7 @@
 
   function applyPairedTranscriptAudio(record, practice, audioUrl, revision) {
     if (!record || !practice || record.desktopRevision !== revision) return false;
+    if (isPodcastDeleting(record.desktopId)) return false;
     if (state.transcriptRecords.get(practice.key) !== record) return false;
     const isActive = Boolean(state.active && state.active.key === practice.key);
     if (isActive && state.captions[practice.key]) return false;
@@ -3649,6 +3865,7 @@
     }
     const record = pairedAudioRecordFor(practice);
     if (!record) return Promise.resolve(false);
+    if (isPodcastDeleting(record.desktopId)) return Promise.resolve(false);
     // 已经有本机可用的音源就保持不动，避免播放被意外重置。
     if (transcriptAudioSourceUrl(record.audioUrl)) return Promise.resolve(true);
     const id = record.desktopId;
@@ -3665,6 +3882,10 @@
       try {
         const result = await api.getTranscriptAudio(id, revision);
         if (state.desktop.audioLookups.get(id) !== entry) return false;
+        if (isPodcastDeleting(id)) {
+          entry.status = "missing";
+          return false;
+        }
         const audioUrl = transcriptAudioSourceUrl(result && result.audioUrl);
         if (!audioUrl) {
           entry.status = "missing";
@@ -3726,7 +3947,8 @@
         if (!raw) return false;
         const saved = sanitizeSavedDesktopTranscript(raw);
         if (!saved) return false;
-        desktop.saved.set(id, saved);
+        const safeSaved = isPodcastDeleting(id) ? { ...saved, audioUrl: "" } : saved;
+        desktop.saved.set(id, safeSaved);
         if (desktop.ignoredSaved.has(id)) return false;
         const current = state.active;
         if (
@@ -3735,7 +3957,7 @@
           desktopIdForPractice(current) === id &&
           !state.captions[practice.key]
         ) {
-          const applied = applyDesktopSavedTranscript(current, saved);
+          const applied = applyDesktopSavedTranscript(current, safeSaved);
           if (applied && state.view === "today") refreshTranscriptPanel();
         }
         return true;
@@ -6062,6 +6284,9 @@
     webdav.busy = "save";
     refreshWebdavControls();
     setWebdavFeedback("正在保存 WebDAV 设置…");
+    const previousAccount = webdav.settings
+      ? `${webdav.settings.url || ""}\n${webdav.settings.username || ""}`
+      : "";
     const payload = {
       url: values.url,
       username: values.username,
@@ -6087,6 +6312,16 @@
       webdav.error = "";
       webdav.status = "WebDAV 设置已保存。";
       populateWebdavForm(settings);
+      const nextAccount = `${settings.url || ""}\n${settings.username || ""}`;
+      if (previousAccount !== nextAccount) {
+        invalidateCloudPodcasts();
+        if (state.view === "downloads") {
+          if (state.downloads.tab === "cloud") {
+            void loadCloudPodcasts({ force: true, quiet: true });
+          }
+          renderView({ preserveScroll: true });
+        }
+      }
       if (!settings.enabled) {
         webdav.initialSyncScheduled = false;
         clearHistorySyncTimer();
@@ -7685,6 +7920,17 @@
       ) {
         void loadDownloads({ quiet: true });
       }
+      if (state.downloads.available) {
+        const downloads = state.downloads;
+        const cloud = downloads.cloud;
+        const needsCloud =
+          cloud.available &&
+          !cloud.loading &&
+          !cloud.loaded &&
+          !cloud.error &&
+          (downloads.tab === "cloud" || downloads.items.length > 0);
+        if (needsCloud) void loadCloudPodcasts({ quiet: true });
+      }
       fragment.appendChild(buildDownloadsView());
     } else if (state.view === "subscriptions") {
       fragment.appendChild(buildSubscriptionsView());
@@ -7729,6 +7975,9 @@
     const next = routeFromHash();
     const changed = next !== state.view;
     state.view = next;
+    if (changed && next === "downloads" && state.downloads.available) {
+      void reloadDownloadsFromBackend();
+    }
     renderView({ preserveScroll: !changed });
     updateNavigation();
 
@@ -7800,11 +8049,6 @@
         if (title) focusWithoutScroll(title);
       });
     }
-  }
-
-  function activateDemo() {
-    activatePractice(demo, "demo");
-    showToast("已切换到示范片段。");
   }
 
   /* ------------------------------------------------------------------
@@ -8137,8 +8381,13 @@
     if (!audio || !activeIsAudio()) return;
     if (!audioMatchesActive()) syncAudioForActivePractice();
     if (!audio.getAttribute("src")) {
-      setAudioStatus("这条节目没有可播放的音频。", "error");
-      return;
+      // The local file may have just been deleted. Only an explicit play may
+      // fall back to the remote source.
+      syncAudioForActivePractice();
+      if (!audio.getAttribute("src")) {
+        setAudioStatus("这条节目没有可播放的音频。", "error");
+        return;
+      }
     }
     if (audio.error) {
       try {
@@ -9376,20 +9625,6 @@
     }
 
     const actions = h("div", { class: "practice-actions" });
-    if (!practice.isDemo) {
-      actions.appendChild(
-        h(
-          "button",
-          {
-            class: "text-button",
-            type: "button",
-            "data-action": "use-demo",
-          },
-          icon("headphones"),
-          "听示范片段",
-        ),
-      );
-    }
     const downloadAction = buildDownloadAudioAction(practice, {
       active: true,
       className: "text-button",
@@ -10948,11 +11183,14 @@
 
     downloads.loading = true;
     downloads.error = "";
+    const version = downloads.version;
     const request = (async () => {
       try {
         const raw = await api.listDownloadedPodcasts();
+        if (version !== downloads.version) return;
         setDownloadedPodcasts(raw);
       } catch (error) {
+        if (version !== downloads.version) return;
         downloads.error = desktopErrorText(error, "读取已下载节目失败，请稍后再试。");
         console.warn("écoute: downloaded podcasts failed", error);
         if (options.quiet !== true && state.view === "downloads") {
@@ -10969,10 +11207,85 @@
     return request;
   }
 
+  async function reloadDownloadsFromBackend() {
+    const downloads = state.downloads;
+    downloads.version += 1;
+    if (downloads.loading && downloads.request) {
+      await downloads.request;
+    }
+    await loadDownloads({ force: true, quiet: true });
+  }
+
+  function isDownloadBusy(set, row) {
+    return Boolean(
+      row && (set.has(row.id) || (row.canonicalId && set.has(row.canonicalId))),
+    );
+  }
+
+  function isPodcastDeleting(id) {
+    if (typeof id !== "string" || !id) return false;
+    const deleting = state.downloads.deleting;
+    if (deleting.has(id)) return true;
+    const parsed = parseDownloadId(id);
+    return parsed
+      ? deleting.has(JSON.stringify(["rss", parsed.feedUrl, parsed.episodeId]))
+      : false;
+  }
+
+  function downloadFormatChip(iconName, text, tone = "") {
+    return h(
+      "span",
+      { class: `download-format${tone ? ` download-format--${tone}` : ""}` },
+      icon(iconName),
+      h("span", { text }),
+    );
+  }
+
+  function buildLocalDownloadFormats(row, cloudRow) {
+    const profile = audioProfileLabel(row.audioProfile);
+    const formats = [
+      profile
+        ? downloadFormatChip("sliders", `本机已转换 · ${profile}`, "converted")
+        : downloadFormatChip("monitor", "本机原始音频", "local"),
+    ];
+    if (cloudRow) {
+      const cloudProfile = audioProfileLabel(cloudRow.audioProfile);
+      formats.push(
+        downloadFormatChip(
+          "cloud",
+          cloudProfile ? `云端转换版 · ${cloudProfile}` : "云端已有转换音频",
+          "cloud",
+        ),
+      );
+    } else if (state.downloads.cloud.loaded && state.downloads.cloud.configured) {
+      formats.push(downloadFormatChip("cloud", "云端未同步", "muted"));
+    }
+    return formats;
+  }
+
+  function buildCloudDownloadFormats(row) {
+    const profile = audioProfileLabel(row.audioProfile);
+    const formats = [
+      downloadFormatChip(
+        "cloud",
+        profile ? `云端转换音频 · ${profile}` : "云端转换音频",
+        "converted",
+      ),
+    ];
+    if (cloudPodcastLocalAvailable(row)) {
+      formats.push(downloadFormatChip("download", "本机已有音频", "local"));
+    }
+    return formats;
+  }
+
   function buildDownloadRow(row) {
     const { practice, history } = practiceFromDownloadedRow(row);
     const activeRow = downloadedRowFor(state.active);
     const active = activeRow ? activeRow.id === row.id : practice.key === state.active.key;
+    const deleting = isDownloadBusy(state.downloads.deleting, row);
+    const api = downloadsApi();
+    const canDelete = Boolean(api && typeof api.deleteDownloadedPodcast === "function");
+    const cloudRow = cloudPodcastForLocal(row);
     const cover = h("div", { class: "history-cover", "aria-hidden": "true" });
     cover.appendChild(
       h("span", {
@@ -11000,11 +11313,60 @@
       history ? historyPlayedLabel(history) : "",
     ].filter(Boolean);
 
+    const actions = h(
+      "div",
+      { class: "history-row__actions" },
+      h(
+        "button",
+        {
+          class: "button button--small button--primary",
+          type: "button",
+          "data-action": "use-downloaded",
+          "data-download-row-id": row.id,
+          disabled: deleting,
+          title: active
+            ? "回到正在练习的节目，不会自动播放"
+            : "打开本机下载的音频，不会自动播放",
+        },
+        active ? icon("arrow-right") : icon("play"),
+        active ? "返回练习" : "继续精听",
+      ),
+      row.link
+        ? h(
+            "a",
+            {
+              class: "text-button",
+              href: row.link,
+              target: "_blank",
+              rel: "noopener noreferrer",
+            },
+            "原始页面",
+            icon("external"),
+          )
+        : null,
+      canDelete
+        ? h(
+            "button",
+            {
+              class: "text-button text-button--danger",
+              type: "button",
+              "data-action": "delete-downloaded",
+              "data-download-row-id": row.id,
+              disabled: deleting,
+              title: "删除本机音频；已保存字幕和收听历史会保留",
+            },
+            icon("trash"),
+            deleting ? "正在删除…" : "删除本机音频",
+          )
+        : null,
+    );
+
     return h(
       "article",
       {
-        class: `history-row download-row${active ? " is-active" : ""}`,
+        class: `history-row download-row${active ? " is-active" : ""}${deleting ? " is-busy" : ""}`,
         "data-download-row": row.id,
+        "aria-busy": deleting ? "true" : null,
       },
       cover,
       h(
@@ -11012,87 +11374,128 @@
         { class: "history-row__body" },
         h("p", { class: "history-row__meta", text: meta.join(" · ") }),
         h("h2", { class: "history-row__title", lang: "fr", text: row.title }),
+        h("div", { class: "download-formats" }, buildLocalDownloadFormats(row, cloudRow)),
         row.description
           ? h("p", {
               class: "history-row__desc",
               text: truncateText(row.description, 150),
             })
           : null,
-        h(
-          "div",
-          { class: "history-row__actions" },
-          h(
-            "button",
-            {
-              class: "button button--small button--primary",
-              type: "button",
-              "data-action": "use-downloaded",
-              "data-download-row-id": row.id,
-              title: active
-                ? "回到正在练习的节目，不会自动播放"
-                : "打开本机下载的音频，不会自动播放",
-            },
-            active ? icon("arrow-right") : icon("play"),
-            active ? "返回练习" : "继续精听",
-          ),
-          row.link
-            ? h(
-                "a",
-                {
-                  class: "text-button",
-                  href: row.link,
-                  target: "_blank",
-                  rel: "noopener noreferrer",
-                },
-                "原始页面",
-                icon("external"),
-              )
-            : null,
-        ),
+        actions,
       ),
     );
   }
 
-  function buildDownloadsView() {
-    const downloads = state.downloads;
-    const head = buildPageHead({
-      eyebrow: "离线收听 · 本机音频",
-      title: "已下载节目",
-      subtitle: downloads.available
-        ? "音频保存在本机，打开后可以直接继续精听；如果之前听过，会接上本机的收听位置。"
-        : "下载功能只在 Android 或 Windows 客户端内可用。",
-      side:
-        downloads.loaded && downloads.items.length
-          ? h("span", { class: "history-count", text: `${downloads.items.length} 条` })
-          : null,
-    });
-    const fragment = document.createDocumentFragment();
-    fragment.append(head);
+  function buildCloudDownloadRow(row) {
+    const cloud = state.downloads.cloud;
+    const deleting = cloud.deleting.has(row.id);
+    const downloading = cloud.busy.has(row.id);
+    const busy = deleting || downloading;
+    const api = cloudDownloadsApi();
+    const canDownload = Boolean(api && typeof api.downloadCloudPodcast === "function");
+    const canDelete = Boolean(api && typeof api.deleteCloudPodcast === "function");
+    const meta = [
+      row.source,
+      row.savedAt ? `保存于 ${formatShortDate(row.savedAt)}` : "",
+      row.size ? formatBytes(row.size) : "",
+    ].filter(Boolean);
 
-    if (!downloads.available) {
-      fragment.append(
+    const actions = h("div", { class: "history-row__actions" });
+    if (row.availableToDownload && canDownload) {
+      actions.appendChild(
         h(
-          "div",
-          { class: "empty-state empty-state--compact" },
-          h("span", { class: "empty-state__icon" }, icon("download")),
-          h("h3", { text: "当前环境没有下载功能" }),
-          h("p", {
-            text: "音频下载和离线收听由客户端提供；在浏览器里仍然可以正常在线收听和导入字幕。",
-          }),
-          h(
-            "div",
-            { class: "empty-state__actions" },
-            h(
-              "a",
-              { class: "button button--small", href: "#/subscriptions" },
-              icon("rss"),
-              "浏览订阅节目",
-            ),
-          ),
+          "button",
+          {
+            class: "button button--small button--primary",
+            type: "button",
+            "data-action": "download-cloud",
+            "data-cloud-id": row.id,
+            disabled: busy,
+            title: "下载这段云端音频到本机，之后离线也能收听",
+          },
+          icon("download"),
+          downloading ? "正在下载…" : "下载到本机",
         ),
       );
-      return fragment;
     }
+    if (canDelete) {
+      actions.appendChild(
+        h(
+          "button",
+          {
+            class: "text-button text-button--danger",
+            type: "button",
+            "data-action": "delete-cloud",
+            "data-cloud-id": row.id,
+            disabled: busy,
+            title: "删除 WebDAV 上的同步音频；字幕和收听历史会保留，不会自动重新上传",
+          },
+          icon("trash"),
+          deleting ? "正在删除…" : "删除云端音频",
+        ),
+      );
+    }
+
+    return h(
+      "article",
+      {
+        class: `history-row download-row cloud-row${deleting ? " is-busy" : ""}`,
+        "data-cloud-row": row.id,
+        "aria-busy": busy ? "true" : null,
+      },
+      h(
+        "div",
+        { class: "history-cover cloud-cover", "aria-hidden": "true" },
+        icon("cloud"),
+      ),
+      h(
+        "div",
+        { class: "history-row__body" },
+        h("p", { class: "history-row__meta", text: meta.join(" · ") }),
+        h("h2", { class: "history-row__title", lang: "fr", text: row.title }),
+        h("div", { class: "download-formats" }, buildCloudDownloadFormats(row)),
+        row.availableToDownload
+          ? null
+          : h("p", { class: "download-row__hint", text: "同步对应字幕后可下载" }),
+        actions.childNodes.length ? actions : null,
+      ),
+    );
+  }
+
+  function buildDownloadTab(tab, iconName, label, count, current) {
+    return h(
+      "button",
+      {
+        class: "download-tab",
+        type: "button",
+        "data-action": "downloads-tab",
+        "data-tab": tab,
+        "aria-pressed": current === tab ? "true" : "false",
+      },
+      icon(iconName),
+      h("span", { text: label }),
+      Number.isFinite(count)
+        ? h("span", { class: "download-tab__count", text: String(count) })
+        : null,
+    );
+  }
+
+  function buildDownloadsTabs(current) {
+    const downloads = state.downloads;
+    const cloud = downloads.cloud;
+    const localCount = downloads.loaded ? downloads.items.length : NaN;
+    const cloudCount = cloud.loaded ? cloud.items.length : NaN;
+    return h(
+      "div",
+      { class: "download-tabs", role: "group", "aria-label": "音频来源" },
+      buildDownloadTab("local", "download", "本机", localCount, current),
+      buildDownloadTab("cloud", "cloud", "云端音频", cloudCount, current),
+    );
+  }
+
+  function buildLocalDownloadsPanel() {
+    const downloads = state.downloads;
+    const fragment = document.createDocumentFragment();
 
     if (downloads.loading && !downloads.items.length) {
       fragment.append(
@@ -11197,9 +11600,208 @@
     fragment.append(
       h("p", {
         class: "history-note",
-        text: "音频保存在本机，断网时也能打开。",
+        text: "本机音频删除后，已保存字幕和收听历史仍会保留；已转换为 Opus 的音频会标注音质。",
       }),
     );
+    return fragment;
+  }
+
+  function buildCloudDownloadsPanel() {
+    const cloud = state.downloads.cloud;
+    const fragment = document.createDocumentFragment();
+
+    if (!cloud.available) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("cloud")),
+          h("h3", { text: "当前客户端没有云端音频功能" }),
+          h("p", {
+            text: "更新客户端后，可以在这里查看 WebDAV 上已同步的音频。",
+          }),
+        ),
+      );
+      return fragment;
+    }
+
+    if (cloud.loading && !cloud.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "download-state", role: "status", "aria-live": "polite" },
+          h("span", { class: "spinner", "aria-hidden": "true" }),
+          h("p", { text: "正在读取云端音频…" }),
+        ),
+      );
+      return fragment;
+    }
+
+    if (cloud.error && !cloud.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("alert")),
+          h("h3", { text: "云端音频暂时读不到" }),
+          h("p", { text: cloud.error }),
+          h(
+            "div",
+            { class: "empty-state__actions" },
+            h(
+              "button",
+              {
+                class: "button button--small",
+                type: "button",
+                "data-action": "retry-cloud",
+              },
+              icon("refresh"),
+              "重试",
+            ),
+          ),
+        ),
+      );
+      return fragment;
+    }
+
+    if (!cloud.configured && !cloud.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("cloud")),
+          h("h3", { text: "云端音频还没有设置" }),
+          h("p", {
+            text: "在客户端设置中填写 WebDAV 地址后，Windows 上传的同步音频会出现在这里。",
+          }),
+          state.desktop.available
+            ? h(
+                "div",
+                { class: "empty-state__actions" },
+                h(
+                  "button",
+                  {
+                    class: "button button--small",
+                    type: "button",
+                    "data-desktop-action": "open-settings",
+                    "data-section": "webdav",
+                  },
+                  icon("sliders"),
+                  "打开同步设置",
+                ),
+              )
+            : null,
+        ),
+      );
+      return fragment;
+    }
+
+    if (!cloud.items.length) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("cloud")),
+          h("h3", { text: "云端还没有音频" }),
+          h("p", {
+            text: "在 Windows 上生成字幕后，会把配对音频压缩成 Opus 并同步到这里。删除后不会自动重新上传。",
+          }),
+        ),
+      );
+      return fragment;
+    }
+
+    if (cloud.error) {
+      fragment.append(
+        h(
+          "p",
+          { class: "download-inline-error", role: "alert" },
+          cloud.error,
+          h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-action": "retry-cloud",
+            },
+            "重试",
+          ),
+        ),
+      );
+    } else if (cloud.loading) {
+      fragment.append(
+        h("p", {
+          class: "history-note",
+          role: "status",
+          text: "正在刷新云端音频…",
+        }),
+      );
+    }
+
+    const list = h("div", { class: "history-list download-list" });
+    cloud.items.forEach((row) => list.appendChild(buildCloudDownloadRow(row)));
+    fragment.append(list);
+    fragment.append(
+      h("p", {
+        class: "history-note",
+        text: "云端音频通过 WebDAV 同步。删除只会移除同步音频，已保存字幕和收听历史仍会保留，也不会自动重新上传。",
+      }),
+    );
+    return fragment;
+  }
+
+  function buildDownloadsView() {
+    const downloads = state.downloads;
+    const cloud = downloads.cloud;
+    const tab = downloads.tab === "cloud" ? "cloud" : "local";
+    const head = buildPageHead({
+      eyebrow:
+        tab === "cloud" ? "WebDAV · 云端音频" : "离线收听 · 本机音频",
+      title: "已下载节目",
+      subtitle: !downloads.available
+        ? "下载功能只在 Android 或 Windows 客户端内可用。"
+        : tab === "cloud"
+          ? "WebDAV 上的同步音频。删除后不会自动重新上传；已保存字幕和收听历史会保留。"
+          : "音频保存在本机，打开后可以直接继续精听；已转换为 Opus 的音频会标注音质。",
+      side:
+        tab === "cloud"
+          ? cloud.loaded && cloud.items.length
+            ? h("span", { class: "history-count", text: `${cloud.items.length} 条` })
+            : null
+          : downloads.loaded && downloads.items.length
+            ? h("span", { class: "history-count", text: `${downloads.items.length} 条` })
+            : null,
+    });
+    const fragment = document.createDocumentFragment();
+    fragment.append(head);
+
+    if (!downloads.available) {
+      fragment.append(
+        h(
+          "div",
+          { class: "empty-state empty-state--compact" },
+          h("span", { class: "empty-state__icon" }, icon("download")),
+          h("h3", { text: "当前环境没有下载功能" }),
+          h("p", {
+            text: "音频下载和离线收听由客户端提供；在浏览器里仍然可以正常在线收听和导入字幕。",
+          }),
+          h(
+            "div",
+            { class: "empty-state__actions" },
+            h(
+              "a",
+              { class: "button button--small", href: "#/subscriptions" },
+              icon("rss"),
+              "浏览订阅节目",
+            ),
+          ),
+        ),
+      );
+      return fragment;
+    }
+
+    fragment.append(buildDownloadsTabs(tab));
+    fragment.append(tab === "cloud" ? buildCloudDownloadsPanel() : buildLocalDownloadsPanel());
     return fragment;
   }
 
@@ -11333,6 +11935,7 @@
     );
     if ([...busyIds].some((id) => state.downloads.busy.has(id))) return;
     for (const id of busyIds) state.downloads.busy.add(id);
+    state.downloads.version += 1;
     refreshDownloadButtons();
     showToast("正在下载音频…", { duration: 2400 });
 
@@ -11346,13 +11949,16 @@
       // original audioUrl field, which stays the public RSS URL.
       merged.audioUrl = payload.audioUrl;
       if (!merged.id) merged.id = canonicalId || [...busyIds][0] || "";
+      state.downloads.version += 1;
       let row = addDownloadedPodcast(merged);
       if (!row) {
-        await loadDownloads({ force: true });
+        await reloadDownloadsFromBackend();
         row =
           [...busyIds].map((id) => state.downloads.byId.get(id)).find(Boolean) || null;
       }
       if (!row) throw new Error("下载完成，但没有返回可播放的本地音频。");
+      const cloudRow = cloudPodcastForLocal(row);
+      if (cloudRow) cloudRow.localAvailable = true;
       showToast("音频已下载，可在「已下载」中收听。");
     } catch (error) {
       const message = desktopErrorText(error, "音频没有下载完成，请稍后再试。");
@@ -11365,14 +11971,273 @@
     }
   }
 
+  function switchDownloadsTab(value) {
+    const tab = value === "cloud" ? "cloud" : "local";
+    if (state.downloads.tab === tab) return;
+    state.downloads.tab = tab;
+    if (tab === "cloud") {
+      const cloud = state.downloads.cloud;
+      if (
+        cloud.available &&
+        !cloud.loading &&
+        (!cloud.loaded || cloud.stale || cloud.error)
+      ) {
+        void loadCloudPodcasts({
+          quiet: true,
+          force: cloud.stale || Boolean(cloud.error),
+        });
+      }
+    } else if (state.downloads.available) {
+      // A cloud download can add a local row while this tab is hidden.
+      void reloadDownloadsFromBackend();
+    }
+    renderView({
+      preserveScroll: true,
+      focusSelector: `[data-action="downloads-tab"][data-tab="${tab}"]`,
+    });
+  }
+
+  function detachPlaybackForDownload(row) {
+    if (!row || !state.active || state.active.kind !== "audio") return false;
+    const rowIds = new Set([row.id, row.canonicalId].filter(Boolean));
+    const activeIds = downloadIdCandidatesForPractice(state.active);
+    const rowLocal = localAudioSourceUrl(row.localAudioUrl);
+    const activeLocal = localAudioSourceUrl(state.active.localAudioUrl);
+    if (
+      !activeIds.some((id) => rowIds.has(id)) &&
+      !(rowLocal && activeLocal && rowLocal === activeLocal)
+    ) {
+      return false;
+    }
+
+    // Release the file before the native delete call: Windows refuses to remove
+    // a file that the audio element still holds open.
+    flushPlaybackProgress();
+    pauseAudio();
+    clearSystemMedia();
+    resumePlaybackAfterAudioSwap = "";
+    pendingListeningResume = null;
+    if (audio) {
+      audio.removeAttribute("src");
+      try {
+        audio.load();
+      } catch {
+        /* noop */
+      }
+    }
+    audioState.status = "";
+    audioState.statusKind = "";
+    const statusNode = $(".js-player-status");
+    if (statusNode) {
+      statusNode.textContent = "";
+      statusNode.classList.remove("is-error", "is-slow");
+    }
+    state.active.localAudioUrl = "";
+    delete state.active.downloadId;
+
+    // In-flight paired-audio and saved-transcript lookups can resolve after the
+    // file is gone; invalidate them and keep the subtitle text only.
+    const desktopId = desktopIdForPractice(state.active);
+    if (desktopId) {
+      state.desktop.audioLookups.delete(desktopId);
+      state.desktop.lookups.delete(desktopId);
+      state.desktop.lookupTokens.set(
+        desktopId,
+        (state.desktop.lookupTokens.get(desktopId) || 0) + 1,
+      );
+      const saved = state.desktop.saved.get(desktopId);
+      if (saved && saved.audioUrl) {
+        state.desktop.saved.set(desktopId, { ...saved, audioUrl: "" });
+      }
+    }
+    const record = state.transcriptRecords.get(state.active.key);
+    if (record) {
+      const sameEpisode = Boolean(desktopId && record.desktopId === desktopId);
+      const sameFile =
+        Boolean(rowLocal) && localAudioSourceUrl(record.audioUrl) === rowLocal;
+      if (sameEpisode || sameFile) {
+        record.audioUrl = null;
+        record.audioPaired = false;
+      }
+    }
+    return true;
+  }
+
+  async function removeDownloadedPodcast(rowId) {
+    const downloads = state.downloads;
+    const row =
+      downloads.byId.get(rowId) ||
+      downloads.items.find((item) => item.id === rowId);
+    if (!row || isDownloadBusy(downloads.deleting, row)) return;
+    const api = downloadsApi();
+    if (!api || typeof api.deleteDownloadedPodcast !== "function") {
+      showToast("当前客户端不能删除本机音频。", { tone: "error" });
+      return;
+    }
+    const title = row.title || "这条节目";
+    const confirmed = await askConfirm({
+      title: "删除本机音频？",
+      message: `「${title}」的本机音频会删除，之后可以重新下载。已保存字幕、收听历史和云端同步音频都会保留。`,
+      confirmLabel: "删除本机音频",
+    });
+    if (!confirmed) return;
+
+    const current =
+      downloads.byId.get(row.id) ||
+      downloads.items.find((item) => item.id === row.id);
+    if (!current) {
+      showToast("这条节目已经不在本机列表里。");
+      return;
+    }
+    if (isDownloadBusy(downloads.deleting, current)) return;
+
+    const busyIds = [current.id, current.canonicalId].filter(Boolean);
+    for (const id of busyIds) downloads.deleting.add(id);
+    downloads.version += 1;
+    state.downloads.cloud.version += 1;
+    state.downloads.cloud.stale = true;
+    // Detaching before the native call also keeps the active player from
+    // immediately falling back to the network source.
+    detachPlaybackForDownload(current);
+    if (state.view === "downloads") renderView({ preserveScroll: true });
+
+    try {
+      const removed = await api.deleteDownloadedPodcast(current.id);
+      if (!removed) {
+        showToast("没有删除本机音频，可能已经不存在；列表已刷新。", {
+          tone: "error",
+          duration: 6000,
+        });
+        await reloadDownloadsFromBackend();
+        return;
+      }
+      const cloudRow = cloudPodcastForLocal(current);
+      if (cloudRow) cloudRow.localAvailable = false;
+      downloads.version += 1;
+      removeDownloadedPodcastFromState(current);
+      refreshDownloadButtons();
+      showToast("本机音频已删除，已保存字幕和收听历史都还保留。");
+    } catch (error) {
+      showToast(desktopErrorText(error, "本机音频没有删除成功，请稍后再试。"), {
+        tone: "error",
+        duration: 6000,
+      });
+      console.warn("écoute: delete downloaded podcast failed", error);
+    } finally {
+      for (const id of busyIds) downloads.deleting.delete(id);
+      if (state.view === "downloads") renderView({ preserveScroll: true });
+    }
+  }
+
+  async function removeCloudPodcast(cloudId) {
+    const cloud = state.downloads.cloud;
+    const row = cloud.byId.get(cloudId) || cloud.items.find((item) => item.id === cloudId);
+    if (!row || cloud.deleting.has(row.id) || cloud.busy.has(row.id)) return;
+    const api = cloudDownloadsApi();
+    if (!api || typeof api.deleteCloudPodcast !== "function") {
+      showToast("当前客户端不能删除云端音频。", { tone: "error" });
+      return;
+    }
+    const title = row.title || "这条节目";
+    const confirmed = await askConfirm({
+      title: "删除云端音频？",
+      message: `「${title}」的同步音频会从 WebDAV 删除；本机下载、已保存字幕和收听历史都会保留。删除后不会自动重新上传。`,
+      confirmLabel: "删除云端音频",
+    });
+    if (!confirmed) return;
+
+    const current =
+      cloud.byId.get(row.id) || cloud.items.find((item) => item.id === row.id);
+    if (!current) {
+      showToast("这条云端音频已经不在列表里。");
+      return;
+    }
+    if (cloud.deleting.has(current.id) || cloud.busy.has(current.id)) return;
+
+    cloud.deleting.add(current.id);
+    cloud.version += 1;
+    cloud.stale = true;
+    if (state.view === "downloads") renderView({ preserveScroll: true });
+
+    try {
+      const removed = await api.deleteCloudPodcast(current.id);
+      if (!removed) {
+        showToast("没有删除云端音频，可能已经不存在；正在重新读取列表。", {
+          tone: "error",
+          duration: 6000,
+        });
+        await loadCloudPodcasts({ force: true, quiet: true });
+        return;
+      }
+      cloud.version += 1;
+      removeCloudPodcastFromState(current);
+      showToast("云端音频已删除，字幕和收听历史仍保留，也不会自动重新上传。");
+    } catch (error) {
+      showToast(desktopErrorText(error, "云端音频没有删除成功，请稍后再试。"), {
+        tone: "error",
+        duration: 6000,
+      });
+      console.warn("écoute: delete cloud podcast failed", error);
+    } finally {
+      cloud.deleting.delete(current.id);
+      if (state.view === "downloads") renderView({ preserveScroll: true });
+    }
+  }
+
+  async function downloadCloudPodcastToLocal(cloudId) {
+    const cloud = state.downloads.cloud;
+    const row = cloud.byId.get(cloudId) || cloud.items.find((item) => item.id === cloudId);
+    if (!row || cloud.busy.has(row.id) || cloud.deleting.has(row.id)) return;
+    if (!row.availableToDownload) {
+      showToast("同步对应字幕后可下载。", { tone: "error" });
+      return;
+    }
+    const api = cloudDownloadsApi();
+    if (!api || typeof api.downloadCloudPodcast !== "function") {
+      showToast("当前客户端不能下载云端音频。", { tone: "error" });
+      return;
+    }
+
+    cloud.busy.add(row.id);
+    if (state.view === "downloads") renderView({ preserveScroll: true });
+    try {
+      const downloaded = await api.downloadCloudPodcast(row.id);
+      if (!downloaded) {
+        showToast("云端音频没有下载完成，可能已在云端删除。", {
+          tone: "error",
+          duration: 6000,
+        });
+        return;
+      }
+      const current = cloud.byId.get(row.id);
+      if (current) current.localAvailable = true;
+      await reloadDownloadsFromBackend();
+      showToast("云端音频已下载到本机，可在「本机」中打开。");
+    } catch (error) {
+      showToast(desktopErrorText(error, "云端音频没有下载完成，请稍后再试。"), {
+        tone: "error",
+        duration: 6000,
+      });
+      console.warn("écoute: download cloud podcast failed", error);
+    } finally {
+      cloud.busy.delete(row.id);
+      if (state.view === "downloads") renderView({ preserveScroll: true });
+    }
+  }
+
   function initDownloads() {
     state.downloads.available = Boolean(downloadsApi());
+    state.downloads.cloud.available = Boolean(cloudDownloadsApi());
     for (const link of $all("[data-downloads-nav]")) {
       link.hidden = !state.downloads.available;
     }
     const mobileNav = $(".mobile-nav");
     if (mobileNav) mobileNav.classList.toggle("has-downloads", state.downloads.available);
-    if (state.downloads.available) void loadDownloads({ quiet: true });
+    // Reaching the downloads view always performs a fresh local read there, so
+    // the startup read (often before paired audio exists) is not reused.
+    if (state.downloads.available && state.view !== "downloads") {
+      void loadDownloads({ quiet: true });
+    }
   }
 
   async function ensurePracticeLocalAudio(practice) {
@@ -13492,6 +14357,28 @@
         );
         break;
       }
+      case "delete-downloaded": {
+        const rowId = trigger.dataset.downloadRowId || "";
+        if (rowId) void removeDownloadedPodcast(rowId);
+        break;
+      }
+      case "downloads-tab":
+        switchDownloadsTab(trigger.dataset.tab || "local");
+        break;
+      case "download-cloud": {
+        const cloudId = trigger.dataset.cloudId || "";
+        if (cloudId) void downloadCloudPodcastToLocal(cloudId);
+        break;
+      }
+      case "delete-cloud": {
+        const cloudId = trigger.dataset.cloudId || "";
+        if (cloudId) void removeCloudPodcast(cloudId);
+        break;
+      }
+      case "retry-cloud":
+        void loadCloudPodcasts({ force: true });
+        renderView({ preserveScroll: true });
+        break;
       case "download-audio": {
         const practice = practiceForDownloadTrigger(trigger);
         if (practice) void startDownloadAudio(practice);
@@ -13524,9 +14411,6 @@
           activatePractice(state.recommendation.practice, "recommendation");
           showToast("已载入今日推荐。");
         }
-        break;
-      case "use-demo":
-        activateDemo();
         break;
       case "open-captions":
         openCaptionDialog(state.active);
@@ -13732,6 +14616,7 @@
       state.calendarCursor = startOfMonth(new Date());
     }
     initDownloads();
+    if (state.view === "downloads") void reloadDownloadsFromBackend();
     if (state.active !== demo) void ensurePracticeLocalAudio(state.active);
 
     updateNavigation();

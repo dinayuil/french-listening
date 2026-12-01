@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -112,8 +112,8 @@ test('capture keeps exact bytes, retain is stable, and a restart replays them', 
 
   assert.deepEqual(Object.keys(cache).sort(), [
     'bind', 'capture', 'close', 'discard', 'forTranscript', 'inheritTranscript',
-    'originalForTranscript', 'resolveRequest', 'retain', 'syncTranscriptAudio',
-    'syncedForTranscript',
+    'originalForTranscript', 'removeEpisodeAudio', 'resolveRequest', 'retain',
+    'syncTranscriptAudio', 'syncedForTranscript',
   ]);
 
   const draft = await cache.capture('https://cdn.example.test/episode.mp3', {});
@@ -849,4 +849,169 @@ test('a synced copy is stored only when size, hash and container are right', asy
     /prepare must be a function/);
   await assert.rejects(cache.syncTranscriptAudio('nope', async () => null),
     /Invalid transcript revision/);
+});
+
+test('removeEpisodeAudio deletes one episode and keeps unrelated audio and metadata', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const bytes = audioBytes('episode to remove');
+  const otherBytes = audioBytes('unrelated episode');
+  const download = fakeDownload(async ({ url, destination }) => {
+    const contents = url.includes('other') ? otherBytes : bytes;
+    await writeFile(destination, contents, { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  // A standalone download lives under the episode id with empty text.
+  const standalone = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(standalone.audioUrl, { id: ID, text: '' });
+  await cache.retain(standalone.audioUrl, { id: ID, text: '' });
+  const standalonePath = (await cache.resolveRequest(standalone.audioUrl)).filePath;
+
+  // The exact transcript original and a synced Opus copy of the same episode.
+  const transcript = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(transcript.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(transcript.audioUrl, { id: ID, text: TEXT, revision: REVISION });
+  const transcriptPath = (await cache.originalForTranscript({
+    id: ID, text: TEXT, revision: REVISION,
+  })).filePath;
+  const syncedBytes = oggBytes('synced copy to remove');
+  const synced = await cache.syncTranscriptAudio(REVISION, prepareFrom(syncedBytes));
+  const syncedPath = (await cache.resolveRequest(synced.audioUrl)).filePath;
+
+  // Another episode must be untouched, including its own revision pin/synced copy.
+  const OTHER_ID = 'https://example.test/episodes/other-show/1';
+  const OTHER_TEXT = `${TEXT}Autre émission.`;
+  const OTHER_REVISION = 'd'.repeat(64);
+  const other = await cache.capture('https://cdn.example.test/other.mp3', {});
+  await cache.bind(other.audioUrl, { id: OTHER_ID, text: OTHER_TEXT });
+  await cache.retain(other.audioUrl, { id: OTHER_ID, text: OTHER_TEXT, revision: OTHER_REVISION });
+  const otherBytesSynced = oggBytes('unrelated synced copy');
+  const otherSynced = await cache.syncTranscriptAudio(OTHER_REVISION, prepareFrom(otherBytesSynced));
+
+  // Subtitle/history/sync side data lives outside the removed roots.
+  const linksDir = join(dataDir, 'episode-audio', 'revision-links');
+  await mkdir(linksDir, { recursive: true });
+  await writeFile(join(linksDir, REVISION), 'e'.repeat(64), 'utf8');
+  const subtitlesDir = join(dataDir, 'subtitles');
+  await mkdir(subtitlesDir, { recursive: true });
+  await writeFile(join(subtitlesDir, 'episode.vtt'), TEXT, 'utf8');
+  await writeFile(join(dataDir, 'history.json'), '[]', 'utf8');
+
+  assert.equal(await cache.removeEpisodeAudio(ID, [
+    { id: ID, text: TEXT, revision: REVISION },
+  ]), true);
+
+  // Every capability handed out for the removed episode stops resolving.
+  assert.equal(await cache.resolveRequest(standalone.audioUrl), null);
+  assert.equal(await cache.resolveRequest(transcript.audioUrl), null);
+  assert.equal(await cache.resolveRequest(synced.audioUrl), null);
+  assert.equal(await cache.forTranscript({ id: ID, text: '' }), null);
+  assert.equal(await cache.forTranscript({ id: ID, text: TEXT }), null);
+  assert.equal(await cache.originalForTranscript({
+    id: ID, text: TEXT, revision: REVISION,
+  }), null);
+  assert.equal(await cache.syncedForTranscript(REVISION), null);
+  assert.equal(await exists(standalonePath), false);
+  assert.equal(await exists(transcriptPath), false);
+  assert.equal(await exists(syncedPath), false);
+  assert.equal(await exists(join(dataDir, 'episode-audio', 'revisions', `${REVISION}.json`)), false);
+  assert.equal(await exists(join(dataDir, 'episode-audio', 'synced', REVISION)), false);
+
+  // The unrelated episode still plays and its cached copies survive.
+  assert.deepEqual(await readFile((await cache.resolveRequest(other.audioUrl)).filePath), otherBytes);
+  assert.deepEqual(
+    await readFile((await cache.resolveRequest(otherSynced.audioUrl)).filePath),
+    otherBytesSynced,
+  );
+  assert.ok(await cache.forTranscript({ id: OTHER_ID, text: OTHER_TEXT, revision: OTHER_REVISION }));
+  assert.ok(await cache.syncedForTranscript(OTHER_REVISION));
+  assert.equal(await exists(join(dataDir, 'episode-audio', 'revisions', `${OTHER_REVISION}.json`)), true);
+
+  // Side data outside the audio cache is kept.
+  assert.equal(await readFile(join(linksDir, REVISION), 'utf8'), 'e'.repeat(64));
+  assert.equal(await readFile(join(subtitlesDir, 'episode.vtt'), 'utf8'), TEXT);
+  assert.equal(await readFile(join(dataDir, 'history.json'), 'utf8'), '[]');
+
+  // A repeated request frees nothing and stays harmless, including after close.
+  assert.equal(await cache.removeEpisodeAudio(ID, [
+    { id: ID, text: TEXT, revision: REVISION },
+  ]), false);
+  await cache.close();
+  assert.equal(await cache.removeEpisodeAudio(ID, []), false);
+});
+
+test('removeEpisodeAudio follows an older pinned native digest and alias ids', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const bytes = [audioBytes('original text'), audioBytes('alias text'), audioBytes('other')];
+  let index = 0;
+  const download = fakeDownload(async ({ destination }) => {
+    await writeFile(destination, bytes[index++], { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  // The first revision is retained for the original French text, then a
+  // translation-only save pins the next revision to the same immutable bytes.
+  const source = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(source.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(source.audioUrl, { id: ID, text: TEXT, revision: REVISION });
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT, revision: REVISION },
+    { id: ID, text: TEXT, revision: NEXT_REVISION },
+  ), true);
+  const pinnedPath = (await cache.originalForTranscript({
+    id: ID, text: TEXT, revision: NEXT_REVISION,
+  })).filePath;
+
+  // A historical record may carry an id alias that parses to the same episode.
+  const ALIAS_ID = 'https://example.test/episodes/hugo-decrypte/alias';
+  const ALIAS_TEXT = `${TEXT}Alias.`;
+  const ALIAS_REVISION = 'e'.repeat(64);
+  const alias = await cache.capture('https://cdn.example.test/alias.mp3', {});
+  await cache.bind(alias.audioUrl, { id: ALIAS_ID, text: ALIAS_TEXT });
+  await cache.retain(alias.audioUrl, { id: ALIAS_ID, text: ALIAS_TEXT, revision: ALIAS_REVISION });
+  const aliasPath = (await cache.resolveRequest(alias.audioUrl)).filePath;
+
+  const OTHER_ID = 'https://example.test/episodes/another/1';
+  const OTHER_TEXT = 'Une autre émission.';
+  const OTHER_REVISION = 'f'.repeat(64);
+  const other = await cache.capture('https://cdn.example.test/other.mp3', {});
+  await cache.bind(other.audioUrl, { id: OTHER_ID, text: OTHER_TEXT });
+  await cache.retain(other.audioUrl, { id: OTHER_ID, text: OTHER_TEXT, revision: OTHER_REVISION });
+
+  // The current local record now has edited French text (a key with no store);
+  // its revision pin points at the older native digest that must be followed.
+  const edited = TEXT.replace('sujet', 'thème');
+  assert.equal(await cache.removeEpisodeAudio(ID, [
+    { id: ID, text: edited, revision: NEXT_REVISION },
+    { id: ALIAS_ID, text: ALIAS_TEXT, revision: ALIAS_REVISION },
+  ]), true);
+
+  // The pinned bytes under the older digest are gone even though that digest
+  // was not one of the supplied text keys, and the live capability is gone too.
+  assert.equal(await exists(pinnedPath), false);
+  assert.equal(await cache.resolveRequest(source.audioUrl), null);
+  assert.equal(await cache.originalForTranscript({
+    id: ID, text: TEXT, revision: NEXT_REVISION,
+  }), null);
+  assert.equal(await cache.originalForTranscript({
+    id: ID, text: TEXT, revision: REVISION,
+  }), null);
+  assert.equal(await cache.forTranscript({ id: ID, text: TEXT }), null);
+  assert.equal(await exists(join(dataDir, 'episode-audio', 'revisions', `${NEXT_REVISION}.json`)), false);
+
+  // The alias store and its revision pin are removed too.
+  assert.equal(await cache.resolveRequest(alias.audioUrl), null);
+  assert.equal(await cache.forTranscript({ id: ALIAS_ID, text: ALIAS_TEXT }), null);
+  assert.equal(await exists(aliasPath), false);
+  assert.equal(await exists(join(dataDir, 'episode-audio', 'revisions', `${ALIAS_REVISION}.json`)), false);
+
+  // The unrelated episode survives.
+  assert.ok(await cache.resolveRequest(other.audioUrl));
+  assert.ok(await cache.forTranscript({
+    id: OTHER_ID, text: OTHER_TEXT, revision: OTHER_REVISION,
+  }));
 });

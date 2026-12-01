@@ -215,7 +215,7 @@ export function createAndroidHost({
   const episodeAudio = createEpisodeAudioCache({ dataDir, downloadAudio: downloadPodcastAudio });
   const transcriptAudio = createTranscriptAudio({ dataDir, library, episodeAudio });
   const downloadsService = downloadsOverride
-    ?? createPodcastDownloads({ dataDir, episodeAudio, library, pairedAudio: transcriptAudio.getLocalAudio });
+    ?? createPodcastDownloads({ dataDir, episodeAudio, library, pairedAudio: transcriptAudio.describeLocalAudio });
 
   const appInfo = normalizeAppInfo(appInfoOverride ?? {});
   const updateFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
@@ -247,6 +247,10 @@ export function createAndroidHost({
     ['translationParagraphs', input => translationParagraphs(input)],
     ['listDownloadedPodcasts', () => downloadsService.list()],
     ['downloadPodcast', episode => downloadsService.download(episode)],
+    ['listCloudPodcasts', transcriptAudio.listCloudPodcasts],
+    ['downloadCloudPodcast', transcriptAudio.downloadCloudPodcast],
+    ['deleteCloudPodcast', transcriptAudio.deleteCloudPodcast],
+    ['deleteDownloadedPodcast', id => transcriptAudio.deleteDownloadedPodcast(id, downloadsService)],
     // Version/build metadata comes from the staged package.json plus the
     // optional build-info.json written by android/prepare.mjs.
     ['getUpdateInfo', () => updateService.getInfo()],

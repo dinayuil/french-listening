@@ -85,6 +85,10 @@
     translationParagraphs: (input) => rpc("translationParagraphs", input),
     listDownloadedPodcasts: () => rpc("listDownloadedPodcasts"),
     downloadPodcast: (episode) => rpc("downloadPodcast", episode),
+    listCloudPodcasts: () => rpc("listCloudPodcasts"),
+    downloadCloudPodcast: (id) => rpc("downloadCloudPodcast", id),
+    deleteCloudPodcast: (id) => rpc("deleteCloudPodcast", id),
+    deleteDownloadedPodcast: (id) => rpc("deleteDownloadedPodcast", id),
     getUpdateInfo: () => rpc("getUpdateInfo"),
     checkForUpdates: () => rpc("checkForUpdates"),
   });

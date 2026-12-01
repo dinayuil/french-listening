@@ -12,6 +12,7 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.location
     'getUpdateInfo', 'checkForUpdates',
     'discardAudioSnapshot',
     'listDownloadedPodcasts', 'downloadPodcast',
+    'listCloudPodcasts', 'downloadCloudPodcast', 'deleteCloudPodcast', 'deleteDownloadedPodcast',
   ];
   const api = Object.fromEntries(
     methods.map(method => [method, payload => ipcRenderer.invoke(`ecoute:${method}`, payload)]),
