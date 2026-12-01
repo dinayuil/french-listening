@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,6 +7,9 @@ import test from 'node:test';
 import { createEpisodeAudioCache } from './audio-cache.mjs';
 
 const ID = 'https://example.test/episodes/hugo-decrypte/1';
+const REVISION = 'a'.repeat(64);
+const NEXT_REVISION = 'b'.repeat(64);
+const OTHER_REVISION = 'c'.repeat(64);
 const TEXT = [
   'WEBVTT',
   '',
@@ -76,6 +79,26 @@ function audioBytes(seed) {
   ]);
 }
 
+function sha256Hex(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+// Enough of an Ogg container for the cache's magic check; the real encoder is
+// covered by audio-encode.test.mjs.
+function oggBytes(seed) {
+  return Buffer.concat([Buffer.from('OggS'), Buffer.from(seed), randomBytes(48)]);
+}
+
+function prepareFrom(bytes, profile = 'opus-24-mono') {
+  const prepare = async staging => {
+    prepare.calls += 1;
+    await writeFile(staging, bytes, { flag: 'wx' });
+    return { sha256: sha256Hex(bytes), size: bytes.length, profile };
+  };
+  prepare.calls = 0;
+  return prepare;
+}
+
 test('capture keeps exact bytes, retain is stable, and a restart replays them', async t => {
   const dataDir = await temporaryDirectory(t);
   const bytes = audioBytes('first download with ads');
@@ -89,7 +112,8 @@ test('capture keeps exact bytes, retain is stable, and a restart replays them', 
 
   assert.deepEqual(Object.keys(cache).sort(), [
     'bind', 'capture', 'close', 'discard', 'forTranscript', 'inheritTranscript',
-    'resolveRequest', 'retain',
+    'originalForTranscript', 'resolveRequest', 'retain', 'syncTranscriptAudio',
+    'syncedForTranscript',
   ]);
 
   const draft = await cache.capture('https://cdn.example.test/episode.mp3', {});
@@ -495,4 +519,334 @@ test('generic binary downloads get a safe audio type and capabilities stay priva
   await cache.close();
   await assert.rejects(cache.capture('https://cdn.example.test/episode.mp3', {}), /closed/);
   assert.equal(await cache.forTranscript({ id: ID, text: TEXT }), null);
+});
+
+test('a pinned revision keeps its own capture when the same text is captured again', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const streams = [audioBytes('first ads stream'), audioBytes('second ads stream, longer')];
+  let index = 0;
+  const download = fakeDownload(async ({ destination }) => {
+    await writeFile(destination, streams[index++], { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  const first = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(first.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(first.audioUrl, { id: ID, text: TEXT, revision: REVISION });
+  const pinnedFirst = await cache.originalForTranscript({ id: ID, text: TEXT, revision: REVISION });
+  assert.equal(pinnedFirst.size, streams[0].length);
+  assert.equal(pinnedFirst.contentType, 'audio/mpeg');
+  assert.deepEqual(await readFile(pinnedFirst.filePath), streams[0]);
+
+  // The same id and French text, captured again with different ads.
+  const second = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(second.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(second.audioUrl, { id: ID, text: TEXT, revision: NEXT_REVISION });
+
+  const pinnedSecond = await cache.originalForTranscript({ id: ID, text: TEXT, revision: NEXT_REVISION });
+  assert.notEqual(pinnedSecond.filePath, pinnedFirst.filePath);
+  assert.deepEqual(await readFile(pinnedFirst.filePath), streams[0]);
+  assert.deepEqual(await readFile(pinnedSecond.filePath), streams[1]);
+
+  // Playback by confirmed revision follows its own pin, while a legacy lookup
+  // without one keeps returning the newest confirmation for the text.
+  const firstUrl = await cache.forTranscript({ id: ID, text: TEXT, revision: REVISION });
+  const secondUrl = await cache.forTranscript({ id: ID, text: TEXT, revision: NEXT_REVISION });
+  assert.notEqual(firstUrl, secondUrl);
+  assert.deepEqual(await readFile((await cache.resolveRequest(firstUrl)).filePath), streams[0]);
+  assert.deepEqual(await readFile((await cache.resolveRequest(secondUrl)).filePath), streams[1]);
+  const legacyUrl = await cache.forTranscript({ id: ID, text: TEXT });
+  assert.deepEqual(await readFile((await cache.resolveRequest(legacyUrl)).filePath), streams[1]);
+
+  // A different incoming revision has no pin and must not borrow a capture the
+  // native marker already attributes to another revision. Only a malformed or
+  // missing revision keeps the legacy text-key fallback.
+  assert.equal(await cache.forTranscript({ id: ID, text: TEXT, revision: OTHER_REVISION }), null);
+  const malformedUrl = await cache.forTranscript({ id: ID, text: TEXT, revision: 'not-a-revision' });
+  assert.deepEqual(await readFile((await cache.resolveRequest(malformedUrl)).filePath), streams[1]);
+  assert.equal(await cache.originalForTranscript({
+    id: ID, text: TEXT.replace('sujet', 'thème'), revision: OTHER_REVISION,
+  }), null);
+
+  // The pins survive a restart and need no download.
+  await cache.close();
+  const restarted = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download during replay'); },
+  });
+  t.after(() => restarted.close());
+  assert.deepEqual(
+    await readFile((await restarted.originalForTranscript({
+      id: ID, text: TEXT, revision: REVISION,
+    })).filePath),
+    streams[0],
+  );
+  assert.deepEqual(
+    await readFile((await restarted.originalForTranscript({
+      id: ID, text: TEXT, revision: NEXT_REVISION,
+    })).filePath),
+    streams[1],
+  );
+  assert.equal(index, 2);
+});
+
+test('a known local capture never stands in for a different incoming revision', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const bytes = audioBytes('local capture');
+  const download = fakeDownload(async ({ destination }) => {
+    await writeFile(destination, bytes, { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  const draft = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(draft.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(draft.audioUrl, { id: ID, text: TEXT, revision: REVISION });
+  assert.ok(await cache.originalForTranscript({ id: ID, text: TEXT, revision: REVISION }));
+
+  // Same id and French text, different incoming revision: the native marker
+  // already says this audio belongs to REVISION, so nothing is borrowed.
+  assert.equal(await cache.originalForTranscript({
+    id: ID, text: TEXT, revision: NEXT_REVISION,
+  }), null);
+  assert.equal(await cache.forTranscript({ id: ID, text: TEXT, revision: NEXT_REVISION }), null);
+
+  // Inheriting an unknown previous revision must not pair it with the capture
+  // either, so the edit gets no pinned copy.
+  const edited = TEXT.replace('sujet', 'thème');
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT, revision: OTHER_REVISION },
+    { id: ID, text: edited, revision: 'd'.repeat(64) },
+  ), false);
+  assert.equal(await cache.originalForTranscript({
+    id: ID, text: edited, revision: 'd'.repeat(64),
+  }), null);
+
+  // The local revision and a legacy lookup without a revision still resolve.
+  assert.ok(await cache.forTranscript({ id: ID, text: TEXT, revision: REVISION }));
+  assert.ok(await cache.forTranscript({ id: ID, text: TEXT }));
+
+  // A marker written before revisions existed stays a generic fallback.
+  const legacyText = `${TEXT}Fin.`;
+  const legacyDraft = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(legacyDraft.audioUrl, { id: ID, text: legacyText });
+  await cache.retain(legacyDraft.audioUrl, { id: ID, text: legacyText });
+  assert.deepEqual(
+    await readFile((await cache.originalForTranscript({
+      id: ID, text: legacyText, revision: NEXT_REVISION,
+    })).filePath),
+    bytes,
+  );
+
+  // The guard is persisted, not only kept in memory.
+  await cache.close();
+  const restarted = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download during replay'); },
+  });
+  t.after(() => restarted.close());
+  assert.equal(await restarted.originalForTranscript({
+    id: ID, text: TEXT, revision: NEXT_REVISION,
+  }), null);
+  assert.deepEqual(
+    await readFile((await restarted.originalForTranscript({
+      id: ID, text: TEXT, revision: REVISION,
+    })).filePath),
+    bytes,
+  );
+});
+
+test('an edited revision inherits the pinned native stream without a new download', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const bytes = audioBytes('the exact source stream');
+  const download = fakeDownload(async ({ destination }) => {
+    await writeFile(destination, bytes, { flag: 'wx' });
+    return { contentType: 'audio/mpeg' };
+  });
+
+  const cache = createEpisodeAudioCache({ dataDir, downloadAudio: download.download });
+  t.after(() => cache.close());
+
+  const draft = await cache.capture('https://cdn.example.test/episode.mp3', {});
+  await cache.bind(draft.audioUrl, { id: ID, text: TEXT });
+  await cache.retain(draft.audioUrl, { id: ID, text: TEXT, revision: REVISION });
+
+  const edited = TEXT.replace('sujet', 'thème');
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT, revision: REVISION },
+    { id: ID, text: edited, revision: NEXT_REVISION },
+  ), true);
+
+  const pinned = await cache.originalForTranscript({ id: ID, text: edited, revision: NEXT_REVISION });
+  assert.deepEqual(await readFile(pinned.filePath), bytes);
+  assert.deepEqual(
+    await readFile((await cache.originalForTranscript({ id: ID, text: edited })).filePath),
+    bytes,
+  );
+  assert.equal(download.calls.length, 1);
+
+  // A translation-only edit only adds a revision marker referencing the same
+  // immutable store version; no native file is written.
+  const storeDir = join(dataDir, 'episode-audio', 'store');
+  const revisionsDir = join(dataDir, 'episode-audio', 'revisions');
+  const storedBefore = (await listFiles(storeDir)).length;
+  assert.equal(await cache.inheritTranscript(
+    { id: ID, text: TEXT, revision: REVISION },
+    { id: ID, text: TEXT, revision: OTHER_REVISION },
+  ), true);
+  assert.equal((await listFiles(storeDir)).length, storedBefore);
+  assert.equal((await listFiles(revisionsDir)).length, 3);
+  assert.deepEqual(
+    await readFile((await cache.originalForTranscript({
+      id: ID, text: TEXT, revision: OTHER_REVISION,
+    })).filePath),
+    bytes,
+  );
+
+  await cache.close();
+  const restarted = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download during replay'); },
+  });
+  t.after(() => restarted.close());
+  assert.deepEqual(
+    await readFile((await restarted.originalForTranscript({
+      id: ID, text: edited, revision: NEXT_REVISION,
+    })).filePath),
+    bytes,
+  );
+  assert.deepEqual(
+    await readFile((await restarted.originalForTranscript({
+      id: ID, text: TEXT, revision: OTHER_REVISION,
+    })).filePath),
+    bytes,
+  );
+  assert.equal(download.calls.length, 1);
+});
+
+test('synced audio is encoded once, verified, and replayed after a restart', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const encoded = oggBytes('small opus stream');
+  const prepare = prepareFrom(encoded);
+
+  const cache = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download for a synced copy'); },
+  });
+  t.after(() => cache.close());
+
+  assert.equal(await cache.syncedForTranscript(REVISION), null);
+  const descriptor = await cache.syncTranscriptAudio(REVISION, prepare);
+  assert.match(descriptor.audioUrl, /^\/desktop-audio\/[0-9a-f]{32}$/);
+  assert.equal(descriptor.sha256, sha256Hex(encoded));
+  assert.equal(descriptor.size, encoded.length);
+  assert.equal(descriptor.profile, 'opus-24-mono');
+  assert.equal(prepare.calls, 1);
+
+  // An already-stored revision answers without encoding again.
+  const duplicate = await cache.syncTranscriptAudio(REVISION, async () => {
+    throw new Error('must not encode twice');
+  });
+  assert.deepEqual(duplicate, descriptor);
+  assert.deepEqual(await cache.syncedForTranscript(REVISION), descriptor);
+
+  const resolved = await cache.resolveRequest(descriptor.audioUrl);
+  assert.equal(resolved.contentType, 'audio/ogg');
+  assert.deepEqual(await readFile(resolved.filePath), encoded);
+  assert.equal(await cache.discard(descriptor.audioUrl), false, 'synced audio is retained');
+  assert.deepEqual(await listFiles(join(dataDir, 'episode-audio', 'drafts')), []);
+
+  await cache.close();
+  const restarted = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download during replay'); },
+  });
+  t.after(() => restarted.close());
+  const replay = await restarted.syncedForTranscript(REVISION);
+  assert.equal(replay.sha256, descriptor.sha256);
+  assert.equal(replay.size, descriptor.size);
+  assert.equal(replay.profile, descriptor.profile);
+  assert.deepEqual(await readFile((await restarted.resolveRequest(replay.audioUrl)).filePath), encoded);
+
+  // The exact original store was never created by a synced copy.
+  assert.equal(await exists(join(dataDir, 'episode-audio', 'store')), false);
+  assert.equal(await restarted.syncedForTranscript(OTHER_REVISION), null);
+  await assert.rejects(restarted.syncedForTranscript('nope'), /Invalid transcript revision/);
+});
+
+test('concurrent syncs for one revision encode exactly once', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const encoded = oggBytes('concurrent opus stream');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const prepare = async staging => {
+    calls += 1;
+    await gate;
+    await writeFile(staging, encoded, { flag: 'wx' });
+    return { sha256: sha256Hex(encoded), size: encoded.length, profile: 'opus-32-stereo' };
+  };
+
+  const cache = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download'); },
+  });
+  t.after(() => cache.close());
+
+  const first = cache.syncTranscriptAudio(REVISION, prepare);
+  const second = cache.syncTranscriptAudio(REVISION, prepare);
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(a.audioUrl, b.audioUrl);
+  assert.equal(a.profile, 'opus-32-stereo');
+  assert.deepEqual(a, await cache.syncedForTranscript(REVISION));
+});
+
+test('a synced copy is stored only when size, hash and container are right', async t => {
+  const dataDir = await temporaryDirectory(t);
+  const encoded = oggBytes('verified opus stream');
+  const cache = createEpisodeAudioCache({
+    dataDir,
+    downloadAudio: async () => { throw new Error('must not download'); },
+  });
+  t.after(() => cache.close());
+
+  const syncedDir = join(dataDir, 'episode-audio', 'synced');
+  const draftsDir = join(dataDir, 'episode-audio', 'drafts');
+
+  await assert.rejects(cache.syncTranscriptAudio(REVISION, async staging => {
+    await writeFile(staging, encoded, { flag: 'wx' });
+    return { sha256: 'f'.repeat(64), size: encoded.length, profile: 'opus-24-mono' };
+  }), /hash does not match/);
+  assert.equal(await cache.syncedForTranscript(REVISION), null);
+  assert.equal(await exists(syncedDir), false);
+
+  const notOgg = Buffer.from('this is definitely not an Ogg container');
+  await assert.rejects(cache.syncTranscriptAudio(REVISION, async staging => {
+    await writeFile(staging, notOgg, { flag: 'wx' });
+    return { sha256: sha256Hex(notOgg), size: notOgg.length, profile: 'opus-24-mono' };
+  }), /not an Ogg file/);
+
+  await assert.rejects(cache.syncTranscriptAudio(REVISION, async staging => {
+    await writeFile(staging, encoded, { flag: 'wx' });
+    return { sha256: sha256Hex(encoded), size: encoded.length + 1, profile: 'opus-24-mono' };
+  }), /size does not match/);
+
+  assert.equal(await exists(syncedDir), false);
+  assert.deepEqual(await listFiles(draftsDir), [], 'failed encodes leave no staging file');
+
+  // The caller may legitimately have no audio to offer.
+  assert.equal(await cache.syncTranscriptAudio(REVISION, async () => null), null);
+  assert.equal(await cache.syncedForTranscript(REVISION), null);
+
+  await assert.rejects(cache.syncTranscriptAudio(REVISION, 'not a function'),
+    /prepare must be a function/);
+  await assert.rejects(cache.syncTranscriptAudio('nope', async () => null),
+    /Invalid transcript revision/);
 });
