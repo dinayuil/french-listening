@@ -67,6 +67,12 @@ async function startFakeDav({
   const files = new Map();
   const collections = new Set(['/dav/']);
   const faults = { PUT: 0, MKCOL: 0, PROPFIND: 0, HEAD: 0, GET: 0 };
+  // A one-shot failure for an exact method and path, so a test can fail one
+  // request (for example a manifest PUT) without touching the others.
+  const pathFaults = new Map();
+  // A one-shot side effect before an exact PUT, so a test can simulate another
+  // device publishing the same immutable name during the request.
+  const beforePut = new Map();
   const requests = [];
   const log = [];
   const mkcols = [];
@@ -87,6 +93,13 @@ async function startFakeDav({
     if (requireAuth && request.headers.authorization !== BASIC) {
       unauthorized += 1;
       response.writeHead(401).end();
+      return;
+    }
+
+    const routeKey = `${request.method} ${path}`;
+    if ((pathFaults.get(routeKey) ?? 0) > 0) {
+      pathFaults.set(routeKey, pathFaults.get(routeKey) - 1);
+      response.writeHead(500).end('injected failure');
       return;
     }
 
@@ -158,6 +171,11 @@ async function startFakeDav({
     }
 
     if (request.method === 'PUT') {
+      const hook = beforePut.get(path);
+      if (hook) {
+        beforePut.delete(path);
+        await hook();
+      }
       if (request.headers['if-none-match'] === '*' && files.has(path)) {
         response.writeHead(412).end();
         return;
@@ -215,6 +233,8 @@ async function startFakeDav({
     deletes,
     sizeOverrides,
     served,
+    pathFaults,
+    beforePut,
     get puts() { return puts; },
     get unauthorized() { return unauthorized; },
     close: () => new Promise(resolve => server.close(resolve)),
@@ -263,7 +283,8 @@ test('confirmed records persist locally and settings never expose the password',
     'getWebdavSettings', 'isTranscriptAudioDeleted', 'linkTranscriptAudio',
     'listCurrentTranscripts', 'listDeletedAudioEpisodes', 'listTranscriptAudioRevisions',
     'listTranscriptRevisions', 'saveTranscript', 'setWebdavSettings',
-    'syncTranscripts', 'testWebdav', 'updateTranscript', 'uploadTranscriptAudio',
+    'syncTranscripts', 'testWebdav', 'updateTranscript', 'uploadPodcastAudio',
+    'uploadTranscriptAudio',
   ]);
   assert.equal('saveDraft' in client, false);
   assert.equal(await client.getTranscript('missing'), null);
@@ -2371,4 +2392,447 @@ test('deletion refuses invalid or stale-scope input before networking and never 
   });
   assert.deepEqual(finalDelete.reclaimed, [digest]);
   assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), false);
+});
+
+test('manual upload publishes a fresh saved revision without audio sync enabled', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const reader = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  // Automatic audio publishing stays off; the explicit profile is enough.
+  await settings(client, server);
+  await settings(reader, server);
+
+  const id = JSON.stringify(['rss', 'https://example.test/feed.xml', 'fresh']);
+  const saved = await client.saveTranscript({
+    id, title: 'Fresh', source: 'https://example.test/feed.xml', text: 'Bonjour',
+  });
+  const bytes = audioBytes(21, 17000);
+  const filePath = await audioSource(t, bytes, 'fresh.ogg');
+  const digest = sha256(bytes);
+  const expectedSettings = await client.getWebdavSettings();
+  assert.equal(expectedSettings.audioSyncProfile, undefined);
+
+  const manifest = {
+    revision: saved.revision,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+  };
+  assert.deepEqual(await client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  }), { manifest, uploaded: true });
+
+  // The saved subtitle sidecar is readable by a device that never synced it.
+  const remoteRecord = `/dav/french-listening/transcripts/${saved.revision}.json`;
+  assert.deepEqual(JSON.parse(server.files.get(remoteRecord).toString('utf8')), record(saved));
+  assert.deepEqual(await reader.getRemoteTranscriptRevision(saved.revision), saved);
+
+  // A regular v1 manifest, so an existing 0.2.4 reader sees exactly its usual
+  // shape and no deletion field.
+  const manifestPath = `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`;
+  assert.deepEqual(JSON.parse(server.files.get(manifestPath).toString('utf8')), {
+    v: 1, ...manifest,
+  });
+  assert.deepEqual(await reader.getTranscriptAudioManifest(saved.revision), manifest);
+  const destination = join(dirB, 'fresh.ogg');
+  await reader.downloadTranscriptAudio(manifest, destination);
+  assert.deepEqual(await readFile(destination), bytes);
+
+  // No deletion state is invented for a row that never had any.
+  assert.equal(server.files.has(`${AUDIO_DELETION_FOLDER}${sha256(id)}.json`), false);
+  assert.equal(await reader.isTranscriptAudioDeleted(id), false);
+
+  // Repeating the manual sync writes nothing and reports no change.
+  const puts = server.puts;
+  assert.deepEqual(await client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  }), { manifest, uploaded: false });
+  assert.equal(server.puts, puts);
+  assert.deepEqual(manifestFiles(server), [manifestPath]);
+  assert.deepEqual(blobFiles(server), [`${AUDIO_BLOB_FOLDER}${digest}.ogg`]);
+});
+
+test('manual upload restores a deleted revision and clears its episode marker', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dirA = await temporaryDirectory(t);
+  const dirB = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir: dirA, safeStorage: fakeSafeStorage() });
+  const reader = createTranscriptLibrary({ dataDir: dirB, safeStorage: fakeSafeStorage() });
+  await audioSettings(client, server, 'opus-32-stereo');
+  await settings(reader, server);
+
+  const id = JSON.stringify(['rss', 'https://example.test/feed.xml', 'restore']);
+  const saved = await client.saveTranscript({
+    id, title: 'Restore', source: 'Radio', text: 'Bonjour',
+  });
+  const bytes = audioBytes(22, 26000);
+  const filePath = await audioSource(t, bytes, 'restore.ogg');
+  const digest = sha256(bytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: digest, size: bytes.length, profile: 'opus-32-stereo',
+  });
+  const expectedSettings = await client.getWebdavSettings();
+  const removed = await client.deleteTranscriptAudio([saved.revision], {
+    episodeId: id, expectedSettings,
+  });
+  assert.deepEqual(removed.reclaimed, [digest]);
+  const markerPath = `${AUDIO_DELETION_FOLDER}${sha256(id)}.json`;
+  assert.equal(server.files.has(markerPath), true);
+  assert.equal(await reader.getTranscriptAudioManifest(saved.revision), null);
+
+  // The manual sync carries its own profile and ignores the global setting.
+  await client.setWebdavSettings({ audioSyncProfile: 'off' });
+  const manifest = {
+    revision: saved.revision,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-32-stereo',
+  };
+  assert.deepEqual(await client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-32-stereo',
+    expectedSettings,
+  }), { manifest, uploaded: true });
+
+  // The tombstone became a normal manifest that old readers accept.
+  assert.equal(server.files.has(markerPath), false);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), true);
+  assert.deepEqual(
+    JSON.parse(server.files.get(`${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`).toString('utf8')),
+    { v: 1, ...manifest },
+  );
+  assert.deepEqual(await reader.getTranscriptAudioManifest(saved.revision), manifest);
+  assert.deepEqual(await reader.getTranscriptAudioRecord(saved.revision), {
+    ...manifest, deleted: false,
+  });
+  assert.equal(await reader.isTranscriptAudioDeleted(id), false);
+  const destination = join(dirB, 'restored.ogg');
+  await reader.downloadTranscriptAudio(manifest, destination);
+  assert.deepEqual(await readFile(destination), bytes);
+
+  // A repeated call is a no-op.
+  const puts = server.puts;
+  assert.deepEqual(await client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-32-stereo',
+    expectedSettings,
+  }), { manifest, uploaded: false });
+  assert.equal(server.puts, puts);
+
+  // A live manifest is immutable: different local bytes never overwrite it and
+  // their orphaned blob is not uploaded.
+  const otherBytes = audioBytes(23, 12000);
+  const otherPath = await audioSource(t, otherBytes, 'different.ogg');
+  const otherDigest = sha256(otherBytes);
+  assert.deepEqual(await client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath: otherPath,
+    sha256: otherDigest,
+    size: otherBytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  }), { manifest, uploaded: false });
+  assert.deepEqual(await reader.getTranscriptAudioManifest(saved.revision), manifest);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${otherDigest}.ogg`), false);
+});
+
+test('manual upload heals a missing blob only from exact local bytes', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const id = JSON.stringify(['rss', 'https://example.test/feed.xml', 'heal']);
+  const saved = await client.saveTranscript({
+    id, title: 'Heal', source: 'Radio', text: 'Bonjour',
+  });
+  const bytes = audioBytes(28, 16000);
+  const filePath = await audioSource(t, bytes, 'heal.ogg');
+  const digest = sha256(bytes);
+  const expectedSettings = await client.getWebdavSettings();
+  const input = {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  };
+  const manifest = {
+    revision: saved.revision, sha256: digest, size: bytes.length, profile: 'opus-24-mono',
+  };
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: true,
+  });
+
+  // The remote blob disappears while the manifest stays live. The manifest is
+  // never rewritten; only the exact local bytes restore the missing blob.
+  const blobPath = `${AUDIO_BLOB_FOLDER}${digest}.ogg`;
+  server.files.delete(blobPath);
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: true,
+  });
+  assert.deepEqual(server.files.get(blobPath), bytes);
+  const puts = server.puts;
+
+  // With the blob intact the same press uploads nothing.
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: false,
+  });
+  assert.equal(server.puts, puts);
+
+  // Different local bytes cannot heal that manifest: the missing blob stays an
+  // error instead of being replaced by an unrelated one.
+  server.files.delete(blobPath);
+  const otherBytes = audioBytes(29, 9000);
+  const otherPath = await audioSource(t, otherBytes, 'unmatched.ogg');
+  await assert.rejects(client.uploadPodcastAudio(saved, {
+    ...input,
+    filePath: otherPath,
+    sha256: sha256(otherBytes),
+    size: otherBytes.length,
+  }), /missing/);
+  assert.equal(server.files.has(blobPath), false);
+});
+
+test('a live manifest published during manual upload stays authoritative', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await settings(client, server);
+
+  const id = JSON.stringify(['rss', 'https://example.test/feed.xml', 'race']);
+  const saved = await client.saveTranscript({
+    id, title: 'Race', source: 'Radio', text: 'Bonjour',
+  });
+  const bytes = audioBytes(30, 14000);
+  const filePath = await audioSource(t, bytes, 'race.ogg');
+  const digest = sha256(bytes);
+  const expectedSettings = await client.getWebdavSettings();
+
+  const publishedBytes = audioBytes(31, 7000);
+  const published = {
+    revision: saved.revision,
+    sha256: sha256(publishedBytes),
+    size: publishedBytes.length,
+    profile: 'opus-32-stereo',
+  };
+  const manifestPath = `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`;
+  const publishedBlob = `${AUDIO_BLOB_FOLDER}${published.sha256}.ogg`;
+  server.beforePut.set(manifestPath, async () => {
+    server.files.set(manifestPath, Buffer.from(JSON.stringify({ v: 1, ...published })));
+    server.files.set(publishedBlob, publishedBytes);
+  });
+
+  // The empty-slot commit is conditional, so another device's manifest wins,
+  // its blob is verified, and this call never overwrites either file.
+  assert.deepEqual(await client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  }), { manifest: published, uploaded: false });
+  assert.deepEqual(
+    JSON.parse(server.files.get(manifestPath).toString('utf8')),
+    { v: 1, ...published },
+  );
+  assert.deepEqual(server.files.get(publishedBlob), publishedBytes);
+  assert.deepEqual(await client.getTranscriptAudioManifest(saved.revision), published);
+});
+
+test('a failed manual restore keeps the marker and a retry completes it', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+  await audioSettings(client, server, 'opus-24-mono');
+
+  const id = JSON.stringify(['rss', 'https://example.test/feed.xml', 'retry']);
+  const saved = await client.saveTranscript({
+    id, title: 'Retry', source: 'Radio', text: 'Bonjour',
+  });
+  const bytes = audioBytes(24, 19000);
+  const filePath = await audioSource(t, bytes, 'retry.ogg');
+  const digest = sha256(bytes);
+  await client.uploadTranscriptAudio(saved.revision, {
+    filePath, sha256: digest, size: bytes.length,
+  });
+  const expectedSettings = await client.getWebdavSettings();
+  await client.deleteTranscriptAudio([saved.revision], { episodeId: id, expectedSettings });
+
+  const manifestPath = `${AUDIO_MANIFEST_FOLDER}${saved.revision}.json`;
+  const markerPath = `${AUDIO_DELETION_FOLDER}${sha256(id)}.json`;
+  const input = {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  };
+  const manifest = {
+    revision: saved.revision, sha256: digest, size: bytes.length, profile: 'opus-24-mono',
+  };
+
+  // The manifest write fails after its blob is already addressable: the marker
+  // and tombstone stay, so playback remains suppressed and nothing dangles.
+  server.pathFaults.set(`PUT ${manifestPath}`, 1);
+  await assert.rejects(client.uploadPodcastAudio(saved, input), /HTTP 500/);
+  assert.equal(server.files.has(markerPath), true);
+  assert.equal(JSON.parse(server.files.get(manifestPath).toString('utf8')).deleted, true);
+  assert.equal(await client.getTranscriptAudioManifest(saved.revision), null);
+  assert.equal(server.files.has(`${AUDIO_BLOB_FOLDER}${digest}.ogg`), true);
+
+  // The same call finishes once the earlier step can complete.
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: true,
+  });
+  assert.equal(server.files.has(markerPath), false);
+  assert.deepEqual(await client.getTranscriptAudioManifest(saved.revision), manifest);
+
+  // A marker that reappears (another device deleted the audio) is cleared
+  // without rewriting the immutable manifest.
+  server.files.set(markerPath, Buffer.from(JSON.stringify({
+    v: 1, episode: sha256(id), deleted: true,
+  })));
+  const puts = server.puts;
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: true,
+  });
+  assert.equal(server.files.has(markerPath), false);
+  assert.equal(server.puts, puts);
+
+  // A failed marker DELETE leaves the manifest live and the marker in place;
+  // the next call only clears the marker.
+  server.files.set(markerPath, Buffer.from(JSON.stringify({
+    v: 1, episode: sha256(id), deleted: true,
+  })));
+  server.pathFaults.set(`DELETE ${markerPath}`, 1);
+  await assert.rejects(client.uploadPodcastAudio(saved, input), /HTTP 500/);
+  assert.equal(server.files.has(markerPath), true);
+  assert.deepEqual(await client.getTranscriptAudioManifest(saved.revision), manifest);
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: true,
+  });
+  assert.equal(server.files.has(markerPath), false);
+  assert.deepEqual(await client.uploadPodcastAudio(saved, input), {
+    manifest, uploaded: false,
+  });
+});
+
+test('manual upload validates record, profile and account before networking', async t => {
+  const server = await startFakeDav({ requireAuth: true });
+  t.after(() => server.close());
+  const dataDir = await temporaryDirectory(t);
+  const client = createTranscriptLibrary({ dataDir, safeStorage: fakeSafeStorage() });
+
+  const id = JSON.stringify(['rss', 'https://example.test/feed.xml', 'validation']);
+  const saved = await client.saveTranscript({
+    id, title: 'Validation', source: 'Radio', text: 'Bonjour',
+  });
+  const bytes = audioBytes(25, 11000);
+  const filePath = await audioSource(t, bytes, 'validation.ogg');
+  const digest = sha256(bytes);
+
+  await assert.rejects(client.uploadPodcastAudio(saved, {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings: { url: server.url, username: 'alice' },
+  }), /not configured/);
+  assert.equal(server.requests.length, 0);
+
+  await settings(client, server);
+  const expectedSettings = await client.getWebdavSettings();
+  const baseline = server.requests.length;
+  const base = {
+    episodeId: id,
+    filePath,
+    sha256: digest,
+    size: bytes.length,
+    profile: 'opus-24-mono',
+    expectedSettings,
+  };
+
+  await assert.rejects(
+    client.uploadPodcastAudio({ ...saved, revision: 'b'.repeat(64) }, base),
+    /revision does not match/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio({ ...saved, revision: 'not-a-revision' }, base),
+    /revision/,
+  );
+  await assert.rejects(client.uploadPodcastAudio(saved, { ...base, profile: 'off' }), /profile/);
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, { ...base, profile: undefined }), /profile/,
+  );
+  await assert.rejects(client.uploadPodcastAudio(saved, { ...base, sha256: 'nope' }), /SHA-256/);
+  await assert.rejects(client.uploadPodcastAudio(saved, { ...base, size: 0 }), /size/);
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, { ...base, size: 128 * 1024 * 1024 + 1 }),
+    /too large/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, {
+      ...base, filePath: join(dataDir, 'missing.ogg'),
+    }),
+    /missing/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, { ...base, episodeId: '' }),
+    /Transcript id/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, { ...base, expectedSettings: undefined }),
+    /expectedSettings/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, {
+      ...base, expectedSettings: { url: server.url },
+    }),
+    /Expected WebDAV username/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, {
+      ...base, expectedSettings: { url: server.url, username: 'bob' },
+    }),
+    /settings changed/,
+  );
+  await assert.rejects(
+    client.uploadPodcastAudio(saved, {
+      ...base, expectedSettings: { url: 'https://other.test/dav/', username: 'alice' },
+    }),
+    /settings changed/,
+  );
+  await assert.rejects(client.uploadPodcastAudio(saved, null), /options must be an object/);
+
+  assert.equal(server.requests.length, baseline, 'invalid requests never reach the network');
+  assert.deepEqual(server.mkcols, []);
+  assert.equal(server.files.size, 0);
 });

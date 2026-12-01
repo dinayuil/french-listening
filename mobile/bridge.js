@@ -86,6 +86,7 @@
     listDownloadedPodcasts: () => rpc("listDownloadedPodcasts"),
     downloadPodcast: (episode) => rpc("downloadPodcast", episode),
     listCloudPodcasts: () => rpc("listCloudPodcasts"),
+    uploadDownloadedPodcast: (id) => rpc("uploadDownloadedPodcast", id),
     downloadCloudPodcast: (id) => rpc("downloadCloudPodcast", id),
     deleteCloudPodcast: (id) => rpc("deleteCloudPodcast", id),
     deleteDownloadedPodcast: (id) => rpc("deleteDownloadedPodcast", id),

@@ -121,6 +121,7 @@
       request: null,
       busy: new Set(),
       deleting: new Set(),
+      uploading: new Set(),
       version: 0,
       activationToken: 0,
       tab: "local",
@@ -11283,8 +11284,10 @@
     const activeRow = downloadedRowFor(state.active);
     const active = activeRow ? activeRow.id === row.id : practice.key === state.active.key;
     const deleting = isDownloadBusy(state.downloads.deleting, row);
+    const uploading = isDownloadBusy(state.downloads.uploading, row);
     const api = downloadsApi();
     const canDelete = Boolean(api && typeof api.deleteDownloadedPodcast === "function");
+    const canUpload = Boolean(api && typeof api.uploadDownloadedPodcast === "function");
     const cloudRow = cloudPodcastForLocal(row);
     const cover = h("div", { class: "history-cover", "aria-hidden": "true" });
     cover.appendChild(
@@ -11331,6 +11334,23 @@
         active ? icon("arrow-right") : icon("play"),
         active ? "返回练习" : "继续精听",
       ),
+      canUpload
+        ? h(
+            "button",
+            {
+              class: "text-button",
+              type: "button",
+              "data-action": "upload-downloaded",
+              "data-download-row-id": row.id,
+              disabled: uploading || deleting,
+              title: uploading
+                ? "正在同步到云端…"
+                : "把这集音频和已保存字幕同步到 WebDAV",
+            },
+            icon("cloud"),
+            uploading ? "正在同步…" : "同步到云端",
+          )
+        : null,
       row.link
         ? h(
             "a",
@@ -11352,7 +11372,7 @@
               type: "button",
               "data-action": "delete-downloaded",
               "data-download-row-id": row.id,
-              disabled: deleting,
+              disabled: deleting || uploading,
               title: "删除本机音频；已保存字幕和收听历史会保留",
             },
             icon("trash"),
@@ -11364,9 +11384,9 @@
     return h(
       "article",
       {
-        class: `history-row download-row${active ? " is-active" : ""}${deleting ? " is-busy" : ""}`,
+        class: `history-row download-row${active ? " is-active" : ""}${deleting || uploading ? " is-busy" : ""}`,
         "data-download-row": row.id,
-        "aria-busy": deleting ? "true" : null,
+        "aria-busy": deleting || uploading ? "true" : null,
       },
       cover,
       h(
@@ -11600,7 +11620,7 @@
     fragment.append(
       h("p", {
         class: "history-note",
-        text: "本机音频删除后，已保存字幕和收听历史仍会保留；已转换为 Opus 的音频会标注音质。",
+        text: "本机音频删除后，已保存字幕和收听历史仍会保留；已转换为 Opus 的音频会标注音质。点「同步到云端」可单独上传或恢复云端音频。",
       }),
     );
     return fragment;
@@ -11704,7 +11724,7 @@
           h("span", { class: "empty-state__icon" }, icon("cloud")),
           h("h3", { text: "云端还没有音频" }),
           h("p", {
-            text: "在 Windows 上生成字幕后，会把配对音频压缩成 Opus 并同步到这里。删除后不会自动重新上传。",
+            text: "在 Windows 上生成字幕后，会把配对音频压缩成 Opus 并同步到这里。删除后不会自动重新上传，需要时可从「本机」手动同步。",
           }),
         ),
       );
@@ -11744,7 +11764,7 @@
     fragment.append(
       h("p", {
         class: "history-note",
-        text: "云端音频通过 WebDAV 同步。删除只会移除同步音频，已保存字幕和收听历史仍会保留，也不会自动重新上传。",
+        text: "云端音频通过 WebDAV 同步。删除只会移除同步音频，已保存字幕和收听历史仍会保留，也不会自动重新上传；需要时可从「本机」手动同步。",
       }),
     );
     return fragment;
@@ -11761,7 +11781,7 @@
       subtitle: !downloads.available
         ? "下载功能只在 Android 或 Windows 客户端内可用。"
         : tab === "cloud"
-          ? "WebDAV 上的同步音频。删除后不会自动重新上传；已保存字幕和收听历史会保留。"
+          ? "WebDAV 上的同步音频。删除后不会自动重新上传，可在「本机」手动同步恢复；已保存字幕和收听历史会保留。"
           : "音频保存在本机，打开后可以直接继续精听；已转换为 Opus 的音频会标注音质。",
       side:
         tab === "cloud"
@@ -12068,7 +12088,13 @@
     const row =
       downloads.byId.get(rowId) ||
       downloads.items.find((item) => item.id === rowId);
-    if (!row || isDownloadBusy(downloads.deleting, row)) return;
+    if (
+      !row ||
+      isDownloadBusy(downloads.deleting, row) ||
+      isDownloadBusy(downloads.uploading, row)
+    ) {
+      return;
+    }
     const api = downloadsApi();
     if (!api || typeof api.deleteDownloadedPodcast !== "function") {
       showToast("当前客户端不能删除本机音频。", { tone: "error" });
@@ -12089,7 +12115,12 @@
       showToast("这条节目已经不在本机列表里。");
       return;
     }
-    if (isDownloadBusy(downloads.deleting, current)) return;
+    if (
+      isDownloadBusy(downloads.deleting, current) ||
+      isDownloadBusy(downloads.uploading, current)
+    ) {
+      return;
+    }
 
     const busyIds = [current.id, current.canonicalId].filter(Boolean);
     for (const id of busyIds) downloads.deleting.add(id);
@@ -12129,6 +12160,73 @@
     }
   }
 
+  async function reloadCloudAfterUpload() {
+    const cloud = state.downloads.cloud;
+    cloud.version += 1;
+    cloud.stale = true;
+    // A listing that started before the upload must finish first; otherwise
+    // the forced read would only reuse that older request.
+    if (cloud.loading && cloud.request) await cloud.request;
+    await loadCloudPodcasts({ force: true, quiet: true });
+  }
+
+  async function uploadDownloadedPodcastToCloud(rowId) {
+    const downloads = state.downloads;
+    const row =
+      downloads.byId.get(rowId) ||
+      downloads.items.find((item) => item.id === rowId);
+    if (
+      !row ||
+      isDownloadBusy(downloads.uploading, row) ||
+      isDownloadBusy(downloads.deleting, row)
+    ) {
+      return;
+    }
+    const api = downloadsApi();
+    if (!api || typeof api.uploadDownloadedPodcast !== "function") {
+      showToast("当前客户端不能同步音频到云端。", { tone: "error" });
+      return;
+    }
+
+    const busyIds = [row.id, row.canonicalId].filter(Boolean);
+    for (const id of busyIds) downloads.uploading.add(id);
+    // Invalidate any cloud listing that began before this upload. The row is
+    // local, but its manual upload can add a cloud entry or restore a deleted
+    // one, so the inventory is refreshed once the upload finishes.
+    state.downloads.cloud.version += 1;
+    state.downloads.cloud.stale = true;
+    if (state.view === "downloads") renderView({ preserveScroll: true });
+    showToast("正在同步到云端…", { duration: 2400 });
+
+    try {
+      const result = await api.uploadDownloadedPodcast(row.id);
+      const label = audioProfileLabel(result && result.audioProfile);
+      // The audio is still on this device; mark the cloud copy before the
+      // refreshed inventory replaces the list.
+      const cloudRow = cloudPodcastForLocal(row);
+      if (cloudRow) cloudRow.localAvailable = true;
+      await reloadCloudAfterUpload();
+      if (result && result.uploaded === false) {
+        showToast("云端已有这集音频，无需重复上传。");
+      } else {
+        showToast(
+          label
+            ? `已同步到云端（${label}）。`
+            : "已同步到云端，可在「云端音频」中查看。",
+        );
+      }
+    } catch (error) {
+      showToast(desktopErrorText(error, "音频没有同步到云端，请稍后再试。"), {
+        tone: "error",
+        duration: 6000,
+      });
+      console.warn("écoute: upload downloaded podcast failed", error);
+    } finally {
+      for (const id of busyIds) downloads.uploading.delete(id);
+      if (state.view === "downloads") renderView({ preserveScroll: true });
+    }
+  }
+
   async function removeCloudPodcast(cloudId) {
     const cloud = state.downloads.cloud;
     const row = cloud.byId.get(cloudId) || cloud.items.find((item) => item.id === cloudId);
@@ -12141,7 +12239,7 @@
     const title = row.title || "这条节目";
     const confirmed = await askConfirm({
       title: "删除云端音频？",
-      message: `「${title}」的同步音频会从 WebDAV 删除；本机下载、已保存字幕和收听历史都会保留。删除后不会自动重新上传。`,
+      message: `「${title}」的同步音频会从 WebDAV 删除；本机下载、已保存字幕和收听历史都会保留。删除后不会自动重新上传，需要时可在「本机」点「同步到云端」恢复。`,
       confirmLabel: "删除云端音频",
     });
     if (!confirmed) return;
@@ -14360,6 +14458,11 @@
       case "delete-downloaded": {
         const rowId = trigger.dataset.downloadRowId || "";
         if (rowId) void removeDownloadedPodcast(rowId);
+        break;
+      }
+      case "upload-downloaded": {
+        const rowId = trigger.dataset.downloadRowId || "";
+        if (rowId) void uploadDownloadedPodcastToCloud(rowId);
         break;
       }
       case "downloads-tab":

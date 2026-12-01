@@ -127,6 +127,22 @@
  * upgraded parent. A failed reference scan, blob DELETE or unsupported DELETE
  * sets `reclaimError`; a blob retained because another live manifest shares it
  * does not, so the UI never claims freed space without proof.
+ *
+ * A manual upload back to the cloud is the only operation that may replace a
+ * tombstone. `uploadPodcastAudio(record, {episodeId, filePath, sha256, size,
+ * profile, expectedSettings, signal})` rebuilds the canonical digest of the
+ * supplied trusted record, validates the exact Opus bytes before any network
+ * access and binds the call to the account the user acted on. It uploads that
+ * one immutable subtitle sidecar and blob, then commits a normal v1 manifest.
+ * An intact live manifest for the revision stays authoritative and is reused
+ * (a missing blob is healed from exact local bytes only); a tombstone, damaged
+ * sidecar or empty slot is replaced, with If-None-Match or a strong If-Match
+ * whenever the server supplies one, so a concurrently published live manifest
+ * wins. The episode marker is deleted last, so an interruption anywhere earlier
+ * keeps suppression and a rerun resumes from the same step. The explicit
+ * profile makes the operation independent of `enabled` and `audioSyncProfile`;
+ * an unchanged repeat writes nothing and reports `uploaded: false`, while a
+ * healed blob or a removed marker reports `uploaded: true`.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -1195,6 +1211,54 @@ function audioOptions(options) {
   return { signal };
 }
 
+// The coordinator supplies a trusted public record. Rebuilding its canonical
+// payload proves the supplied text is exactly the saved revision, so a caller
+// can never pair arbitrary subtitles with an audio file.
+function audioUploadRecord(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError('uploadPodcastAudio expects a transcript record.');
+  }
+  let revision;
+  try {
+    revision = validateAudioRevision(input.revision);
+  } catch {
+    throw new Error('The transcript record has no valid revision.');
+  }
+  const record = makeRecord({
+    id: input.id,
+    title: input.title,
+    source: input.source,
+    text: input.text,
+    translation: input.translation,
+    savedAt: input.savedAt,
+  });
+  if (record.digest !== revision) {
+    throw new Error('The transcript revision does not match the record.');
+  }
+  return record;
+}
+
+// A manual upload is an explicit user action: the profile travels with the
+// request and never comes from the automatic sync setting.
+function validateManualAudioProfile(value) {
+  if (typeof value !== 'string' || !AUDIO_ACTIVE_PROFILES.has(value)) {
+    throw new Error('The audio profile must be opus-24-mono or opus-32-stereo.');
+  }
+  return value;
+}
+
+// Mirrors deleteTranscriptAudio: the inventory that offered the manual upload
+// binds it to the account the user acted on, before any network access.
+function canonicalExpectedAudioSettings(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('expectedSettings must be an object.');
+  }
+  return {
+    url: normalizeCollectionUrl(value.url),
+    username: assertString(value.username, 'Expected WebDAV username', 1024),
+  };
+}
+
 async function writeFileAtomic(file, contents, mode = 0o600) {
   await mkdir(dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
@@ -1580,6 +1644,14 @@ async function streamAudioBlob(response, source, signal, sink) {
   }
 }
 
+// A missing blob is distinguishable from a verification failure so a manual
+// restore can heal it from exact local bytes without retrying other errors.
+function audioBlobMissingError() {
+  const error = new Error('The WebDAV audio blob is missing.');
+  error.code = 'ERR_AUDIO_BLOB_MISSING';
+  return error;
+}
+
 // Confirms that this account can serve exactly these bytes before a manifest
 // points at them. A HEAD with the expected length is enough; a server that
 // rejects HEAD (or reports no length) gets one bounded GET whose SHA-256 is
@@ -1602,7 +1674,7 @@ async function verifyRemoteAudioBlob(folderUrl, origin, auth, source, signal) {
     }
   } else if (headStatus === 404) {
     await discard(head);
-    throw new Error('The WebDAV audio blob is missing.');
+    throw audioBlobMissingError();
   } else if (headStatus !== 405 && headStatus !== 501) {
     await discard(head);
     throw statusError('HEAD', headStatus);
@@ -1615,7 +1687,7 @@ async function verifyRemoteAudioBlob(folderUrl, origin, auth, source, signal) {
   });
   if (response.status === 404) {
     await discard(response);
-    throw new Error('The WebDAV audio blob is missing.');
+    throw audioBlobMissingError();
   }
   if (response.status !== 200) {
     const error = statusError('GET', response.status);
@@ -2464,22 +2536,24 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     };
   }
 
-  // Reads the exact bytes of one manifest/tombstone slot. Null is a missing
-  // slot; any other transport failure is thrown so a deletion never guesses.
-  async function readAudioSidecarAt(scope, revision, signal) {
+  // Reads the exact bytes of one manifest/tombstone slot and its DAV ETag, if
+  // the server supplied one. Null is a missing slot; any other transport
+  // failure is thrown so a deletion never guesses.
+  async function readAudioSidecarResponse(scope, revision, signal) {
     const target = new URL(`${revision}.json`, scope.manifestUrl);
     const response = await davFetch(scope.origin, target, {
       method: 'GET', auth: scope.auth, signal,
     });
     if (response.status === 404) {
       await discard(response);
-      return null;
+      return { raw: null, etag: null };
     }
     if (response.status !== 200) {
       const status = response.status;
       await discard(response);
       throw statusError('GET', status);
     }
+    const etag = response.headers.get('etag');
     let buffer;
     try {
       buffer = await readLimited(response, MAX_AUDIO_MANIFEST_BYTES);
@@ -2491,7 +2565,11 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       }
       throw error;
     }
-    return buffer.toString('utf8');
+    return { raw: buffer.toString('utf8'), etag };
+  }
+
+  async function readAudioSidecarAt(scope, revision, signal) {
+    return (await readAudioSidecarResponse(scope, revision, signal)).raw;
   }
 
   async function readAudioManifestAt(scope, revision, signal) {
@@ -2522,15 +2600,127 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
       existing = await readAudioManifestAt(scope, manifest.revision, signal);
     } catch (error) {
       if (error.code === 'ERR_AUDIO_MANIFEST_INVALID') {
-        throw new Error('The WebDAV audio manifest already exists but is invalid.');
+        // Preserve the code: a manual restore must re-read a tombstone/damaged
+        // sidecar it found behind the 412 instead of treating it as final.
+        const invalid = new Error('The WebDAV audio manifest already exists but is invalid.');
+        invalid.code = 'ERR_AUDIO_MANIFEST_INVALID';
+        throw invalid;
       }
       throw error;
     }
-    if (!existing) throw new Error('The WebDAV audio manifest already exists but could not be read.');
+    if (!existing) {
+      // The slot vanished between the 412 and the read. A retriable race, not a
+      // permanent failure; the manual restore treats it like a changed slot.
+      const raced = new Error('The WebDAV audio manifest changed while it was being read.');
+      raced.code = 'ERR_AUDIO_MANIFEST_RACE';
+      throw raced;
+    }
     const same = existing.sha256 === manifest.sha256 &&
       existing.size === manifest.size &&
       existing.profile === manifest.profile;
     return { written: false, conflict: !same, manifest: publicAudioManifest(existing) };
+  }
+
+  // The only write that may replace an immutable revision slot's contents. It
+  // runs only after the caller observed a tombstone or damaged bytes. When the
+  // DAV server supplied a strong ETag for that read, If-Match makes the
+  // replacement conditional; a 412 returns false so the caller re-reads instead
+  // of blind-overwriting a live manifest another device just published. A weak
+  // ETag (`W/"..."`) is never used because strong comparison would fail, and a
+  // server that ignores the header still accepts the PUT, so no support is
+  // required.
+  async function replaceAudioSidecar(scope, manifest, signal, etag) {
+    const target = new URL(`${manifest.revision}.json`, scope.manifestUrl);
+    const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+    const strongEtag = typeof etag === 'string' && etag.startsWith('"') ? etag : null;
+    if (strongEtag) headers['If-Match'] = strongEtag;
+    const response = await davFetch(scope.origin, target, {
+      method: 'PUT',
+      headers,
+      body: serializeAudioManifest(manifest),
+      auth: scope.auth,
+      signal,
+    });
+    const status = response.status;
+    await discard(response);
+    if (status === 200 || status === 201 || status === 204) return true;
+    if (status === 412 && strongEtag) return false;
+    throw statusError('PUT', status);
+  }
+
+  // Upload-first path for a slot that is known not to hold a live manifest.
+  // The blob PUT is conditional, so existing content-addressed bytes are only
+  // verified, never overwritten.
+  async function uploadAudioBlob(scope, target, source, signal) {
+    const created = await putAudioBlob(
+      scope.blobUrl, scope.origin, scope.auth,
+      target.sha256, source.filePath, target.size, signal,
+    );
+    if (created) return;
+    await requireRemoteAudioBlob(scope, target, signal);
+  }
+
+  // Verify-first path for a manifest that is already live: a repeated manual
+  // sync must not PUT the `.ogg` at all, and the UI promises no repeat upload.
+  // Only a typed missing blob is healed, and only from exactly matching local
+  // bytes; size, hash or transport failures stay visible to the caller.
+  async function ensurePublishedAudioBlob(scope, manifest, source, signal) {
+    try {
+      await requireRemoteAudioBlob(scope, manifest, signal);
+      return false;
+    } catch (error) {
+      if (error.code !== 'ERR_AUDIO_BLOB_MISSING') throw error;
+      if (!source || source.sha256 !== manifest.sha256 || source.size !== manifest.size) {
+        throw error;
+      }
+    }
+    const created = await putAudioBlob(
+      scope.blobUrl, scope.origin, scope.auth,
+      manifest.sha256, source.filePath, manifest.size, signal,
+    );
+    if (created) return true;
+    // Another device restored the same immutable blob first; prove it now.
+    await requireRemoteAudioBlob(scope, manifest, signal);
+    return false;
+  }
+
+  // Resolves a slot that was not live before the blob upload: re-read it, then
+  // either accept a concurrent live manifest, commit conditionally to a missing
+  // slot, or replace an observed tombstone/damaged sidecar. No path overwrites a
+  // live manifest without re-reading it first.
+  async function restoreAudioSidecar(scope, proposed, source, signal) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const { raw, etag } = await readAudioSidecarResponse(scope, proposed.revision, signal);
+      const current = raw === null ? null : parseAudioSidecar(raw, proposed.revision);
+      if (current?.kind === 'manifest') {
+        const manifest = publicAudioManifest(current.manifest);
+        const healed = await ensurePublishedAudioBlob(scope, manifest, source, signal);
+        return { manifest, written: false, healed };
+      }
+      if (raw === null) {
+        let committed;
+        try {
+          committed = await commitAudioManifest(scope, proposed, signal);
+        } catch (error) {
+          // A tombstone or damaged sidecar appeared instead of a live manifest
+          // after the 412, or the slot vanished between the 412 and the read.
+          // Both are retriable races: re-read and let the next pass decide.
+          if (error.code === 'ERR_AUDIO_MANIFEST_INVALID' ||
+              error.code === 'ERR_AUDIO_MANIFEST_RACE') {
+            continue;
+          }
+          throw error;
+        }
+        if (committed.written) {
+          return { manifest: committed.manifest, written: true, healed: false };
+        }
+        const healed = await ensurePublishedAudioBlob(scope, committed.manifest, source, signal);
+        return { manifest: committed.manifest, written: false, healed };
+      }
+      const replaced = await replaceAudioSidecar(scope, proposed, signal, etag);
+      if (replaced) return { manifest: proposed, written: true, healed: false };
+    }
+    throw new Error('The WebDAV audio manifest changed while it was being restored; try again.');
   }
 
   // Proves that this account can serve the blob before a manifest points at it.
@@ -2695,6 +2885,89 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     };
   }
 
+  // Explicit manual upload of one saved revision. `record` is the coordinator's
+  // trusted public record and must match its revision. The profile travels with
+  // the request, so this works while audio sync is off; `expectedSettings` binds
+  // every request to the account whose inventory the user acted on. A tombstone
+  // is replaceable here and only here; an intact live manifest stays
+  // authoritative.
+  async function uploadPodcastAudio(record, options) {
+    const stored = audioUploadRecord(record);
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('uploadPodcastAudio options must be an object.');
+    }
+    const { signal } = audioOptions(options);
+    const episodeId = options.episodeId === undefined
+      ? stored.id
+      : validateId(options.episodeId);
+    const profile = validateManualAudioProfile(options.profile);
+    const filePath = assertString(options.filePath, 'Audio file path', MAX_AUDIO_PATH_BYTES, {
+      allowEmpty: false,
+      noControls: true,
+    });
+    if (typeof options.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(options.sha256)) {
+      throw new Error('The audio SHA-256 is invalid.');
+    }
+    if (!Number.isSafeInteger(options.size) || options.size <= 0) {
+      throw new Error('The audio size is invalid.');
+    }
+    if (options.size > MAX_AUDIO_BLOB_BYTES) throw new Error('The audio file is too large to sync.');
+    const expectedSettings = canonicalExpectedAudioSettings(options.expectedSettings);
+
+    // Hash the exact bytes that would be streamed, before any network access.
+    await hashAudioFile(filePath, options.sha256, options.size);
+    if (signal?.aborted) throw audioCancelledError();
+
+    // One captured scope: every request of this call uses the same account.
+    const scope = await audioScope();
+    if (!scope) throw new Error('WebDAV is not configured.');
+    if (scope.settings.url !== expectedSettings.url ||
+        scope.settings.username !== expectedSettings.username) {
+      throw new Error('WebDAV settings changed since the audio inventory was loaded; refresh and try again.');
+    }
+
+    await ensureCollection(scope.appUrl, scope.origin, scope.auth, signal);
+    await ensureCollection(scope.transcriptUrl, scope.origin, scope.auth, signal);
+    await ensureCollection(scope.manifestUrl, scope.origin, scope.auth, signal);
+    await ensureCollection(scope.blobUrl, scope.origin, scope.auth, signal);
+
+    // The subtitle sidecar is immutable; a repeated call gets a 412 and writes
+    // nothing, so the revision is readable on every device that finds the audio.
+    await putRecord(scope.transcriptUrl, scope.origin, scope.auth, stored);
+    if (signal?.aborted) throw audioCancelledError();
+
+    const revision = stored.digest;
+    const source = { filePath, sha256: options.sha256, size: options.size };
+    let manifest = {
+      revision,
+      sha256: options.sha256,
+      size: options.size,
+      profile,
+    };
+    let written = false;
+    let healed = false;
+
+    const currentRaw = await readAudioSidecarAt(scope, revision, signal);
+    const current = currentRaw === null ? null : parseAudioSidecar(currentRaw, revision);
+    if (current?.kind === 'manifest') {
+      // Another device already published this revision. Its manifest is
+      // immutable; only a missing blob is healed from exact local bytes, and
+      // the repeat path performs no upload at all.
+      manifest = publicAudioManifest(current.manifest);
+      healed = await ensurePublishedAudioBlob(scope, manifest, source, signal);
+    } else {
+      await uploadAudioBlob(scope, manifest, source, signal);
+      // Re-read after the upload: a live manifest may have appeared meanwhile,
+      // and an empty slot must still be committed conditionally.
+      ({ manifest, written, healed } = await restoreAudioSidecar(scope, manifest, source, signal));
+    }
+
+    // Only now are the referenced blob and a live manifest addressable, so the
+    // marker may stop suppressing automatic publishing and playback.
+    const markerRemoved = await clearAudioEpisodeDeletion(scope, episodeId, signal);
+    return { manifest, uploaded: written || healed || markerRemoved };
+  }
+
   // Writes a new, exclusively created file and resolves only after the received
   // bytes and their SHA-256 match the manifest. Any failure removes the partial
   // file, so the caller never sees unverified audio.
@@ -2796,6 +3069,30 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     if (status === 200 || status === 201 || status === 204) return true;
     if (status === 412) return false;
     throw statusError('PUT', status);
+  }
+
+  // Clearing a marker is the final step of a manual restore, so an interrupted
+  // upload leaves suppression in place and the next call resumes here. The GET
+  // distinguishes "no marker exists" from a server that rejects the DELETE, and
+  // a missing marker is already the desired state.
+  async function clearAudioEpisodeDeletion(scope, episodeId, signal) {
+    const target = new URL(`${sha256(episodeId)}.json`, scope.deletionUrl);
+    const check = await davFetch(scope.origin, target, {
+      method: 'GET', auth: scope.auth, signal,
+    });
+    const checkStatus = check.status;
+    await discard(check);
+    if (checkStatus === 404) return false;
+    if (checkStatus !== 200 && checkStatus !== 204) throw statusError('GET', checkStatus);
+    const response = await davFetch(scope.origin, target, {
+      method: 'DELETE', auth: scope.auth, signal,
+    });
+    const status = response.status;
+    await discard(response);
+    if (status === 200 || status === 202 || status === 204) return true;
+    // Another device cleared it between the check and the DELETE.
+    if (status === 404) return false;
+    throw statusError('DELETE', status);
   }
 
   // Replaces a live manifest (or a missing/damaged slot) with the tombstone.
@@ -3045,6 +3342,7 @@ export function createTranscriptLibrary({ dataDir, safeStorage } = {}) {
     listDeletedAudioEpisodes,
     isTranscriptAudioDeleted,
     uploadTranscriptAudio,
+    uploadPodcastAudio,
     downloadTranscriptAudio,
     linkTranscriptAudio,
     deleteTranscriptAudio,

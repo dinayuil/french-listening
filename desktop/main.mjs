@@ -98,6 +98,7 @@ function registerDesktopHandlers(library) {
     listDownloadedPodcasts: () => downloads.list(),
     downloadPodcast: (episode) => downloads.download(episode),
     listCloudPodcasts: transcriptAudio.listCloudPodcasts,
+    uploadDownloadedPodcast: transcriptAudio.uploadDownloadedPodcast,
     downloadCloudPodcast: transcriptAudio.downloadCloudPodcast,
     deleteCloudPodcast: transcriptAudio.deleteCloudPodcast,
     deleteDownloadedPodcast: (id) => transcriptAudio.deleteDownloadedPodcast(id, downloads),

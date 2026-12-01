@@ -248,6 +248,7 @@ export function createAndroidHost({
     ['listDownloadedPodcasts', () => downloadsService.list()],
     ['downloadPodcast', episode => downloadsService.download(episode)],
     ['listCloudPodcasts', transcriptAudio.listCloudPodcasts],
+    ['uploadDownloadedPodcast', transcriptAudio.uploadDownloadedPodcast],
     ['downloadCloudPodcast', transcriptAudio.downloadCloudPodcast],
     ['deleteCloudPodcast', transcriptAudio.deleteCloudPodcast],
     ['deleteDownloadedPodcast', id => transcriptAudio.deleteDownloadedPodcast(id, downloadsService)],
